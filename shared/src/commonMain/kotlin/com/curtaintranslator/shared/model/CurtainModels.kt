@@ -42,11 +42,12 @@ object SupportedLanguages {
 
 data class CurtainConfig(
     val direction: CurtainDirection = CurtainDirection.ABOVE_TRANSLATED,
-    val curtainFraction: Float = 0.45f,
-    val bandHeightFraction: Float = 0.22f,
+    val curtainFraction: Float = 0.48f,
+    val bandHeightFraction: Float = 0.24f,
     val sourceLang: String = "en",
     val targetLang: String = "es",
     val autoScanEnabled: Boolean = true,
+    val solidOpaqueMode: Boolean = true,
 )
 
 data class BoundingBox(
@@ -69,6 +70,8 @@ data class TranslatedBlock(
     val backgroundColorArgb: Int,
     val textColorArgb: Int,
     val estimatedLineCount: Int = 1,
+    val averageLineHeightPx: Float = 0f,
+    val isBold: Boolean = false,
 )
 
 data class ClipRegion(

@@ -142,6 +142,7 @@ class MainActivity : ComponentActivity() {
                         onStartCurtain = ::requestScreenCaptureAndStart,
                         onStopCurtain = ::stopCurtainService,
                         onForceScan = ::forceScan,
+                        onCenterCurtain = ::centerCurtain,
                         onConfigChanged = ::notifyServiceConfigChanged,
                     )
                 }
@@ -217,6 +218,13 @@ class MainActivity : ComponentActivity() {
         startService(intent)
     }
 
+    private fun centerCurtain() {
+        val intent = Intent(this, CurtainOverlayService::class.java).apply {
+            action = CurtainOverlayService.ACTION_CENTER_CURTAIN
+        }
+        startService(intent)
+    }
+
     private fun notifyServiceConfigChanged() {
         if (!CurtainServiceState.state.value.isRunning) return
         val intent = Intent(this, CurtainOverlayService::class.java).apply {
@@ -238,6 +246,7 @@ private fun CurtainControlScreen(
     onStartCurtain: () -> Unit,
     onStopCurtain: () -> Unit,
     onForceScan: () -> Unit,
+    onCenterCurtain: () -> Unit,
     onConfigChanged: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -338,6 +347,13 @@ private fun CurtainControlScreen(
                             Icon(Icons.Default.Stop, contentDescription = null)
                             Spacer(Modifier.width(6.dp))
                             Text("Detener", fontWeight = FontWeight.SemiBold)
+                        }
+                        OutlinedButton(
+                            onClick = onCenterCurtain,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, Color(0xFF8B5CF6)),
+                        ) {
+                            Text("Centrar", fontSize = 12.5.sp)
                         }
                         OutlinedButton(
                             onClick = onForceScan,
@@ -527,9 +543,31 @@ private fun CurtainControlScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
+                        Text("Ocultar original 100% opaco", fontSize = 13.5.sp)
+                        Text(
+                            "Cubre por completo el texto original (haz scroll desde la zona sin traducir o el borde derecho)",
+                            fontSize = 11.5.sp,
+                            color = Color(0xFF94A3B8),
+                        )
+                    }
+                    Switch(
+                        checked = cfg.solidOpaqueMode,
+                        onCheckedChange = { enabled ->
+                            CurtainServiceState.updateConfig { it.copy(solidOpaqueMode = enabled) }
+                            onConfigChanged()
+                        },
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text("Auto-escaneo inteligente al hacer scroll", fontSize = 13.5.sp)
                         Text(
-                            "Detecta cambios en la zona sin traducir para evitar parpadeos",
+                            "Oculta traducciones viejas al desplazarte y actualiza al parar",
                             fontSize = 11.5.sp,
                             color = Color(0xFF94A3B8),
                         )

@@ -10,13 +10,11 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
-import kotlinx.coroutines.delay
 import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Android 14/15 compliant MediaProjection screen capture engine.
- * Tracks SurfaceFlinger frame updates via OnImageAvailableListener on a background HandlerThread
- * so static screens use zero CPU and clean captures wait reliably for the exact fresh frame.
+ * Tracks SurfaceFlinger frame updates via OnImageAvailableListener on a background HandlerThread.
  */
 class ScreenCaptureEngine(
     private val mediaProjection: MediaProjection,
@@ -27,12 +25,13 @@ class ScreenCaptureEngine(
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var captureThread: HandlerThread? = null
-    private var captureHandler: Handler? = null
     private var imageReader: ImageReader? = null
     private var virtualDisplay: VirtualDisplay? = null
 
     private val frameLock = Any()
     private var latestBitmap: Bitmap? = null
+    @Volatile
+    private var released = false
 
     val frameCounter = AtomicLong(0L)
     @Volatile
@@ -47,15 +46,16 @@ class ScreenCaptureEngine(
     }
 
     fun start() {
+        released = false
         val thread = HandlerThread("CurtainCaptureThread").apply { start() }
         captureThread = thread
         val handler = Handler(thread.looper)
-        captureHandler = handler
 
         mediaProjection.registerCallback(projectionCallback, mainHandler)
 
         val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3)
         reader.setOnImageAvailableListener({ r ->
+            if (released) return@setOnImageAvailableListener
             val img = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
             try {
                 val plane = img.planes[0]
@@ -76,11 +76,17 @@ class ScreenCaptureEngine(
                 }
 
                 synchronized(frameLock) {
-                    latestBitmap?.recycle()
-                    latestBitmap = clean
+                    if (released) {
+                        clean.recycle()
+                    } else {
+                        latestBitmap?.recycle()
+                        latestBitmap = clean
+                    }
                 }
-                lastFrameTimestampMs = SystemClock.elapsedRealtime()
-                frameCounter.incrementAndGet()
+                if (!released) {
+                    lastFrameTimestampMs = SystemClock.elapsedRealtime()
+                    frameCounter.incrementAndGet()
+                }
             } catch (_: Throwable) {
                 // Ignore transient buffer errors during surface teardown
             } finally {
@@ -101,19 +107,6 @@ class ScreenCaptureEngine(
         )
     }
 
-    /**
-     * Waits for at least one fresh SurfaceFlinger frame with sequence > [afterFrameCount],
-     * returning a copy safe to process off-thread. Falls back to the latest known frame if the
-     * display did not emit a new frame within [timeoutMs].
-     */
-    suspend fun waitForFreshBitmap(afterFrameCount: Long, timeoutMs: Long = 320L): Bitmap? {
-        val deadline = SystemClock.elapsedRealtime() + timeoutMs
-        while (frameCounter.get() <= afterFrameCount && SystemClock.elapsedRealtime() < deadline) {
-            delay(16L)
-        }
-        return copyLatestBitmap()
-    }
-
     fun copyLatestBitmap(): Bitmap? = synchronized(frameLock) {
         val bmp = latestBitmap ?: return null
         if (bmp.isRecycled) null else bmp.copy(Bitmap.Config.ARGB_8888, false)
@@ -126,6 +119,7 @@ class ScreenCaptureEngine(
     }
 
     private fun releaseInternal() {
+        released = true
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
         runCatching { imageReader?.setOnImageAvailableListener(null, null) }
@@ -137,6 +131,5 @@ class ScreenCaptureEngine(
         }
         runCatching { captureThread?.quitSafely() }
         captureThread = null
-        captureHandler = null
     }
 }

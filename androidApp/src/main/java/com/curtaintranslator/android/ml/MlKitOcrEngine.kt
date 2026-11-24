@@ -12,6 +12,7 @@ data class OcrTextCandidate(
     val bounds: BoundingBox,
     val text: String,
     val lineCount: Int,
+    val averageLineHeightPx: Float,
 )
 
 class MlKitOcrEngine {
@@ -31,6 +32,16 @@ class MlKitOcrEngine {
             val text = block.text.trim().replace("\n", " ")
             if (text.length < 2 || !text.any { it.isLetter() }) continue
 
+            val lineHeights = block.lines
+                .mapNotNull { it.boundingBox?.height()?.toFloat() }
+                .filter { it >= 10f }
+                .sorted()
+            val medianLineHeight = if (lineHeights.isNotEmpty()) {
+                lineHeights[lineHeights.size / 2]
+            } else {
+                rect.height().toFloat() / block.lines.size.coerceAtLeast(1)
+            }
+
             candidates.add(
                 OcrTextCandidate(
                     bounds = BoundingBox(
@@ -41,6 +52,7 @@ class MlKitOcrEngine {
                     ),
                     text = text,
                     lineCount = block.lines.size.coerceAtLeast(1),
+                    averageLineHeightPx = medianLineHeight,
                 ),
             )
         }

@@ -8,6 +8,7 @@ androidxActivity = "1.10.1"
 androidxLifecycle = "2.8.7"
 mlkitTextRecognition = "16.0.1"
 mlkitTranslate = "17.0.3"
+mlkitLanguageId = "17.0.6"
 junit = "4.13.2"
 
 [libraries]
@@ -31,6 +32,7 @@ androidx-compose-ui-tooling = { module = "androidx.compose.ui:ui-tooling" }
 
 mlkit-text-recognition = { module = "com.google.mlkit:text-recognition", version.ref = "mlkitTextRecognition" }
 mlkit-translate = { module = "com.google.mlkit:translate", version.ref = "mlkitTranslate" }
+mlkit-language-id = { module = "com.google.mlkit:language-id", version.ref = "mlkitLanguageId" }
 
 junit = { module = "junit:junit", version.ref = "junit" }
 

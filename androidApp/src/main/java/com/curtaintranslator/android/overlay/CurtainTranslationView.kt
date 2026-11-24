@@ -15,49 +15,44 @@ import com.curtaintranslator.shared.model.CurtainDirection
 import com.curtaintranslator.shared.model.TranslatedBlock
 
 /**
- * Window A: Full-screen, 100% click-through canvas that renders translated blocks clipped
- * in real time (60-120 FPS) by the curtain position and direction.
+ * Window A: Seamless in-place translation canvas.
+ * - Draws borderless background-matched patches (zero containers/strokes) so original text is cleanly
+ *   hidden and replaced with native Roboto typography matching original size, color, and bold weight.
+ * - Supports both 100% solid opaque mode (Window A sized strictly to the translated clip region)
+ *   and full-screen touch-passthrough mode (clipped in GPU via canvas.clipRect).
  */
 class CurtainTranslationView(context: Context) : View(context) {
 
     private var blocks: List<TranslatedBlock> = emptyList()
-    private var curtainY: Float = 800f
+    private var curtainY: Float = 900f
+    private var screenHeightPx: Float = 2400f
     private var direction: CurtainDirection = CurtainDirection.ABOVE_TRANSLATED
-    private var bandHeightPx: Float = 420f
+    private var bandHeightPx: Float = 480f
+    private var solidWindowMode: Boolean = true
     private val screenOffset = IntArray(2)
 
     private val density = resources.displayMetrics.density
+    private val regularTypeface = Typeface.create("sans-serif", Typeface.NORMAL)
+    private val boldTypeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
 
-    private val boxBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val eraseBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-    }
-
-    private val boxStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 1f * density
-        color = Color.argb(40, 139, 92, 246)
-    }
-
-    private val zoneTintPaint = Paint().apply {
-        style = Paint.Style.FILL
-        color = Color.argb(18, 124, 58, 237)
     }
 
     private val dividerGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 6f * density
+        strokeWidth = 5f * density
         color = Color.argb(65, 139, 92, 246)
     }
 
     private val dividerLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 2.2f * density
+        strokeWidth = 2f * density
         color = Color.rgb(167, 139, 250)
     }
 
     private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         isSubpixelText = true
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     }
 
     private val tempRect = RectF()
@@ -67,14 +62,25 @@ class CurtainTranslationView(context: Context) : View(context) {
         invalidate()
     }
 
+    fun clearBlocks() {
+        if (blocks.isNotEmpty()) {
+            blocks = emptyList()
+            invalidate()
+        }
+    }
+
     fun updateCurtain(
         newCurtainY: Float,
+        newScreenHeightPx: Float,
         newDirection: CurtainDirection,
-        newBandHeightPx: Float = bandHeightPx,
+        newBandHeightPx: Float,
+        isSolidWindowMode: Boolean,
     ) {
         curtainY = newCurtainY
+        screenHeightPx = newScreenHeightPx
         direction = newDirection
         bandHeightPx = newBandHeightPx
+        solidWindowMode = isSolidWindowMode
         invalidate()
     }
 
@@ -84,73 +90,119 @@ class CurtainTranslationView(context: Context) : View(context) {
         val viewHeight = height.toFloat()
         if (viewWidth <= 0f || viewHeight <= 0f) return
 
-        // Compensate for any OEM status-bar window offset so screen-space OCR coords align 1:1
+        // Map physical screen-space OCR coordinates cleanly into this window's local coordinates
         getLocationOnScreen(screenOffset)
         val offsetX = screenOffset[0].toFloat()
         val offsetY = screenOffset[1].toFloat()
 
-        val localCurtainY = curtainY - offsetY
-        val clip = CurtainGeometry.computeTranslatedClip(
-            curtainY = localCurtainY,
-            screenHeightPx = viewHeight,
+        val clipScreen = CurtainGeometry.computeTranslatedClip(
+            curtainY = curtainY,
+            screenHeightPx = screenHeightPx,
             direction = direction,
             bandHeightPx = bandHeightPx,
         )
 
-        if (!clip.isEmpty) {
+        val clipTopLocal = (clipScreen.topPx - offsetY).coerceIn(0f, viewHeight)
+        val clipBottomLocal = (clipScreen.bottomPx - offsetY).coerceIn(clipTopLocal, viewHeight)
+
+        if (clipBottomLocal > clipTopLocal && blocks.isNotEmpty()) {
             canvas.save()
-            canvas.clipRect(0f, clip.topPx, viewWidth, clip.bottomPx)
+            canvas.clipRect(0f, clipTopLocal, viewWidth, clipBottomLocal)
 
-            // Subtle translucent veil so the user immediately sees which half is active
-            canvas.drawRect(0f, clip.topPx, viewWidth, clip.bottomPx, zoneTintPaint)
-
-            val padH = 7f * density
-            val padV = 4f * density
-            val corner = 8f * density
+            // Generous borderless erase margins so NO original glyph tails (like "ns" or descenders) peek out
+            val eraseLeftPad = 4f * density
+            val eraseRightPad = 10f * density
+            val eraseTopPad = 4f * density
+            val eraseBottomPad = 6f * density
 
             for (block in blocks) {
                 if (block.translatedText.trim().equals(block.originalText.trim(), ignoreCase = true)) {
                     continue
                 }
-                val left = (block.bounds.left - offsetX - padH).coerceAtLeast(0f)
-                val top = (block.bounds.top - offsetY - padV).coerceAtLeast(0f)
-                val right = (block.bounds.right - offsetX + padH).coerceAtMost(viewWidth)
-                val bottom = (block.bounds.bottom - offsetY + padV).coerceAtMost(viewHeight)
 
-                if (bottom <= clip.topPx || top >= clip.bottomPx) continue
-                val boxW = (right - left).coerceAtLeast(16f)
-                val boxH = (bottom - top).coerceAtLeast(16f)
+                val origLeft = block.bounds.left - offsetX
+                val origTop = block.bounds.top - offsetY
+                val origRight = block.bounds.right - offsetX
+                val origBottom = block.bounds.bottom - offsetY
 
-                tempRect.set(left, top, right, bottom)
-                boxBgPaint.color = block.backgroundColorArgb
-                canvas.drawRoundRect(tempRect, corner, corner, boxBgPaint)
-                canvas.drawRoundRect(tempRect, corner, corner, boxStrokePaint)
+                if (origBottom + eraseBottomPad <= clipTopLocal || origTop - eraseTopPad >= clipBottomLocal) {
+                    continue
+                }
 
-                drawFittedText(
-                    canvas = canvas,
-                    text = block.translatedText,
-                    left = left + 4f * density,
-                    top = top + 2f * density,
-                    maxWidth = (boxW - 8f * density).toInt().coerceAtLeast(12),
-                    maxHeight = (boxH - 4f * density).coerceAtLeast(12f),
-                    estimatedLines = block.estimatedLineCount,
-                    textColor = block.textColorArgb,
-                )
+                val eraseLeft = (origLeft - eraseLeftPad).coerceAtLeast(0f)
+                val eraseTop = (origTop - eraseTopPad).coerceAtLeast(0f)
+                val eraseRight = (origRight + eraseRightPad).coerceAtMost(viewWidth)
+                val eraseBottom = (origBottom + eraseBottomPad).coerceAtMost(viewHeight)
+
+                // Match original typography size, weight, and color directly
+                textPaint.color = block.textColorArgb
+                textPaint.typeface = if (block.isBold) boldTypeface else regularTypeface
+
+                val origBoxW = (origRight - origLeft).coerceAtLeast(24f)
+                val origBoxH = (origBottom - origTop).coerceAtLeast(16f)
+                // Allow slightly extra width inside the erase area so Spanish wraps cleanly like native text
+                val layoutMaxW = (eraseRight - origLeft - 2f * density).toInt().coerceAtLeast(24)
+
+                val targetSizePx = computeNaturalFontSizePx(block, origBoxH)
+                val minSizePx = (targetSizePx * 0.76f).coerceAtLeast(10f * density)
+
+                var sizePx = targetSizePx
+                var layout = buildStaticLayout(block.translatedText, layoutMaxW, sizePx)
+                val maxAllowedHeight = origBoxH + 10f * density
+                while (layout.height > maxAllowedHeight && sizePx > minSizePx) {
+                    sizePx = (sizePx * 0.92f).coerceAtLeast(minSizePx)
+                    layout = buildStaticLayout(block.translatedText, layoutMaxW, sizePx)
+                }
+
+                // Seamless borderless background erase covering both original glyphs AND new wrapped text
+                val finalEraseBottom = maxOf(eraseBottom, origTop + layout.height + 3f * density)
+                    .coerceAtMost(viewHeight)
+                val finalEraseRight = maxOf(eraseRight, origLeft + layout.width + 4f * density)
+                    .coerceAtMost(viewWidth)
+
+                tempRect.set(eraseLeft, eraseTop, finalEraseRight, finalEraseBottom)
+                eraseBgPaint.color = block.backgroundColorArgb
+                canvas.drawRect(tempRect, eraseBgPaint)
+
+                // Draw native-style translated text starting cleanly at the original top-left alignment
+                val yAdjust = if (layout.height < origBoxH) (origBoxH - layout.height) * 0.35f else 0f
+                canvas.save()
+                canvas.translate(origLeft.coerceAtLeast(0f), (origTop + yAdjust).coerceAtLeast(0f))
+                layout.draw(canvas)
+                canvas.restore()
             }
 
             canvas.restore()
         }
 
-        // Draw crisp curtain boundary line(s)
+        // Draw crisp curtain boundary divider hairline(s)
+        val localCurtainY = (curtainY - offsetY)
         when (direction) {
-            CurtainDirection.ABOVE_TRANSLATED, CurtainDirection.BELOW_TRANSLATED -> {
-                drawDividerLine(canvas, viewWidth, localCurtainY)
+            CurtainDirection.ABOVE_TRANSLATED -> {
+                val y = if (solidWindowMode) (viewHeight - 1.5f * density).coerceAtLeast(0f) else localCurtainY
+                drawDividerLine(canvas, viewWidth, y)
+            }
+            CurtainDirection.BELOW_TRANSLATED -> {
+                val y = if (solidWindowMode) (1.5f * density).coerceAtMost(viewHeight) else localCurtainY
+                drawDividerLine(canvas, viewWidth, y)
             }
             CurtainDirection.BAND_ONLY -> {
-                drawDividerLine(canvas, viewWidth, clip.topPx)
-                drawDividerLine(canvas, viewWidth, clip.bottomPx)
+                val topY = if (solidWindowMode) (1.5f * density).coerceAtMost(viewHeight) else clipTopLocal
+                val botY = if (solidWindowMode) (viewHeight - 1.5f * density).coerceAtLeast(0f) else clipBottomLocal
+                drawDividerLine(canvas, viewWidth, topY)
+                drawDividerLine(canvas, viewWidth, botY)
             }
         }
+    }
+
+    private fun computeNaturalFontSizePx(block: TranslatedBlock, origBoxH: Float): Float {
+        val baseLineH = if (block.averageLineHeightPx > 10f) {
+            block.averageLineHeightPx
+        } else {
+            origBoxH / block.estimatedLineCount.coerceAtLeast(1)
+        }
+        // Android OCR bounding box height tightly wraps glyphs (ascent + descent), matching ~0.94 * lineH
+        return (baseLineH * 0.94f).coerceIn(11.5f * density, 32f * density)
     }
 
     private fun drawDividerLine(canvas: Canvas, viewWidth: Float, y: Float) {
@@ -158,41 +210,12 @@ class CurtainTranslationView(context: Context) : View(context) {
         canvas.drawLine(0f, y, viewWidth, y, dividerLinePaint)
     }
 
-    private fun drawFittedText(
-        canvas: Canvas,
-        text: String,
-        left: Float,
-        top: Float,
-        maxWidth: Int,
-        maxHeight: Float,
-        estimatedLines: Int,
-        textColor: Int,
-    ) {
-        textPaint.color = textColor
-        val minSizePx = 9.5f * density
-        val approxLineH = (maxHeight / estimatedLines.coerceAtLeast(1))
-        var sizePx = (approxLineH * 0.78f).coerceIn(minSizePx, 28f * density)
-
-        var layout = buildStaticLayout(text, maxWidth, sizePx)
-        while (layout.height > maxHeight && sizePx > minSizePx) {
-            sizePx = (sizePx * 0.88f).coerceAtLeast(minSizePx)
-            layout = buildStaticLayout(text, maxWidth, sizePx)
-        }
-
-        val yOffset = ((maxHeight - layout.height) * 0.5f).coerceAtLeast(0f)
-        canvas.save()
-        canvas.translate(left, top + yOffset)
-        canvas.clipRect(0f, 0f, maxWidth.toFloat(), maxHeight)
-        layout.draw(canvas)
-        canvas.restore()
-    }
-
     private fun buildStaticLayout(text: String, width: Int, textSizePx: Float): StaticLayout {
         textPaint.textSize = textSizePx
         return StaticLayout.Builder.obtain(text, 0, text.length, textPaint, width)
             .setAlignment(Layout.Alignment.ALIGN_NORMAL)
             .setIncludePad(false)
-            .setLineSpacing(0f, 1.05f)
+            .setLineSpacing(0f, 1.12f)
             .build()
     }
 }

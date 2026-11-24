@@ -64,9 +64,10 @@ dependencies {
     implementation(libs.androidx.compose.material.icons.extended)
     debugImplementation(libs.androidx.compose.ui.tooling)
 
-    // Bundled on-device ML Kit OCR (no Play Store sign-in required) + Offline Neural Translation
+    // Bundled on-device ML Kit OCR + Offline Neural Translation + Offline Language ID
     implementation(libs.mlkit.text.recognition)
     implementation(libs.mlkit.translate)
+    implementation(libs.mlkit.language.id)
 
     testImplementation(libs.junit)
 }
