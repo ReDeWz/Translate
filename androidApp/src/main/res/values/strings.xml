@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Curtain Translator</string>
+    <string name="notif_channel_name">Curtain Live Overlay</string>
+    <string name="notif_title">Cortina Traductora activa</string>
+    <string name="notif_text">Arrastra la barra para revelar u ocultar la traducción en tiempo real.</string>
+    <string name="notif_action_stop">Detener</string>
+</resources>
