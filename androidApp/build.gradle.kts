@@ -21,6 +21,8 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+            // Sign with local debug keystore so the optimized release APK installs directly on physical phones
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 

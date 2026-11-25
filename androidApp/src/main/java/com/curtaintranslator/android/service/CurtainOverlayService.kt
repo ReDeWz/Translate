@@ -29,9 +29,11 @@ import com.curtaintranslator.android.ml.MlKitLanguageDetector
 import com.curtaintranslator.android.ml.MlKitOcrEngine
 import com.curtaintranslator.android.ml.MlKitTranslationProvider
 import com.curtaintranslator.android.overlay.CurtainHandleView
+import com.curtaintranslator.android.overlay.CurtainLanguagePopup
 import com.curtaintranslator.android.overlay.CurtainTranslationView
 import com.curtaintranslator.shared.diff.FrameDiffDetector
 import com.curtaintranslator.shared.geometry.CurtainGeometry
+import com.curtaintranslator.shared.model.CurtainConfig
 import com.curtaintranslator.shared.model.TranslatedBlock
 import com.curtaintranslator.shared.translation.CachedTranslationPipeline
 import com.curtaintranslator.shared.translation.TranslationCache
@@ -61,9 +63,9 @@ class CurtainOverlayService : Service() {
     private var rightScrollGutterPx = 56
 
     private var translationView: CurtainTranslationView? = null
-    private var translationParams: WindowManager.LayoutParams? = null
     private var handleView: CurtainHandleView? = null
     private var handleParams: WindowManager.LayoutParams? = null
+    private var languagePopup: CurtainLanguagePopup? = null
 
     private var captureEngine: ScreenCaptureEngine? = null
     private var ocrEngine: MlKitOcrEngine? = null
@@ -78,6 +80,7 @@ class CurtainOverlayService : Service() {
     private var lastProcessedFrameCount = 0L
     private var lastPostPaintSignature: IntArray? = null
     private var lastRenderedBlocks: List<TranslatedBlock> = emptyList()
+    private var lastScannedLangPair: Pair<String, String>? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -103,7 +106,9 @@ class CurtainOverlayService : Service() {
                 return START_STICKY
             }
             ACTION_UPDATE_CONFIG -> {
-                syncOverlayWithConfig(rescan = true)
+                val cfg = CurtainServiceState.state.value.config
+                val langChanged = lastScannedLangPair != (cfg.sourceLang to cfg.targetLang)
+                syncOverlayWithConfig(rescan = langChanged)
                 return START_STICKY
             }
             ACTION_START -> {
@@ -127,8 +132,6 @@ class CurtainOverlayService : Service() {
 
     private fun startProjectionSession(resultCode: Int, resultData: Intent) {
         teardownSession()
-
-        // Always start cleanly centered so the handle can never respawn stuck at an edge
         CurtainServiceState.updateConfig { it.copy(curtainFraction = DEFAULT_START_FRACTION) }
 
         val notification = buildNotification()
@@ -191,22 +194,11 @@ class CurtainOverlayService : Service() {
             minBottomInsetPx = handleMinBottomPx,
         )
 
-        // Window A: Seamless in-place translation canvas
-        val canvasView = CurtainTranslationView(this).apply {
-            updateCurtain(
-                newCurtainY = currentCurtainY,
-                newScreenHeightPx = screenHeight.toFloat(),
-                newDirection = config.direction,
-                newBandHeightPx = screenHeight * config.bandHeightFraction,
-                isSolidWindowMode = config.solidOpaqueMode,
-            )
-        }
-        val canvasParams = buildWindowAParams(config.solidOpaqueMode, currentCurtainY, config.direction, config.bandHeightFraction)
+        val canvasView = CurtainTranslationView(this)
         translationView = canvasView
-        translationParams = canvasParams
-        windowManager.addView(canvasView, canvasParams)
+        windowManager.addView(canvasView, buildWindowAParams(config, currentCurtainY))
+        pushStateToTranslationView(config)
 
-        // Window B: Always added AFTER Window A so the 48dp handle pill sits strictly on top
         val handle = CurtainHandleView(
             context = this,
             onDragY = { rawY ->
@@ -220,59 +212,34 @@ class CurtainOverlayService : Service() {
                     serviceScope.launch { snapshotPostPaintBaseline() }
                 }
             },
+            onOpenLanguagePicker = { toggleLanguagePopup() },
             onCycleDirection = { cycleDirection() },
             onForceScan = { triggerScan(forceCleanCapture = true) },
             onToggleAuto = { toggleAutoScan() },
+            onToggleMinimalMode = { toggleMinimalMode() },
             onClose = { stopAllAndFinish() },
         ).apply {
-            updateState(
-                direction = config.direction,
-                targetLang = config.targetLang,
-                autoEnabled = config.autoScanEnabled,
-                isScanning = false,
-            )
+            updateState(config, isScanning = false)
         }
 
-        val estimatedHalfHeight = (24f * resources.displayMetrics.density).toInt()
-        val pillParams = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT,
-        ).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            x = 0
-            y = (currentCurtainY - estimatedHalfHeight).toInt()
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                layoutInDisplayCutoutMode =
-                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-            }
-        }
+        val pillParams = buildWindowBParams(config, currentCurtainY)
         handleView = handle
         handleParams = pillParams
         windowManager.addView(handle, pillParams)
     }
 
     private fun buildWindowAParams(
-        solidOpaqueMode: Boolean,
+        config: CurtainConfig,
         curtainY: Float,
-        direction: com.curtaintranslator.shared.model.CurtainDirection,
-        bandHeightFraction: Float,
     ): WindowManager.LayoutParams {
         val clip = CurtainGeometry.computeTranslatedClip(
             curtainY = curtainY,
             screenHeightPx = screenHeight.toFloat(),
-            direction = direction,
-            bandHeightPx = screenHeight * bandHeightFraction,
+            direction = config.direction,
+            bandHeightPx = screenHeight * config.bandHeightFraction,
         )
 
-        val params = if (solidOpaqueMode) {
-            // Solid 100% opaque mode (alpha = 1.0): NO FLAG_NOT_TOUCHABLE so Android does NOT cap
-            // opacity to 0.8. Window A covers ONLY the translated clip area (minus a slim right scroll
-            // gutter), leaving the entire untranslated side + right edge 100% native touch & scroll!
+        val params = if (config.solidOpaqueMode) {
             WindowManager.LayoutParams(
                 (screenWidth - rightScrollGutterPx).coerceAtLeast(200),
                 clip.heightPx.toInt().coerceAtLeast(2),
@@ -289,7 +256,6 @@ class CurtainOverlayService : Service() {
                 alpha = 1.0f
             }
         } else {
-            // Full-screen touch-passthrough mode (Android 12+ caps opacity to 0.8 for security)
             WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.MATCH_PARENT,
@@ -314,24 +280,106 @@ class CurtainOverlayService : Service() {
         return params
     }
 
-    private fun updateWindowAGeometry() {
-        val tv = translationView ?: return
-        val cfg = CurtainServiceState.state.value.config
-        val updatedParams = buildWindowAParams(
-            solidOpaqueMode = cfg.solidOpaqueMode,
-            curtainY = currentCurtainY,
-            direction = cfg.direction,
-            bandHeightFraction = cfg.bandHeightFraction,
-        )
-        translationParams = updatedParams
-        runCatching { windowManager.updateViewLayout(tv, updatedParams) }
-        tv.updateCurtain(
+    private fun buildWindowBParams(
+        config: CurtainConfig,
+        curtainY: Float,
+    ): WindowManager.LayoutParams {
+        val d = resources.displayMetrics.density
+        val stripHeightPx = if (config.minimalLineOnly) {
+            (32f * d).toInt()
+        } else {
+            handleView?.height?.takeIf { it > 0 } ?: (48f * d).toInt()
+        }
+        return WindowManager.LayoutParams(
+            if (config.minimalLineOnly) WindowManager.LayoutParams.MATCH_PARENT else WindowManager.LayoutParams.WRAP_CONTENT,
+            if (config.minimalLineOnly) stripHeightPx else WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            x = 0
+            y = (curtainY - stripHeightPx / 2).toInt()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+    }
+
+    private fun pushStateToTranslationView(config: CurtainConfig) {
+        translationView?.updateCurtain(
             newCurtainY = currentCurtainY,
+            newScreenWidthPx = screenWidth.toFloat(),
             newScreenHeightPx = screenHeight.toFloat(),
-            newDirection = cfg.direction,
-            newBandHeightPx = screenHeight * cfg.bandHeightFraction,
-            isSolidWindowMode = cfg.solidOpaqueMode,
+            newDirection = config.direction,
+            newBandHeightPx = screenHeight * config.bandHeightFraction,
+            isSolidWindowMode = config.solidOpaqueMode,
+            isMinimalLineOnly = config.minimalLineOnly,
+            lineColorArgb = config.lineColorArgb,
+            lineThickness = config.lineThickness,
         )
+    }
+
+    private fun updateWindowLayouts() {
+        val cfg = CurtainServiceState.state.value.config
+        translationView?.let { tv ->
+            runCatching { windowManager.updateViewLayout(tv, buildWindowAParams(cfg, currentCurtainY)) }
+            pushStateToTranslationView(cfg)
+        }
+        handleView?.let { hv ->
+            val params = buildWindowBParams(cfg, currentCurtainY)
+            handleParams = params
+            runCatching { windowManager.updateViewLayout(hv, params) }
+        }
+    }
+
+    private fun toggleLanguagePopup() {
+        if (languagePopup != null) {
+            dismissLanguagePopup()
+            return
+        }
+        suppressAutoScanUntilMs = SystemClock.elapsedRealtime() + 800L
+        val cfg = CurtainServiceState.state.value.config
+        val popup = CurtainLanguagePopup(
+            context = this,
+            initialSource = cfg.sourceLang,
+            initialTarget = cfg.targetLang,
+            accentColorArgb = cfg.lineColorArgb,
+            onApply = { newSrc, newDst ->
+                dismissLanguagePopup()
+                CurtainServiceState.updateConfig {
+                    it.copy(sourceLang = newSrc, targetLang = newDst)
+                }
+                serviceScope.launch {
+                    delay(160L)
+                    syncOverlayWithConfig(rescan = true)
+                }
+            },
+            onDismiss = { dismissLanguagePopup() },
+        )
+        val marginPx = (20 * resources.displayMetrics.density).toInt()
+        val params = WindowManager.LayoutParams(
+            (screenWidth - marginPx * 2).coerceAtLeast(320),
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.CENTER
+        }
+        languagePopup = popup
+        runCatching { windowManager.addView(popup, params) }
+    }
+
+    private fun dismissLanguagePopup() {
+        languagePopup?.let { runCatching { windowManager.removeView(it) } }
+        languagePopup = null
+        suppressAutoScanUntilMs = SystemClock.elapsedRealtime() + 450L
+        serviceScope.launch { snapshotPostPaintBaseline() }
     }
 
     private fun centerCurtainHandle() {
@@ -349,14 +397,20 @@ class CurtainOverlayService : Service() {
             minBottomInsetPx = handleMinBottomPx,
         )
         currentCurtainY = clamped
+        val cfg = CurtainServiceState.state.value.config
 
-        updateWindowAGeometry()
+        translationView?.let { tv ->
+            if (cfg.solidOpaqueMode) {
+                runCatching { windowManager.updateViewLayout(tv, buildWindowAParams(cfg, clamped)) }
+            }
+            pushStateToTranslationView(cfg)
+        }
 
-        val hv = handleView
-        val params = handleParams
-        if (hv != null && params != null) {
-            val halfH = (hv.height.takeIf { it > 0 } ?: (46f * resources.displayMetrics.density).toInt()) / 2
+        handleView?.let { hv ->
+            val params = handleParams ?: buildWindowBParams(cfg, clamped)
+            val halfH = (hv.height.takeIf { it > 0 } ?: (40f * resources.displayMetrics.density).toInt()) / 2
             params.y = (clamped - halfH).toInt()
+            handleParams = params
             runCatching { windowManager.updateViewLayout(hv, params) }
         }
 
@@ -373,20 +427,11 @@ class CurtainOverlayService : Service() {
         serviceScope.launch { snapshotPostPaintBaseline() }
     }
 
-    private suspend fun snapshotPostPaintBaseline() {
-        delay(150L)
-        val engine = captureEngine ?: return
-        lastProcessedFrameCount = engine.frameCounter.get()
-        val bmp = withContext(Dispatchers.Default) { engine.copyLatestBitmap() } ?: return
-        try {
-            lastPostPaintSignature = BitmapColorSampler.computeRegionSignature(
-                bitmap = bmp,
-                topPx = realStatusBarPx.toInt() + 14,
-                bottomPx = (bmp.height - handleMinBottomPx.toInt() / 2).coerceAtLeast(realStatusBarPx.toInt() + 80),
-            )
-        } finally {
-            bmp.recycle()
-        }
+    private fun toggleMinimalMode() {
+        suppressAutoScanUntilMs = SystemClock.elapsedRealtime() + 450L
+        CurtainServiceState.updateConfig { it.copy(minimalLineOnly = !it.minimalLineOnly) }
+        syncOverlayWithConfig(rescan = false)
+        serviceScope.launch { snapshotPostPaintBaseline() }
     }
 
     private fun toggleAutoScan() {
@@ -397,18 +442,32 @@ class CurtainOverlayService : Service() {
     private fun syncOverlayWithConfig(rescan: Boolean) {
         val status = CurtainServiceState.state.value
         val cfg = status.config
-        updateWindowAGeometry()
-        handleView?.updateState(
-            direction = cfg.direction,
-            targetLang = cfg.targetLang,
-            autoEnabled = cfg.autoScanEnabled,
-            isScanning = status.isScanning,
-        )
+        suppressAutoScanUntilMs = SystemClock.elapsedRealtime() + 450L
+        handleView?.updateState(cfg, status.isScanning)
+        updateWindowLayouts()
         if (rescan) {
             lastRenderedBlocks = emptyList()
             translationView?.clearBlocks()
             lastPostPaintSignature = null
             triggerScan(forceCleanCapture = true)
+        } else {
+            serviceScope.launch { snapshotPostPaintBaseline() }
+        }
+    }
+
+    private suspend fun snapshotPostPaintBaseline() {
+        delay(150L)
+        val engine = captureEngine ?: return
+        lastProcessedFrameCount = engine.frameCounter.get()
+        val bmp = withContext(Dispatchers.Default) { engine.copyLatestBitmap() } ?: return
+        try {
+            lastPostPaintSignature = BitmapColorSampler.computeContentSignature(
+                bitmap = bmp,
+                statusBarPx = realStatusBarPx.toInt(),
+                bottomInsetPx = handleMinBottomPx.toInt(),
+            )
+        } finally {
+            bmp.recycle()
         }
     }
 
@@ -416,10 +475,10 @@ class CurtainOverlayService : Service() {
         autoScanJob?.cancel()
         autoScanJob = serviceScope.launch {
             while (isActive) {
-                delay(220L)
+                delay(240L)
                 val cfg = CurtainServiceState.state.value.config
                 val engine = captureEngine ?: continue
-                if (!cfg.autoScanEnabled || isUserDragging || scanMutex.isLocked) continue
+                if (!cfg.autoScanEnabled || isUserDragging || languagePopup != null || scanMutex.isLocked) continue
                 if (SystemClock.elapsedRealtime() < suppressAutoScanUntilMs) continue
 
                 val currentCount = engine.frameCounter.get()
@@ -427,10 +486,10 @@ class CurtainOverlayService : Service() {
 
                 val probe = withContext(Dispatchers.Default) { engine.copyLatestBitmap() } ?: continue
                 val contentChanged = try {
-                    val sig = BitmapColorSampler.computeRegionSignature(
+                    val sig = BitmapColorSampler.computeContentSignature(
                         bitmap = probe,
-                        topPx = realStatusBarPx.toInt() + 14,
-                        bottomPx = (probe.height - handleMinBottomPx.toInt() / 2).coerceAtLeast(realStatusBarPx.toInt() + 80),
+                        statusBarPx = realStatusBarPx.toInt(),
+                        bottomInsetPx = handleMinBottomPx.toInt(),
                     )
                     BitmapColorSampler.hasRegionChanged(lastPostPaintSignature, sig, threshold = 6.0)
                 } finally {
@@ -442,7 +501,6 @@ class CurtainOverlayService : Service() {
                     continue
                 }
 
-                // Clear stale blocks immediately while the user is actively scrolling
                 val elapsedSinceLastFrame = SystemClock.elapsedRealtime() - engine.lastFrameTimestampMs
                 if (elapsedSinceLastFrame < 240L) {
                     translationView?.clearBlocks()
@@ -466,7 +524,7 @@ class CurtainOverlayService : Service() {
                 val cfg = CurtainServiceState.state.value.config
 
                 CurtainServiceState.setScanning(true)
-                handleView?.updateState(cfg.direction, cfg.targetLang, cfg.autoScanEnabled, true)
+                handleView?.updateState(cfg, isScanning = true)
 
                 val cleanBitmap = grabCleanBitmap(engine, hideOverlay = forceCleanCapture)
                 if (cleanBitmap == null) {
@@ -476,17 +534,13 @@ class CurtainOverlayService : Service() {
                     )
                     return@launch
                 }
-
-                val sigTop = realStatusBarPx.toInt() + 14
-                val sigBottom = (cleanBitmap.height - handleMinBottomPx.toInt() / 2).coerceAtLeast(sigTop + 80)
-                val cleanSig = BitmapColorSampler.computeRegionSignature(cleanBitmap, sigTop, sigBottom)
+                val restoreDoneMs = SystemClock.elapsedRealtime()
 
                 try {
                     val allCandidates = withContext(Dispatchers.Default) {
                         ocr.recognize(cleanBitmap, excludeTopPx = realStatusBarPx.toInt())
                     }
 
-                    // Filter out blocks already written in targetLang (e.g. Spanish UI during EN -> ES)
                     val translatableCandidates = withContext(Dispatchers.Default) {
                         allCandidates.filter { cand ->
                             detector.shouldTranslate(cand.text, cfg.sourceLang, cfg.targetLang)
@@ -510,19 +564,13 @@ class CurtainOverlayService : Service() {
                         )
                     }
 
-                    // Check if the user scrolled AGAIN while OCR/translation was in flight!
-                    val latestNow = withContext(Dispatchers.Default) { engine.copyLatestBitmap() }
-                    if (latestNow != null) {
-                        try {
-                            val nowSig = BitmapColorSampler.computeRegionSignature(latestNow, sigTop, sigBottom)
-                            if (BitmapColorSampler.hasRegionChanged(cleanSig, nowSig, threshold = 8.0)) {
-                                scrolledDuringScan = true
-                                translationView?.clearBlocks()
-                                return@launch
-                            }
-                        } finally {
-                            latestNow.recycle()
-                        }
+                    // Only discard if the user is actively scrolling RIGHT NOW (well after overlay restore frames settled)
+                    val nowMs = SystemClock.elapsedRealtime()
+                    val latestFrameMs = engine.lastFrameTimestampMs
+                    if (latestFrameMs > restoreDoneMs + 280L && (nowMs - latestFrameMs) < 200L) {
+                        scrolledDuringScan = true
+                        translationView?.clearBlocks()
+                        return@launch
                     }
 
                     val screenDensity = resources.displayMetrics.density
@@ -548,8 +596,9 @@ class CurtainOverlayService : Service() {
                         }
                     }
 
+                    lastScannedLangPair = cfg.sourceLang to cfg.targetLang
                     lastRenderedBlocks = rendered
-                    translationView?.setTranslatedBlocks(rendered)
+                    translationView?.setTranslatedBlocks(rendered, screenWidth.toFloat())
                     CurtainServiceState.setScanResult(
                         rendered.size,
                         "Traducidos ${rendered.size} bloques (${cfg.sourceLang.uppercase()} → ${cfg.targetLang.uppercase()})",
@@ -562,7 +611,7 @@ class CurtainOverlayService : Service() {
             } finally {
                 try {
                     val cfg = CurtainServiceState.state.value.config
-                    handleView?.updateState(cfg.direction, cfg.targetLang, cfg.autoScanEnabled, false)
+                    handleView?.updateState(cfg, isScanning = false)
                     runCatching { snapshotPostPaintBaseline() }
                 } finally {
                     scanMutex.unlock()
@@ -578,6 +627,10 @@ class CurtainOverlayService : Service() {
         }
     }
 
+    /**
+     * Deterministically hides all overlay windows and waits until SurfaceFlinger delivers a fresh
+     * post-hide frame to [ScreenCaptureEngine] so 100% of the full page is captured cleanly.
+     */
     private suspend fun grabCleanBitmap(
         engine: ScreenCaptureEngine,
         hideOverlay: Boolean,
@@ -586,13 +639,17 @@ class CurtainOverlayService : Service() {
             return withContext(Dispatchers.Default) { engine.copyLatestBitmap() }
         }
         return try {
+            val seqBeforeHide = engine.frameCounter.get()
+            engine.requestImmediateCapture(true)
             translationView?.visibility = View.INVISIBLE
             handleView?.visibility = View.INVISIBLE
-            delay(110L)
-            withContext(Dispatchers.Default) { engine.copyLatestBitmap() }
+            languagePopup?.visibility = View.INVISIBLE
+            engine.awaitCleanBitmapAfter(afterSeq = seqBeforeHide, settleDelayMs = 60L, timeoutMs = 420L)
         } finally {
+            engine.requestImmediateCapture(false)
             translationView?.visibility = View.VISIBLE
             handleView?.visibility = View.VISIBLE
+            languagePopup?.visibility = View.VISIBLE
         }
     }
 
@@ -612,7 +669,6 @@ class CurtainOverlayService : Service() {
                     WindowInsets.Type.displayCutout(),
             )
             realStatusBarPx = sysInsets.top.toFloat().coerceAtLeast(36f * d)
-            // Keep the draggable handle safely BELOW the status bar & notification pull-down zone
             handleMinTopPx = realStatusBarPx + 58f * d
             handleMinBottomPx = sysInsets.bottom.toFloat().coerceAtLeast(32f * d) + 52f * d
         } else {
@@ -673,9 +729,9 @@ class CurtainOverlayService : Service() {
     private fun teardownSession() {
         autoScanJob?.cancel()
         autoScanJob = null
+        dismissLanguagePopup()
         translationView?.let { runCatching { windowManager.removeView(it) } }
         translationView = null
-        translationParams = null
         handleView?.let { runCatching { windowManager.removeView(it) } }
         handleView = null
         handleParams = null
@@ -691,6 +747,7 @@ class CurtainOverlayService : Service() {
         lastRenderedBlocks = emptyList()
         lastProcessedFrameCount = 0L
         lastPostPaintSignature = null
+        lastScannedLangPair = null
     }
 
     private fun stopAllAndFinish() {

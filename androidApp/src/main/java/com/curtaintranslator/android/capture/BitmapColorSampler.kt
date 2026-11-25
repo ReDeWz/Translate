@@ -15,9 +15,8 @@ object BitmapColorSampler {
     )
 
     /**
-     * Recovers the exact background color outside the OCR box, the exact foreground text color
-     * inside the OCR box (e.g., bright white headings vs muted grey body text), and estimates
-     * whether the original text is bold so the replacement blends seamlessly with zero borders.
+     * Recovers exact background color outside the OCR box, exact foreground text color inside the box,
+     * and bold weight estimate using primitive arrays (minimal GC overhead).
      */
     fun sampleStyle(
         bitmap: Bitmap,
@@ -37,40 +36,41 @@ object BitmapColorSampler {
         val outTop = (box.top.toInt() - padOut).coerceIn(0, h - 1)
         val outBottom = (box.bottom.toInt() + padOut).coerceIn(outTop, h - 1)
 
-        val bgRs = ArrayList<Int>(28)
-        val bgGs = ArrayList<Int>(28)
-        val bgBs = ArrayList<Int>(28)
+        val maxBgSamples = 24
+        val bgRs = IntArray(maxBgSamples)
+        val bgGs = IntArray(maxBgSamples)
+        val bgBs = IntArray(maxBgSamples)
+        var bgCount = 0
 
-        val hSteps = 8
+        val hSteps = 7
         for (i in 0..hSteps) {
             val x = outLeft + ((outRight - outLeft) * i) / hSteps
-            addRgb(bitmap, x, outTop, bgRs, bgGs, bgBs)
-            addRgb(bitmap, x, outBottom, bgRs, bgGs, bgBs)
+            bgCount = recordRgb(bitmap.getPixel(x, outTop), bgRs, bgGs, bgBs, bgCount)
+            bgCount = recordRgb(bitmap.getPixel(x, outBottom), bgRs, bgGs, bgBs, bgCount)
         }
         val vSteps = 4
         for (i in 1 until vSteps) {
             val y = outTop + ((outBottom - outTop) * i) / vSteps
-            addRgb(bitmap, outLeft, y, bgRs, bgGs, bgBs)
-            addRgb(bitmap, outRight, y, bgRs, bgGs, bgBs)
+            bgCount = recordRgb(bitmap.getPixel(outLeft, y), bgRs, bgGs, bgBs, bgCount)
+            bgCount = recordRgb(bitmap.getPixel(outRight, y), bgRs, bgGs, bgBs, bgCount)
         }
 
-        val bgR = median(bgRs, 30)
-        val bgG = median(bgGs, 30)
-        val bgB = median(bgBs, 30)
+        val bgR = medianOfPrefix(bgRs, bgCount, 30)
+        val bgG = medianOfPrefix(bgGs, bgCount, 30)
+        val bgB = medianOfPrefix(bgBs, bgCount, 30)
         val bgColor = Color.argb(255, bgR, bgG, bgB)
 
-        // Sample interior pixels to recover exact original foreground text color & stroke density
         val inLeft = box.left.toInt().coerceIn(0, w - 1)
         val inRight = box.right.toInt().coerceIn(inLeft, w - 1)
         val inTop = box.top.toInt().coerceIn(0, h - 1)
         val inBottom = box.bottom.toInt().coerceIn(inTop, h - 1)
 
-        data class FgCandidate(val dist: Int, val r: Int, val g: Int, val b: Int)
-        val fgPixels = ArrayList<FgCandidate>(64)
-        var totalSamples = 0
+        val cols = 14
+        val rows = 7
+        val totalSamples = cols * rows
+        val fgPacked = LongArray(totalSamples)
+        var fgCount = 0
 
-        val cols = 16
-        val rows = 8
         for (rIdx in 1..rows) {
             val y = inTop + ((inBottom - inTop) * rIdx) / (rows + 1)
             for (cIdx in 1..cols) {
@@ -80,20 +80,28 @@ object BitmapColorSampler {
                 val pg = Color.green(p)
                 val pb = Color.blue(p)
                 val dist = abs(pr - bgR) + abs(pg - bgG) + abs(pb - bgB)
-                totalSamples++
                 if (dist >= 55) {
-                    fgPixels.add(FgCandidate(dist, pr, pg, pb))
+                    // Pack distance in upper 32 bits (negated for descending sort) + RGB in lower 24 bits
+                    fgPacked[fgCount++] = ((1000L - dist) shl 24) or (p.toLong() and 0xFFFFFFL)
                 }
             }
         }
 
-        val textColor = if (fgPixels.size >= 4) {
-            fgPixels.sortByDescending { it.dist }
-            val topCount = (fgPixels.size * 0.45f).toInt().coerceAtLeast(3)
-            val topSlice = fgPixels.subList(0, topCount)
-            val fgR = median(topSlice.map { it.r }, 240)
-            val fgG = median(topSlice.map { it.g }, 240)
-            val fgB = median(topSlice.map { it.b }, 240)
+        val textColor = if (fgCount >= 4) {
+            fgPacked.sort(0, fgCount)
+            val topCount = (fgCount * 0.45f).toInt().coerceAtLeast(3)
+            val fgRs = IntArray(topCount)
+            val fgGs = IntArray(topCount)
+            val fgBs = IntArray(topCount)
+            for (i in 0 until topCount) {
+                val rgb = fgPacked[i].toInt()
+                fgRs[i] = (rgb ushr 16) and 0xFF
+                fgGs[i] = (rgb ushr 8) and 0xFF
+                fgBs[i] = rgb and 0xFF
+            }
+            val fgR = medianOfPrefix(fgRs, topCount, 240)
+            val fgG = medianOfPrefix(fgGs, topCount, 240)
+            val fgB = medianOfPrefix(fgBs, topCount, 240)
             val fgDist = abs(fgR - bgR) + abs(fgG - bgG) + abs(fgB - bgB)
             if (fgDist >= 100) {
                 Color.argb(255, fgR, fgG, fgB)
@@ -104,7 +112,7 @@ object BitmapColorSampler {
             ContrastMath.chooseContrastTextColor(bgColor)
         }
 
-        val strokeRatio = if (totalSamples > 0) fgPixels.size.toFloat() / totalSamples else 0f
+        val strokeRatio = fgCount.toFloat() / totalSamples
         val lineHeightDp = if (density > 0f) averageLineHeightPx / density else 0f
         val isBold = lineHeightDp >= 18.0f || (lineHeightDp >= 15.2f && strokeRatio >= 0.21f)
 
@@ -115,24 +123,13 @@ object BitmapColorSampler {
         )
     }
 
-    private fun addRgb(
-        bitmap: Bitmap,
-        x: Int,
-        y: Int,
-        rs: MutableList<Int>,
-        gs: MutableList<Int>,
-        bs: MutableList<Int>,
-    ) {
-        val pixel = bitmap.getPixel(x, y)
-        rs.add(Color.red(pixel))
-        gs.add(Color.green(pixel))
-        bs.add(Color.blue(pixel))
-    }
-
-    private fun median(values: List<Int>, fallback: Int): Int {
-        if (values.isEmpty()) return fallback
-        val sorted = values.sorted()
-        return sorted[sorted.size / 2]
+    /**
+     * Single canonical helper for computing a status-bar-immune screen signature across the content area.
+     */
+    fun computeContentSignature(bitmap: Bitmap, statusBarPx: Int, bottomInsetPx: Int): IntArray {
+        val topPx = statusBarPx + 14
+        val bottomPx = (bitmap.height - bottomInsetPx / 2).coerceAtLeast(topPx + 80)
+        return computeRegionSignature(bitmap, topPx, bottomPx)
     }
 
     fun computeRegionSignature(bitmap: Bitmap, topPx: Int, bottomPx: Int): IntArray {
@@ -152,8 +149,7 @@ object BitmapColorSampler {
             for (c in 0 until cols) {
                 val x = ((w - 1) * (c + 1)) / (cols + 1)
                 val p = bitmap.getPixel(x, y)
-                val luma = (Color.red(p) * 3 + Color.green(p) * 6 + Color.blue(p)) / 10
-                out[idx++] = luma
+                out[idx++] = (Color.red(p) * 3 + Color.green(p) * 6 + Color.blue(p)) / 10
             }
         }
         return out
@@ -165,7 +161,20 @@ object BitmapColorSampler {
         for (i in current.indices) {
             diffSum += abs(previous[i] - current[i])
         }
-        val avgDiff = diffSum.toDouble() / current.size
-        return avgDiff >= threshold
+        return (diffSum.toDouble() / current.size) >= threshold
+    }
+
+    private fun recordRgb(pixel: Int, rs: IntArray, gs: IntArray, bs: IntArray, idx: Int): Int {
+        if (idx >= rs.size) return idx
+        rs[idx] = Color.red(pixel)
+        gs[idx] = Color.green(pixel)
+        bs[idx] = Color.blue(pixel)
+        return idx + 1
+    }
+
+    private fun medianOfPrefix(arr: IntArray, count: Int, fallback: Int): Int {
+        if (count <= 0) return fallback
+        arr.sort(0, count)
+        return arr[count / 2]
     }
 }

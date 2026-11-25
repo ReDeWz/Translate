@@ -18,6 +18,48 @@ enum class CurtainDirection {
     }
 }
 
+enum class LineThickness(val dp: Float, val label: String) {
+    THIN(1.5f, "Fina"),
+    MEDIUM(2.5f, "Media"),
+    THICK(4.0f, "Gruesa"),
+}
+
+data class LineColorPreset(
+    val name: String,
+    val argb: Int,
+)
+
+object CurtainLineColors {
+    val PURPLE: Int = 0xFFA78BFA.toInt()
+    val WHITE: Int = 0xFFFFFFFF.toInt()
+    val BLACK: Int = 0xFF111827.toInt()
+    val PINK: Int = 0xFFF472B6.toInt()
+    val CYAN: Int = 0xFF38BDF8.toInt()
+    val GREEN: Int = 0xFF4ADE80.toInt()
+    val ORANGE: Int = 0xFFFB923C.toInt()
+    val RED: Int = 0xFFF87171.toInt()
+
+    val presets: List<LineColorPreset> = listOf(
+        LineColorPreset("Morado", PURPLE),
+        LineColorPreset("Blanco", WHITE),
+        LineColorPreset("Negro", BLACK),
+        LineColorPreset("Rosa", PINK),
+        LineColorPreset("Azul", CYAN),
+        LineColorPreset("Verde", GREEN),
+        LineColorPreset("Naranja", ORANGE),
+        LineColorPreset("Rojo", RED),
+    )
+}
+
+data class ToolbarIconsConfig(
+    val showLanguagePicker: Boolean = true,
+    val showDirectionButton: Boolean = true,
+    val showScanButton: Boolean = true,
+    val showAutoToggle: Boolean = true,
+    val showMinimalToggle: Boolean = true,
+    val showCloseButton: Boolean = true,
+)
+
 data class LanguageOption(
     val code: String,
     val displayName: String,
@@ -27,8 +69,8 @@ object SupportedLanguages {
     val all: List<LanguageOption> = listOf(
         LanguageOption("en", "English"),
         LanguageOption("es", "Español"),
-        LanguageOption("fr", "Français"),
         LanguageOption("de", "Deutsch"),
+        LanguageOption("fr", "Français"),
         LanguageOption("it", "Italiano"),
         LanguageOption("pt", "Português"),
         LanguageOption("ja", "日本語"),
@@ -48,6 +90,10 @@ data class CurtainConfig(
     val targetLang: String = "es",
     val autoScanEnabled: Boolean = true,
     val solidOpaqueMode: Boolean = true,
+    val minimalLineOnly: Boolean = false,
+    val lineColorArgb: Int = CurtainLineColors.PURPLE,
+    val lineThickness: LineThickness = LineThickness.MEDIUM,
+    val toolbarIcons: ToolbarIconsConfig = ToolbarIconsConfig(),
 )
 
 data class BoundingBox(

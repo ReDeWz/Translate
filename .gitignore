@@ -1,6 +1,7 @@
 # Gradle & Build outputs
 .gradle/
 **/build/
+apk/
 local.properties
 
 # IDE

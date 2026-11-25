@@ -27,6 +27,7 @@ class MlKitLanguageDetector {
             confidence = top?.confidence ?: 0f,
             sourceLang = sourceLang,
             targetLang = targetLang,
+            sampleText = text,
         )
     }
 
