@@ -1,0 +1,90 @@
+package com.curtaintranslator.desktop.translation
+
+import com.curtaintranslator.shared.translation.LanguageFilter
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+class DesktopTranslationProvidersTest {
+
+    @Test
+    fun fastWebParserJoinsMultiSentenceSegmentsCleanly() {
+        val raw = """[[["Encuentra notas relacionadas. ","Find related notes. ",null,null,10],["Tu enlace de IA.","Your AI link.",null,null,10]],null,"en"]"""
+        val translated = FastWebTranslationProvider.parseSingleTranslateResponse(raw)
+        assertEquals("Encuentra notas relacionadas. Tu enlace de IA.", translated)
+    }
+
+    @Test
+    fun ollamaParserExtractsJsonArrayAndStripsThinkingTagsAndCodeFences() {
+        val rawAssistantContent = """
+            <think>
+            Let me translate these two strings accurately into Spanish.
+            </think>
+            ```json
+            ["Encuentra notas relacionadas", "Vista de gráficos interactiva"]
+            ```
+        """.trimIndent()
+
+        val originals = listOf("Find related notes", "Interactive graph view")
+        val mapped = OllamaTranslationProvider.parseBatchReply(rawAssistantContent, originals)
+        assertEquals("Encuentra notas relacionadas", mapped["Find related notes"])
+        assertEquals("Vista de gráficos interactiva", mapped["Interactive graph view"])
+    }
+
+    @Test
+    fun ollamaParserAlsoHandlesIndexedJsonObjectFallback() {
+        val raw = """{"0":"Conexiones inteligentes","1":"Generar MOCs dinámicos"}"""
+        val originals = listOf("Smart Connections", "Generate dynamic MOCs")
+        val mapped = OllamaTranslationProvider.parseBatchReply(raw, originals)
+        assertEquals("Conexiones inteligentes", mapped["Smart Connections"])
+        assertEquals("Generar MOCs dinámicos", mapped["Generate dynamic MOCs"])
+    }
+
+    @Test
+    fun deepLSelectsFreeEndpointForFxKeysAndParsesTranslations() {
+        assertEquals(
+            "https://api-free.deepl.com/v2/translate",
+            DeepLTranslationProvider.endpointForKey("abc12345-6789:fx"),
+        )
+        assertEquals(
+            "https://api.deepl.com/v2/translate",
+            DeepLTranslationProvider.endpointForKey("pro-live-key-9999"),
+        )
+
+        val response = """{"translations":[{"detected_source_language":"EN","text":"Gráfico de contribución"},{"detected_source_language":"EN","text":"Vista de gráficos"}]}"""
+        val mapped = DeepLTranslationProvider.parseResponse(
+            response,
+            listOf("Contribution Graph", "Charts View"),
+        )
+        assertEquals("Gráfico de contribución", mapped["Contribution Graph"])
+        assertEquals("Vista de gráficos", mapped["Charts View"])
+    }
+
+    @Test
+    fun languageHeuristicProtectsSpanishUiDuringEnToEsWhileAllowingEnglish() {
+        val spanishUi = DesktopLanguageHeuristic.detect("Activar cortina traductora en tu pantalla")
+        assertEquals("es", spanishUi.languageCode)
+        assertFalse(
+            LanguageFilter.shouldTranslate(
+                detectedLang = spanishUi.languageCode,
+                confidence = spanishUi.confidence,
+                sourceLang = "en",
+                targetLang = "es",
+                sampleText = "Activar cortina traductora en tu pantalla",
+            ),
+        )
+
+        val englishText = DesktopLanguageHeuristic.detect("Find related notes and excerpts while writing in your vault")
+        assertEquals("en", englishText.languageCode)
+        assertTrue(
+            LanguageFilter.shouldTranslate(
+                detectedLang = englishText.languageCode,
+                confidence = englishText.confidence,
+                sourceLang = "en",
+                targetLang = "es",
+                sampleText = "Find related notes and excerpts while writing in your vault",
+            ),
+        )
+    }
+}
