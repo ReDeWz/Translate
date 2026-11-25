@@ -239,6 +239,7 @@ class DesktopCurtainController : Closeable {
 
             canvasWindow?.showOverlay()
             handleWindow?.showHandle()
+            handleWindow?.let { Win32OverlayBridge.raiseTopmost(it) }
             val excludedOk = canvasWindow?.let { Win32OverlayBridge.excludeFromCapture(it) } ?: false
             _state.update { it.copy(excludeFromCaptureVerified = excludedOk) }
 
@@ -455,18 +456,29 @@ class DesktopCurtainController : Closeable {
             )
         }
 
+        val translationFailed = filteredBlocks.isNotEmpty() && built.isEmpty()
+        if (translationFailed) {
+            // Allow automatic retry on next scan cycle rather than staying stuck on 0 blocks
+            lastSignature = null
+        }
+
         lastPublishedBlocks = built
         withContext(Dispatchers.Swing) {
             if (epoch == scanEpoch.get() && _state.value.isActive) {
                 canvasWindow?.setTranslatedBlocks(built)
-                Win32OverlayBridge.raiseTopmost(handleWindow ?: return@withContext)
+                handleWindow?.let { Win32OverlayBridge.raiseTopmost(it) }
+                val summary = if (translationFailed) {
+                    "Aviso: ${filteredBlocks.size} bloques detectados sin traducción (revisa red/motor) · OCR ${ocrResult.ocrLatencyMs} ms"
+                } else {
+                    "Traducidos ${built.size} bloques · OCR ${ocrResult.ocrLatencyMs} ms · Trad ${translateMs} ms"
+                }
                 _state.update {
                     it.copy(
                         isScanning = false,
                         lastOcrMs = ocrResult.ocrLatencyMs,
                         lastTranslateMs = translateMs,
                         translatedBlockCount = built.size,
-                        statusText = "Traducidos ${built.size} bloques · OCR ${ocrResult.ocrLatencyMs} ms · Trad ${translateMs} ms",
+                        statusText = summary,
                     )
                 }
                 syncOverlayWindowsOnEdt()
@@ -480,7 +492,7 @@ class DesktopCurtainController : Closeable {
 
         val loop = scope.launch {
             while (isActive && _state.value.isActive && _state.value.config.autoScanEnabled) {
-                delay(340L)
+                delay(220L)
                 if (runningEpoch.get() != 0) continue
                 val monitor = _state.value.selectedMonitor ?: continue
                 val probe = runCatching {
@@ -490,7 +502,7 @@ class DesktopCurtainController : Closeable {
                 val sig = screenCapture.computeScreenSignature(probe)
                 if (screenCapture.hasScreenChanged(lastSignature, sig)) {
                     // Brief scroll-settle debounce so wheel scrolling stops before OCR fires
-                    delay(200L)
+                    delay(120L)
                     if (isActive && _state.value.isActive && _state.value.config.autoScanEnabled) {
                         triggerScan(force = false)
                     }

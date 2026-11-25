@@ -83,7 +83,7 @@ class DesktopScreenCapture {
         )
     }
 
-    fun hasScreenChanged(previous: IntArray?, current: IntArray, threshold: Double = 4.5): Boolean =
+    fun hasScreenChanged(previous: IntArray?, current: IntArray, threshold: Double = 2.8): Boolean =
         PixelStyleSampler.hasRegionChanged(previous, current, threshold)
 
     @Synchronized

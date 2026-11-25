@@ -157,7 +157,7 @@ class DesktopHandleWindow(
             val dirArrow = when (config.direction) {
                 CurtainDirection.ABOVE_TRANSLATED -> "↑"
                 CurtainDirection.BELOW_TRANSLATED -> "↓"
-                CurtainDirection.BAND_ONLY -> "▭"
+                CurtainDirection.BAND_ONLY -> "≡"
             }
             val label = "$dirArrow ${config.sourceLang.uppercase()}→${config.targetLang.uppercase()}"
             val w = 88
@@ -165,13 +165,13 @@ class DesktopHandleWindow(
             cursorX += w + 5
         }
         if (icons.showDirectionButton) {
-            val w = 30
-            out.add(HitButton(ButtonId.DIRECTION, Rectangle(cursorX, btnY, w, btnH), "⇅", "Invertir cortina"))
+            val w = 32
+            out.add(HitButton(ButtonId.DIRECTION, Rectangle(cursorX, btnY, w, btnH), "↑↓", "Invertir cortina"))
             cursorX += w + 4
         }
         if (icons.showScanButton) {
             val w = 30
-            out.add(HitButton(ButtonId.SCAN, Rectangle(cursorX, btnY, w, btnH), "↻", "Reescanear ahora"))
+            out.add(HitButton(ButtonId.SCAN, Rectangle(cursorX, btnY, w, btnH), "R", "Reescanear ahora"))
             cursorX += w + 4
         }
         if (icons.showAutoToggle) {
@@ -194,7 +194,7 @@ class DesktopHandleWindow(
         }
         if (icons.showCloseButton) {
             val w = 30
-            out.add(HitButton(ButtonId.CLOSE, Rectangle(cursorX, btnY, w, btnH), "✕", "Cerrar cortina", danger = true))
+            out.add(HitButton(ButtonId.CLOSE, Rectangle(cursorX, btnY, w, btnH), "×", "Cerrar cortina", danger = true))
         }
         return out
     }

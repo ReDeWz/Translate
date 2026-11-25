@@ -2,21 +2,19 @@
 setlocal
 set "ROOT=%~dp0"
 if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
-set "DIST=%ROOT%\desktopApp\build\install\desktopApp"
-set "OCR_EXE=%DIST%\bin\win-ocr-helper.exe"
-set "LIB_DIR=%DIST%\lib"
+set "DIST=%ROOT%\desktopApp\build\dist-current"
 
-if not exist "%LIB_DIR%\desktopApp.jar" goto :build_first
-if not exist "%OCR_EXE%" goto :build_first
+if not exist "%DIST%\lib\desktopApp.jar" goto :build_first
+if not exist "%DIST%\bin\win-ocr-helper.exe" goto :build_first
 goto :launch
 
 :build_first
-echo Compilando Curtain Translator para PC por primera vez...
+echo Compilando Curtain Translator para PC...
 set "GRADLE_USER_HOME=D:\Android\gradle-home"
 set "TEMP=D:\Android\tmp"
 set "TMP=D:\Android\tmp"
 pushd "%ROOT%"
-call "%ROOT%\gradlew.bat" :desktopApp:installDist --console=plain
+call "%ROOT%\gradlew.bat" :desktopApp:stageRuntime --console=plain
 set "ERR=%ERRORLEVEL%"
 popd
 if not "%ERR%"=="0" (
@@ -37,5 +35,12 @@ if not defined JAVAW (
     exit /b 1
 )
 
-start "Curtain Translator PC" "%JAVAW%" -Dfile.encoding=UTF-8 -Dsun.java2d.noddraw=true -Dcurtain.ocr.helper="%OCR_EXE%" -cp "%LIB_DIR%\*" com.curtaintranslator.desktop.MainKt
+rem Copy runtime to a unique temp directory so Gradle can rebuild without file locks
+set "RUN_DIR=%TEMP%\curtain-translator-run-%RANDOM%%RANDOM%"
+mkdir "%RUN_DIR%\lib" >nul 2>&1
+mkdir "%RUN_DIR%\bin" >nul 2>&1
+copy /Y "%DIST%\lib\*" "%RUN_DIR%\lib\" >nul
+copy /Y "%DIST%\bin\win-ocr-helper.exe" "%RUN_DIR%\bin\win-ocr-helper.exe" >nul
+
+start "Curtain Translator PC" "%JAVAW%" -Dfile.encoding=UTF-8 -Dsun.java2d.noddraw=true -Dcurtain.ocr.helper="%RUN_DIR%\bin\win-ocr-helper.exe" -cp "%RUN_DIR%\lib\*" com.curtaintranslator.desktop.MainKt
 exit /b 0

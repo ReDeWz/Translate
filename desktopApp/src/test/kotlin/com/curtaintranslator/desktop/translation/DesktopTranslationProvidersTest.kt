@@ -16,6 +16,20 @@ class DesktopTranslationProvidersTest {
     }
 
     @Test
+    fun fastWebBatchParserHandlesFlatAndNestedJsonArrays() {
+        val originals = listOf("Smart Connections", "Extended Graph")
+        val flat = """["Conexiones inteligentes","Gráfico extendido"]"""
+        val parsedFlat = FastWebTranslationProvider.parseBatchTranslateResponse(flat, originals)
+        assertEquals("Conexiones inteligentes", parsedFlat["Smart Connections"])
+        assertEquals("Gráfico extendido", parsedFlat["Extended Graph"])
+
+        val nested = """[["Conexiones inteligentes","en"],["Gráfico extendido","en"]]"""
+        val parsedNested = FastWebTranslationProvider.parseBatchTranslateResponse(nested, originals)
+        assertEquals("Conexiones inteligentes", parsedNested["Smart Connections"])
+        assertEquals("Gráfico extendido", parsedNested["Extended Graph"])
+    }
+
+    @Test
     fun ollamaParserExtractsJsonArrayAndStripsThinkingTagsAndCodeFences() {
         val rawAssistantContent = """
             <think>

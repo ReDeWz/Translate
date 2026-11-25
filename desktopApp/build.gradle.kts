@@ -87,3 +87,13 @@ distributions {
         }
     }
 }
+
+val stageRuntime by tasks.registering(Sync::class) {
+    description = "Stages runnable JARs and win-ocr-helper.exe into build/dist-current for lock-free PC launches"
+    group = "distribution"
+    dependsOn(tasks.named("jar"), compileWinOcrHelper)
+    into(layout.buildDirectory.dir("dist-current"))
+    from(tasks.named("jar")) { into("lib") }
+    from(configurations.runtimeClasspath) { into("lib") }
+    from(compileWinOcrHelper) { into("bin") }
+}

@@ -99,7 +99,7 @@ class DesktopLanguagePopup(
             foreground = Color(241, 245, 249)
             font = Font("Segoe UI", Font.BOLD, 13)
         }
-        val closeBtn = styledPillButton("✕", Color(51, 65, 85), Color(226, 232, 240)) {
+        val closeBtn = styledPillButton("×", Color(51, 65, 85), Color(226, 232, 240)) {
             hidePopup()
             onDismiss()
         }
@@ -122,7 +122,7 @@ class DesktopLanguagePopup(
             isOpaque = false
             maximumSize = Dimension(320, 34)
         }
-        val swapBtn = styledPillButton("⇄ Invertir", Color(36, 44, 68), Color(226, 232, 240)) {
+        val swapBtn = styledPillButton("↔ Invertir", Color(36, 44, 68), Color(226, 232, 240)) {
             val prev = selectedSource
             selectedSource = selectedTarget
             selectedTarget = prev

@@ -74,9 +74,9 @@ class DesktopControlWindow(
     private val accentCyan = Color(56, 189, 248)
     private val dangerRed = Color(220, 38, 38)
 
-    private val toggleBtn = JButton("▶  Activar Cortina")
-    private val centerBtn = JButton("⌖ Centrar")
-    private val rescanBtn = JButton("↻ Escanear ya")
+    private val toggleBtn = JButton("Activar Cortina")
+    private val centerBtn = JButton("Centrar")
+    private val rescanBtn = JButton("Escanear ya")
     private val statusLabel = JLabel("Listo")
     private val metricsLabel = JLabel("WDA_EXCLUDEFROMCAPTURE · Sin parpadeo · 100% opaco + click-through")
 
@@ -92,20 +92,20 @@ class DesktopControlWindow(
 
     private val dirAboveBtn = JButton("↑ Arriba traducido")
     private val dirBelowBtn = JButton("↓ Abajo traducido")
-    private val dirBandBtn = JButton("▭ Banda")
+    private val dirBandBtn = JButton("≡ Banda")
     private val autoScanCheck = JCheckBox("Auto-escaneo inteligente al hacer scroll")
     private val minimalLineCheck = JCheckBox("Modo solo línea (ocultar barra de herramientas)")
 
     private val colorButtons = LinkedHashMap<Int, JButton>()
-    private val customColorBtn = JButton("🎨 Otro")
+    private val customColorBtn = JButton("Otro...")
     private val thicknessButtons = LinkedHashMap<LineThickness, JButton>()
 
     private val iconLangCheck = JCheckBox("Idioma")
-    private val iconDirCheck = JCheckBox("Invertir ⇅")
-    private val iconScanCheck = JCheckBox("Escanear ↻")
+    private val iconDirCheck = JCheckBox("Invertir ↑↓")
+    private val iconScanCheck = JCheckBox("Escanear R")
     private val iconAutoCheck = JCheckBox("Auto A")
     private val iconMinimalCheck = JCheckBox("Solo línea —")
-    private val iconCloseCheck = JCheckBox("Cerrar ✕")
+    private val iconCloseCheck = JCheckBox("Cerrar ×")
 
     init {
         defaultCloseOperation = DISPOSE_ON_CLOSE
@@ -225,7 +225,7 @@ class DesktopControlWindow(
             maximumSize = Dimension(Int.MAX_VALUE, 34)
         }
         styleCombo(monitorCombo)
-        val refreshMonBtn = JButton("↻").apply {
+        val refreshMonBtn = JButton("Detectar").apply {
             toolTipText = "Detectar monitores"
             styleSecondaryButton(this)
             addActionListener { controller.refreshMonitors() }
@@ -264,7 +264,7 @@ class DesktopControlWindow(
             maximumSize = Dimension(Int.MAX_VALUE, 40)
         }
         styleCombo(ollamaModelCombo)
-        val refreshOllamaBtn = JButton("↻").apply {
+        val refreshOllamaBtn = JButton("Actualizar").apply {
             toolTipText = "Actualizar modelos locales de Ollama"
             styleSecondaryButton(this)
             addActionListener { controller.refreshOllamaModelsAsync() }
@@ -309,7 +309,7 @@ class DesktopControlWindow(
         }
         styleLangCombo(sourceLangCombo)
         styleLangCombo(targetLangCombo)
-        val swapBtn = JButton("⇄").apply {
+        val swapBtn = JButton("↔").apply {
             styleSecondaryButton(this)
             addActionListener { controller.swapLanguages() }
         }
@@ -628,14 +628,14 @@ class DesktopControlWindow(
                 toggleBtn.text = "■  Detener Cortina"
                 toggleBtn.background = dangerRed
             } else {
-                toggleBtn.text = "▶  Activar Cortina"
+                toggleBtn.text = "Activar Cortina"
                 toggleBtn.background = accentPurple
             }
             centerBtn.isEnabled = s.isActive
             rescanBtn.isEnabled = s.isActive
 
             statusLabel.text = s.statusText
-            val captureTag = if (s.excludeFromCaptureVerified) "Captura limpia (WDA_EXCLUDEFROMCAPTURE ✓)" else "Windows 11 Click-Through"
+            val captureTag = if (s.excludeFromCaptureVerified) "Captura limpia (WDA_EXCLUDEFROMCAPTURE · OK)" else "Windows 11 Click-Through"
             metricsLabel.text = "$captureTag · Motor: ${s.engineType.label}"
 
             // Monitors
