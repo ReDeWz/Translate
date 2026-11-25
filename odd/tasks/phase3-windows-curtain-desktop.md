@@ -1,0 +1,27 @@
+# Phase 3: Windows Desktop Real-Time Curtain Translator (:desktopApp + :shared KMP)
+Branch: `feat/phase3-windows-desktop` | Delivery: `work-unit-commits` | Runner: `.\gradlew.bat :shared:jvmTest :androidApp:testDebugUnitTest :desktopApp:test :desktopApp:installDist`
+Engram mirror: `pending (Engram MCP tools unavailable in this runtime)`
+
+## Specs
+
+- **S1 — Shared KMP reuse on Windows Desktop:** Add `:desktopApp` Kotlin JVM module to `d:\Translator` consuming `:shared` (`CurtainModels`, `CurtainGeometry`, `TranslationCache`, `CachedTranslationPipeline`, `FrameDiffDetector`, `LanguageFilter`, `ContrastMath`, and newly extracted `PixelStyleSampler`) with zero duplicated domain logic.
+- **S2 — Native Windows 11 click-through 100%-opaque overlay without feedback loop:** Dual-window (plus quick language popup) Win32 overlay via JNA applying `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)` to all overlay windows (zero flicker/blink, zero feedback loop) and `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` to Window A (100% solid opaque seamless typography + 100% full-screen click-through & scroll-through), supporting multi-monitor selection (`DISPLAY1..3`) and global hotkeys (`Alt+Shift+T/I/L/R/C`).
+- **S3 — Fast native Windows OCR (`Windows.Media.Ocr`) + adaptive typography:** Persistent native Windows OCR helper (`Windows.Media.Ocr.OcrEngine` with automatic WIC Cubic upscaling for small desktop UI fonts) + fast 24-bit top-down BMP transfer + `OcrLayoutGrouper` horizontal column/card splitting and paragraph grouping + `:shared`'s `PixelStyleSampler` for borderless typography.
+- **S4 — Pluggable Desktop translation providers (0€ + Local Ollama AI + DeepL BYOK):** Implement `:shared`'s `TranslationProvider` with (1) `FastWebTranslationProvider` (HTTP/2 bounded concurrent, 0€), (2) `OllamaTranslationProvider` (`http://127.0.0.1:11434`, `think: false`, auto-detecting `qwen3.5:9b` / `gemma4:12b` on RTX 5060 Ti), and (3) `DeepLTranslationProvider` (Free `:fx` & Pro endpoints), plus `DesktopLanguageHeuristic` + unit tests.
+- **S5 — Full customization parity + instant 1-click PC launcher:** Control window with monitor picker, provider/Ollama model selector, language picker, direction (`↑`, `↓`, `▭`), Minimal Line-Only mode (alpha=2 invisible grab strip + double-click restore), 8 presets + custom RGB color picker, 3 thicknesses, 6 toggleable toolbar icons, in-overlay quick language popup, built-in dark Obsidian & light paper test cards, and genuine ASCII CRLF launcher `Abrir-Translator-PC.cmd`.
+
+## Tasks
+
+- [x] **T1** (S1): Add `:desktopApp` module to `settings.gradle.kts`, `gradle/libs.versions.toml`, `build.gradle.kts`, `desktopApp/build.gradle.kts`, and extract `PixelStyleSampler` into `:shared` — commit `b7f9980`, `2e5e9ba` | status: done
+- [x] **T2** (S3): Build & verify native Windows OCR worker (`WinOcrHelper.cs` with WIC Cubic upscaling) + `MonitorEnumerator` + `DesktopScreenCapture` (fast BMP writer) + `OcrLayoutGrouper` + `WindowsOcrEngine` — commit `2e5e9ba` | status: done
+- [x] **T3** (S4): Implement `FastWebTranslationProvider`, `OllamaTranslationProvider` (`think: false`), `DeepLTranslationProvider`, and `DesktopLanguageHeuristic` + TDD unit tests — commit `2e5e9ba` | status: done
+- [x] **T4** (S2, S5): Implement Win32 JNA interop (`Win32OverlayBridge`, `GlobalHotkeyManager`), `DesktopCurtainCanvasWindow`, `DesktopHandleWindow`, `DesktopLanguagePopup`, `DesktopCurtainController` (with `cacheMutex` thread safety), and `DesktopControlWindow` — commit `8f3bfed` | status: done
+- [x] **T5** (S1-S5): Run full test suite (32/32 passed across `:shared`, `:androidApp`, `:desktopApp`), build `installDist`, verify live OCR + `WDA_EXCLUDEFROMCAPTURE` + FastWeb + Ollama `qwen3.5:9b`, and create CRLF launcher `Abrir-Translator-PC.cmd` — commit `8f3bfed` | status: done
+
+## Log
+
+- **L1 (2026-11-25):** User request verbatim: `"Vale Hazla ahora para PC para irr testeando MUCHO MAS RAPIDO MEJOR Y LUEGO LA MEJORAMOS EN MOVIL VALE?"`
+- **L2 (2026-11-25):** Hardware verified on Windows 11: 3 monitors (`2560x1440` primary + two `1920x1080`, all scale 1.0), `Windows.Media.Ocr` (`en-GB`), built-in `csc.exe` + `Windows.*.winmd`, and Ollama live on `127.0.0.1:11434` (`gemma4:12b`, `qwen3.5:9b`, RTX 5060 Ti).
+- **L3 (2026-11-25):** Live OCR smoke benchmark discovered 2x upscaling boosted OCR text recall by ~8x on small UI text (`723` -> `5804` JSON chars); integrated hardware WIC Cubic upscaling directly into `WinOcrHelper.cs` with inverse coordinate scaling.
+- **L4 (2026-11-25):** Initial independent read-only verifier (`ce475b14-9aa7-4438-a106-97fb680d9db1`) flagged 4 blockers (scanInFlight epoch race + mutex stall, transient/empty-key cache poisoning, oversized >2600px OCR downscaling, OCR worker crash retry & stderr drain). All 4 blockers + minor nits fixed in `986ee02` with 3 new regression tests.
+- **L5 (2026-11-25):** Independent read-only re-verification (`ce475b14-9aa7-4438-a106-97fb680d9db1`) returned **PASS** (0 blockers remaining, SHA-256 matched `installDist` artifacts). Final `--rerun-tasks` run: **35/35 tests passing** (`:shared:jvmTest` 19/19, `:desktopApp:test` 14/14 including live Windows 11 `Windows.Media.Ocr` standard + 3200×1800 downscaling + `WDA_EXCLUDEFROMCAPTURE`, `:androidApp:testDebugUnitTest` 2/2). Live translation verified on FastWeb (554ms cold) and Ollama `qwen3.5:9b` (`think: false`, exact JSON array). `Abrir-Translator-PC.cmd` verified 41 CRLF ASCII lines + clean startup with empty stderr.
