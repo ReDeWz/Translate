@@ -40,12 +40,12 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.swing.Swing
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.Closeable
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import javax.swing.SwingUtilities
 
 data class DesktopCurtainState(
     val isActive: Boolean = false,
@@ -77,8 +77,9 @@ class DesktopCurtainController : Closeable {
     private val screenCapture = DesktopScreenCapture()
     private val ocrEngine = WindowsOcrEngine()
 
-    private val sharedCache = TranslationCache(maxEntries = 1200)
-    private val cacheMutex = Mutex()
+    @Volatile
+    private var activeCache = TranslationCache(maxEntries = 1200)
+    private val cacheReadWriteLock = Any()
     private val fastWebProvider = FastWebTranslationProvider()
     private val ollamaProvider = OllamaTranslationProvider(
         modelNameProvider = { _state.value.selectedOllamaModel },
@@ -87,10 +88,6 @@ class DesktopCurtainController : Closeable {
         apiKeyProvider = { _state.value.deepLApiKey },
     )
 
-    private val fastWebPipeline = CachedTranslationPipeline(fastWebProvider, sharedCache)
-    private val ollamaPipeline = CachedTranslationPipeline(ollamaProvider, sharedCache)
-    private val deepLPipeline = CachedTranslationPipeline(deepLProvider, sharedCache)
-
     private val _state = MutableStateFlow(DesktopCurtainState())
     val state: StateFlow<DesktopCurtainState> = _state.asStateFlow()
 
@@ -98,10 +95,11 @@ class DesktopCurtainController : Closeable {
     private var handleWindow: DesktopHandleWindow? = null
     private var languagePopup: DesktopLanguagePopup? = null
 
-    private var autoScanJob: Job? = null
-    private var scanJob: Job? = null
-    private val scanInFlight = AtomicBoolean(false)
+    private val autoScanJob = AtomicReference<Job?>(null)
+    private val scanJob = AtomicReference<Job?>(null)
     private val scanEpoch = AtomicInteger(0)
+    private val runningEpoch = AtomicInteger(0)
+    private val closed = AtomicBoolean(false)
 
     @Volatile
     private var lastSignature: IntArray? = null
@@ -175,27 +173,39 @@ class DesktopCurtainController : Closeable {
     fun setEngineType(engine: TranslationEngineType) {
         if (_state.value.engineType == engine) return
         _state.update { it.copy(engineType = engine) }
-        scope.launch {
-            cacheMutex.withLock { sharedCache.clear() }
-            if (_state.value.isActive) {
-                triggerScan(force = true)
-            }
-        }
+        resetCacheAndRescan(rescan = _state.value.isActive && (engine != TranslationEngineType.DEEPL_API || _state.value.deepLApiKey.isNotBlank()))
     }
 
     fun setSelectedOllamaModel(model: String) {
         if (model.startsWith("(")) return
+        if (_state.value.selectedOllamaModel == model) return
         _state.update { it.copy(selectedOllamaModel = model) }
         if (_state.value.isActive && _state.value.engineType == TranslationEngineType.OLLAMA_LOCAL) {
-            scope.launch {
-                cacheMutex.withLock { sharedCache.clear() }
-                triggerScan(force = true)
-            }
+            resetCacheAndRescan(rescan = true)
         }
     }
 
     fun setDeepLApiKey(key: String) {
-        _state.update { it.copy(deepLApiKey = key.trim()) }
+        val trimmed = key.trim()
+        val changed = _state.value.deepLApiKey != trimmed
+        _state.update { it.copy(deepLApiKey = trimmed) }
+        if (changed) {
+            synchronized(cacheReadWriteLock) {
+                activeCache = TranslationCache(maxEntries = 1200)
+            }
+        }
+    }
+
+    private fun resetCacheAndRescan(rescan: Boolean) {
+        scanEpoch.incrementAndGet()
+        runningEpoch.set(0)
+        scanJob.getAndSet(null)?.cancel()
+        synchronized(cacheReadWriteLock) {
+            activeCache = TranslationCache(maxEntries = 1200)
+        }
+        if (rescan) {
+            triggerScan(force = true)
+        }
     }
 
     fun startCurtain() {
@@ -240,27 +250,25 @@ class DesktopCurtainController : Closeable {
 
     fun stopCurtain() {
         scanEpoch.incrementAndGet()
-        autoScanJob?.cancel()
-        autoScanJob = null
-        scanJob?.cancel()
-        scanJob = null
-        scanInFlight.set(false)
+        runningEpoch.set(0)
+        autoScanJob.getAndSet(null)?.cancel()
+        scanJob.getAndSet(null)?.cancel()
         lastSignature = null
         lastPublishedBlocks = emptyList()
+        _state.update {
+            it.copy(
+                isActive = false,
+                isScanning = false,
+                translatedBlockCount = 0,
+                statusText = "Cortina detenida · Pulsa Activar o Alt+Shift+T",
+            )
+        }
 
         scope.launch(Dispatchers.Swing) {
             languagePopup?.hidePopup()
             handleWindow?.hideHandle()
             canvasWindow?.clearBlocks()
             canvasWindow?.hideOverlay()
-            _state.update {
-                it.copy(
-                    isActive = false,
-                    isScanning = false,
-                    translatedBlockCount = 0,
-                    statusText = "Cortina detenida · Pulsa Activar o Alt+Shift+T",
-                )
-            }
         }
     }
 
@@ -306,8 +314,7 @@ class DesktopCurtainController : Closeable {
         updateConfig { it.copy(autoScanEnabled = enabled) }
         if (_state.value.isActive) {
             if (enabled) restartAutoScanLoop() else {
-                autoScanJob?.cancel()
-                autoScanJob = null
+                autoScanJob.getAndSet(null)?.cancel()
             }
         }
     }
@@ -335,34 +342,44 @@ class DesktopCurtainController : Closeable {
         if (!_state.value.isActive) return
         val monitor = _state.value.selectedMonitor ?: return
 
-        if (force) {
-            scanEpoch.incrementAndGet()
+        val epoch: Int = if (force) {
+            val next = scanEpoch.incrementAndGet()
+            runningEpoch.set(next)
             lastSignature = null
-            scanJob?.cancel()
-            scanInFlight.set(false)
+            scanJob.getAndSet(null)?.cancel()
+            next
+        } else {
+            if (runningEpoch.get() != 0) return
+            val next = scanEpoch.incrementAndGet()
+            if (!runningEpoch.compareAndSet(0, next)) return
+            next
         }
-        if (!scanInFlight.compareAndSet(false, true)) return
 
-        val epoch = scanEpoch.get()
-        scanJob = scope.launch {
+        val launched = scope.launch {
             try {
                 performScanPipeline(monitor, epoch, force)
             } catch (_: CancellationException) {
                 // Superseded by newer manual scan or stop
             } catch (t: Throwable) {
-                _state.update {
-                    it.copy(
-                        isScanning = false,
-                        statusText = "Error al escanear: ${t.message ?: t.javaClass.simpleName}",
-                    )
+                if (scanEpoch.get() == epoch) {
+                    _state.update {
+                        it.copy(
+                            isScanning = false,
+                            statusText = "Error al escanear: ${t.message ?: t.javaClass.simpleName}",
+                        )
+                    }
                 }
             } finally {
-                scanInFlight.set(false)
+                // Only clear runningEpoch if we are still the latest active scan (never clobber a replacement scan!)
+                if (runningEpoch.compareAndSet(epoch, 0)) {
+                    _state.update { it.copy(isScanning = false) }
+                }
                 withContext(Dispatchers.Swing) {
                     syncOverlayWindowsOnEdt()
                 }
             }
         }
+        scanJob.set(launched)
     }
 
     private suspend fun performScanPipeline(monitor: MonitorInfo, epoch: Int, force: Boolean) {
@@ -405,14 +422,13 @@ class DesktopCurtainController : Closeable {
         }
 
         val translateStartNs = System.nanoTime()
-        val pipeline = activePipeline()
-        val translatedMap = cacheMutex.withLock {
-            pipeline.translateAll(
-                texts = filteredBlocks.map { it.text },
-                sourceLang = cfg.sourceLang,
-                targetLang = cfg.targetLang,
-            )
-        }
+        val cacheSnapshot = activeCache
+        val translatedMap = translateWithSnapshotCache(
+            cache = cacheSnapshot,
+            texts = filteredBlocks.map { it.text },
+            sourceLang = cfg.sourceLang,
+            targetLang = cfg.targetLang,
+        )
         val translateMs = (System.nanoTime() - translateStartNs) / 1_000_000L
 
         if (epoch != scanEpoch.get() || !_state.value.isActive) return
@@ -459,13 +475,13 @@ class DesktopCurtainController : Closeable {
     }
 
     private fun restartAutoScanLoop() {
-        autoScanJob?.cancel()
+        autoScanJob.getAndSet(null)?.cancel()
         if (!_state.value.config.autoScanEnabled) return
 
-        autoScanJob = scope.launch {
+        val loop = scope.launch {
             while (isActive && _state.value.isActive && _state.value.config.autoScanEnabled) {
                 delay(340L)
-                if (scanInFlight.get()) continue
+                if (runningEpoch.get() != 0) continue
                 val monitor = _state.value.selectedMonitor ?: continue
                 val probe = runCatching {
                     withContext(Dispatchers.IO) { screenCapture.captureMonitor(monitor) }
@@ -481,12 +497,56 @@ class DesktopCurtainController : Closeable {
                 }
             }
         }
+        autoScanJob.set(loop)
     }
 
-    private fun activePipeline(): CachedTranslationPipeline = when (_state.value.engineType) {
-        TranslationEngineType.FAST_WEB -> fastWebPipeline
-        TranslationEngineType.OLLAMA_LOCAL -> ollamaPipeline
-        TranslationEngineType.DEEPL_API -> deepLPipeline
+    /**
+     * Looks up cached translations under a short lock, runs network/LLM provider I/O completely
+     * lock-free so engine switches never stall, and commits only real non-empty translations back.
+     */
+    private suspend fun translateWithSnapshotCache(
+        cache: TranslationCache,
+        texts: List<String>,
+        sourceLang: String,
+        targetLang: String,
+    ): Map<String, String> {
+        if (texts.isEmpty()) return emptyMap()
+        if (sourceLang == targetLang) return texts.associateWith { it }
+
+        val hits = LinkedHashMap<String, String>(texts.size)
+        val misses = mutableListOf<String>()
+        synchronized(cacheReadWriteLock) {
+            for (raw in texts) {
+                val cached = cache.get(sourceLang, targetLang, raw)
+                if (cached != null) {
+                    hits[raw] = cached
+                } else {
+                    misses.add(raw)
+                }
+            }
+        }
+        if (misses.isEmpty()) return hits
+
+        val provider = when (_state.value.engineType) {
+            TranslationEngineType.FAST_WEB -> fastWebProvider
+            TranslationEngineType.OLLAMA_LOCAL -> ollamaProvider
+            TranslationEngineType.DEEPL_API -> deepLProvider
+        }
+        // Run provider + dedupe through :shared's CachedTranslationPipeline using a scratch cache (lock-free!)
+        val scratchCache = TranslationCache(maxEntries = misses.size.coerceAtLeast(16))
+        val freshlyTranslated = CachedTranslationPipeline(provider, scratchCache)
+            .translateAll(misses, sourceLang, targetLang)
+
+        synchronized(cacheReadWriteLock) {
+            for ((raw, translated) in freshlyTranslated) {
+                hits[raw] = translated
+                // Only promote genuine cache entries written into scratchCache (never transient fallbacks)
+                if (scratchCache.get(sourceLang, targetLang, raw) != null) {
+                    cache.put(sourceLang, targetLang, raw, translated)
+                }
+            }
+        }
+        return hits
     }
 
     private fun ensureOverlayWindows(monitor: MonitorInfo) {
@@ -589,13 +649,21 @@ class DesktopCurtainController : Closeable {
     }
 
     override fun close() {
+        if (!closed.compareAndSet(false, true)) return
         hotkeyManager.close()
-        autoScanJob?.cancel()
-        scanJob?.cancel()
+        autoScanJob.getAndSet(null)?.cancel()
+        scanJob.getAndSet(null)?.cancel()
         scope.cancel()
         runCatching { ocrEngine.close() }
-        runCatching { languagePopup?.dispose() }
-        runCatching { handleWindow?.dispose() }
-        runCatching { canvasWindow?.dispose() }
+        val disposeWindows = Runnable {
+            runCatching { languagePopup?.dispose() }
+            runCatching { handleWindow?.dispose() }
+            runCatching { canvasWindow?.dispose() }
+        }
+        if (SwingUtilities.isEventDispatchThread()) {
+            disposeWindows.run()
+        } else {
+            runCatching { SwingUtilities.invokeLater(disposeWindows) }
+        }
     }
 }

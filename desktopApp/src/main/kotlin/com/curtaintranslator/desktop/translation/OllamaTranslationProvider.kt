@@ -34,15 +34,13 @@ class OllamaTranslationProvider(
     ): Map<String, String> = withContext(Dispatchers.IO) {
         if (texts.isEmpty()) return@withContext emptyMap()
         val model = modelNameProvider().trim()
-        if (model.isEmpty()) return@withContext texts.associateWith { it }
+        if (model.isEmpty()) return@withContext emptyMap()
 
         val output = LinkedHashMap<String, String>(texts.size)
         for (chunk in texts.chunked(maxBlocksPerBatch)) {
             val translatedChunk = runCatching {
                 translateChunk(model, chunk, sourceLang, targetLang)
-            }.getOrElse {
-                chunk.associateWith { it }
-            }
+            }.getOrDefault(emptyMap())
             output.putAll(translatedChunk)
         }
         output
@@ -86,27 +84,29 @@ class OllamaTranslationProvider(
 
         val response = client.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
         if (response.statusCode() !in 200..299) {
-            return chunk.associateWith { it }
+            return emptyMap()
         }
 
         val root = SimpleJson.parseObject(response.body())
-        val message = root["message"] as? Map<*, *> ?: return chunk.associateWith { it }
-        val content = message["content"] as? String ?: return chunk.associateWith { it }
+        val message = root["message"] as? Map<*, *> ?: return emptyMap()
+        val content = message["content"] as? String ?: return emptyMap()
         return parseBatchReply(content, chunk)
     }
 
     companion object {
         private val THINK_BLOCK_REGEX = Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE)
         private val CODE_FENCE_REGEX = Regex("^```(?:json)?\\s*|\\s*```$", RegexOption.IGNORE_CASE)
+        private val sharedTagsClient: HttpClient by lazy {
+            HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build()
+        }
 
         fun listInstalledModels(baseUrl: String = "http://127.0.0.1:11434"): List<String> = runCatching {
-            val client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build()
             val req = HttpRequest.newBuilder()
                 .uri(URI.create("${baseUrl.trimEnd('/')}/api/tags"))
                 .timeout(Duration.ofSeconds(3))
                 .GET()
                 .build()
-            val resp = client.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+            val resp = sharedTagsClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
             if (resp.statusCode() !in 200..299) return emptyList()
             val root = SimpleJson.parseObject(resp.body())
             val models = root["models"] as? List<*> ?: return emptyList()

@@ -84,10 +84,17 @@ class CachedTranslationPipeline(
             val uniqueMisses = missesByNormalized.keys.toList()
             val translatedBatch = provider.translateBatch(uniqueMisses, sourceLang, targetLang)
             for ((normalized, rawOriginals) in missesByNormalized) {
-                val translated = translatedBatch[normalized] ?: normalized
-                cache.put(sourceLang, targetLang, normalized, translated)
-                for (raw in rawOriginals) {
-                    result[raw] = translated
+                val translated = translatedBatch[normalized]
+                if (!translated.isNullOrBlank()) {
+                    cache.put(sourceLang, targetLang, normalized, translated)
+                    for (raw in rawOriginals) {
+                        result[raw] = translated
+                    }
+                } else {
+                    // Transient error or unconfigured provider: return original text without poisoning cache
+                    for (raw in rawOriginals) {
+                        result[raw] = raw
+                    }
                 }
             }
         }

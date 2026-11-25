@@ -108,4 +108,32 @@ class TranslationPipelineAndDiffTest {
         assertEquals(ContrastMath.LIGHT_TEXT_ARGB, ContrastMath.chooseContrastTextColor(darkObsidianCard))
         assertEquals(ContrastMath.DARK_TEXT_ARGB, ContrastMath.chooseContrastTextColor(whitePaper))
     }
+
+    @Test
+    fun transientOrUnconfiguredProviderFailuresDoNotPoisonCache() = runTest {
+        var failNext = true
+        val flakyProvider = object : TranslationProvider {
+            override suspend fun translateBatch(
+                texts: List<String>,
+                sourceLang: String,
+                targetLang: String,
+            ): Map<String, String> = if (failNext) {
+                emptyMap()
+            } else {
+                texts.associateWith { "Traducido: $it" }
+            }
+        }
+
+        val cache = TranslationCache(maxEntries = 50)
+        val pipeline = CachedTranslationPipeline(flakyProvider, cache)
+
+        val first = pipeline.translateAll(listOf("Smart Connections"), "en", "es")
+        assertEquals("Smart Connections", first["Smart Connections"])
+        assertEquals(0, cache.size(), "Failed translation must not poison LRU cache")
+
+        failNext = false
+        val second = pipeline.translateAll(listOf("Smart Connections"), "en", "es")
+        assertEquals("Traducido: Smart Connections", second["Smart Connections"])
+        assertEquals(1, cache.size())
+    }
 }

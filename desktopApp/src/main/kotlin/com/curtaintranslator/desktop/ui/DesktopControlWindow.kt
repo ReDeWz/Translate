@@ -583,14 +583,16 @@ class DesktopControlWindow(
         sourceLangCombo.addActionListener {
             if (!syncingUi) {
                 val src = (sourceLangCombo.selectedItem as? LanguageOption)?.code ?: return@addActionListener
-                val dst = (targetLangCombo.selectedItem as? LanguageOption)?.code ?: return@addActionListener
+                val cur = controller.state.value.config
+                val dst = if (src == cur.targetLang) cur.sourceLang else cur.targetLang
                 if (src != dst) controller.setLanguages(src, dst)
             }
         }
         targetLangCombo.addActionListener {
             if (!syncingUi) {
-                val src = (sourceLangCombo.selectedItem as? LanguageOption)?.code ?: return@addActionListener
                 val dst = (targetLangCombo.selectedItem as? LanguageOption)?.code ?: return@addActionListener
+                val cur = controller.state.value.config
+                val src = if (dst == cur.sourceLang) cur.targetLang else cur.sourceLang
                 if (src != dst) controller.setLanguages(src, dst)
             }
         }

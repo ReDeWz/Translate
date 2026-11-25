@@ -42,15 +42,15 @@ class FastWebTranslationProvider(
                 semaphore.withPermit {
                     val translated = runCatching {
                         translateSingle(original, sourceLang, targetLang)
-                    }.getOrElse { original }
-                    original to translated
+                    }.getOrNull()
+                    if (!translated.isNullOrBlank()) original to translated else null
                 }
             }
-        }.awaitAll()
+        }.awaitAll().filterNotNull()
         results.toMap()
     }
 
-    private fun translateSingle(text: String, sourceLang: String, targetLang: String): String {
+    private fun translateSingle(text: String, sourceLang: String, targetLang: String): String? {
         val sl = normalizeLangCode(sourceLang)
         val tl = normalizeLangCode(targetLang)
         val encoded = URLEncoder.encode(text, StandardCharsets.UTF_8)
@@ -65,9 +65,9 @@ class FastWebTranslationProvider(
 
         val response = client.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
         if (response.statusCode() !in 200..299) {
-            return text
+            return null
         }
-        return parseSingleTranslateResponse(response.body()).ifBlank { text }
+        return parseSingleTranslateResponse(response.body()).takeIf { it.isNotBlank() }
     }
 
     companion object {

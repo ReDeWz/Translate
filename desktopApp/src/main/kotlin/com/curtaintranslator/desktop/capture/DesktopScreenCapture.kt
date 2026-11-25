@@ -86,6 +86,7 @@ class DesktopScreenCapture {
     fun hasScreenChanged(previous: IntArray?, current: IntArray, threshold: Double = 4.5): Boolean =
         PixelStyleSampler.hasRegionChanged(previous, current, threshold)
 
+    @Synchronized
     private fun robotFor(monitor: MonitorInfo): Robot {
         val existing = cachedRobot
         if (existing != null && cachedDeviceId == monitor.id) return existing

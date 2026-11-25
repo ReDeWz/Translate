@@ -4,6 +4,8 @@ import com.sun.jna.Native
 import com.sun.jna.Pointer
 import com.sun.jna.platform.win32.User32
 import com.sun.jna.platform.win32.WinDef.HWND
+import com.sun.jna.platform.win32.WinDef.LPARAM
+import com.sun.jna.platform.win32.WinDef.WPARAM
 import com.sun.jna.platform.win32.WinUser
 import com.sun.jna.win32.StdCallLibrary
 import com.sun.jna.win32.W32APIOptions
@@ -36,7 +38,7 @@ object Win32OverlayBridge {
         fun SetWindowDisplayAffinity(hWnd: HWND, dwAffinity: Int): Boolean
         fun RegisterHotKey(hWnd: HWND?, id: Int, fsModifiers: Int, vk: Int): Boolean
         fun UnregisterHotKey(hWnd: HWND?, id: Int): Boolean
-        fun PostThreadMessageW(idThread: Int, msg: Int, wParam: Long, lParam: Long): Boolean
+        fun PostThreadMessageW(idThread: Int, msg: Int, wParam: WPARAM, lParam: LPARAM): Boolean
 
         companion object {
             val INSTANCE: User32Ext = Native.load("user32", User32Ext::class.java, W32APIOptions.DEFAULT_OPTIONS)

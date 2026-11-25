@@ -140,12 +140,15 @@ public static class WinOcrHelper
 
     private static T AwaitWinRt<T>(IAsyncOperation<T> op)
     {
-        using (var done = new ManualResetEventSlim(false))
+        try
         {
-            op.Completed = (info, status) => done.Set();
             if (op.Status == AsyncStatus.Started)
             {
-                done.Wait();
+                using (var done = new ManualResetEventSlim(false))
+                {
+                    op.Completed = (info, status) => done.Set();
+                    done.Wait();
+                }
             }
             if (op.Status == AsyncStatus.Error)
             {
@@ -156,6 +159,10 @@ public static class WinOcrHelper
                 throw new OperationCanceledException("WinRT async operation canceled.");
             }
             return op.GetResults();
+        }
+        finally
+        {
+            try { op.Close(); } catch { }
         }
     }
 
@@ -189,7 +196,7 @@ public static class WinOcrHelper
                 double invScaleX = 1.0;
                 double invScaleY = 1.0;
 
-                if (scale > 1.08)
+                if (scale > 1.08 || scale < 0.999)
                 {
                     uint scaledW = (uint)Math.Max(1, Math.Round(origW * scale));
                     uint scaledH = (uint)Math.Max(1, Math.Round(origH * scale));

@@ -62,6 +62,15 @@ class DesktopTranslationProvidersTest {
     }
 
     @Test
+    fun unconfiguredProvidersReturnEmptyMapWithoutPoisoningCache() = kotlinx.coroutines.test.runTest {
+        val deepL = DeepLTranslationProvider(apiKeyProvider = { "" })
+        val ollama = OllamaTranslationProvider(modelNameProvider = { "" })
+
+        assertTrue(deepL.translateBatch(listOf("Smart Connections"), "en", "es").isEmpty())
+        assertTrue(ollama.translateBatch(listOf("Smart Connections"), "en", "es").isEmpty())
+    }
+
+    @Test
     fun languageHeuristicProtectsSpanishUiDuringEnToEsWhileAllowingEnglish() {
         val spanishUi = DesktopLanguageHeuristic.detect("Activar cortina traductora en tu pantalla")
         assertEquals("es", spanishUi.languageCode)

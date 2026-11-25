@@ -28,15 +28,13 @@ class DeepLTranslationProvider(
         targetLang: String,
     ): Map<String, String> = withContext(Dispatchers.IO) {
         val key = apiKeyProvider().trim()
-        if (texts.isEmpty() || key.isEmpty()) return@withContext texts.associateWith { it }
+        if (texts.isEmpty() || key.isEmpty()) return@withContext emptyMap()
 
         val output = LinkedHashMap<String, String>(texts.size)
         for (chunk in texts.chunked(40)) {
             val translated = runCatching {
                 requestChunk(key, chunk, sourceLang, targetLang)
-            }.getOrElse {
-                chunk.associateWith { it }
-            }
+            }.getOrDefault(emptyMap())
             output.putAll(translated)
         }
         output
@@ -67,7 +65,7 @@ class DeepLTranslationProvider(
 
         val response = client.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
         if (response.statusCode() !in 200..299) {
-            return chunk.associateWith { it }
+            return emptyMap()
         }
         return parseResponse(response.body(), chunk)
     }

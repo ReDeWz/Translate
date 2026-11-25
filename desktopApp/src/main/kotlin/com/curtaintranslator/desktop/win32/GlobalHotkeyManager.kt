@@ -2,8 +2,12 @@ package com.curtaintranslator.desktop.win32
 
 import com.sun.jna.platform.win32.Kernel32
 import com.sun.jna.platform.win32.User32
+import com.sun.jna.platform.win32.WinDef.LPARAM
+import com.sun.jna.platform.win32.WinDef.WPARAM
 import com.sun.jna.platform.win32.WinUser
 import java.io.Closeable
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -25,20 +29,25 @@ class GlobalHotkeyManager(
 
     private val running = AtomicBoolean(false)
     private val nativeThreadId = AtomicInteger(0)
+    @Volatile
+    private var readyLatch: CountDownLatch? = null
+    @Volatile
     private var workerThread: Thread? = null
 
     fun start() {
         if (!Win32OverlayBridge.isWindows()) return
         if (!running.compareAndSet(false, true)) return
 
-        val thread = Thread(::runMessageLoop, "curtain-global-hotkeys").apply {
+        val latch = CountDownLatch(1)
+        readyLatch = latch
+        val thread = Thread({ runMessageLoop(latch) }, "curtain-global-hotkeys").apply {
             isDaemon = true
         }
         workerThread = thread
         thread.start()
     }
 
-    private fun runMessageLoop() {
+    private fun runMessageLoop(latch: CountDownLatch) {
         val tid = Kernel32.INSTANCE.GetCurrentThreadId()
         nativeThreadId.set(tid)
 
@@ -52,6 +61,10 @@ class GlobalHotkeyManager(
         }
 
         val msg = WinUser.MSG()
+        // Force creation of the thread message queue before releasing latch so WM_QUIT cannot be lost
+        User32.INSTANCE.PeekMessage(msg, null, 0, 0, 0)
+        latch.countDown()
+
         try {
             while (running.get()) {
                 val res = User32.INSTANCE.GetMessage(msg, null, 0, 0)
@@ -69,20 +82,21 @@ class GlobalHotkeyManager(
                 runCatching { user32Ext.UnregisterHotKey(null, action.id) }
             }
             nativeThreadId.set(0)
-            running.set(false)
         }
     }
 
     override fun close() {
         if (!running.compareAndSet(true, false)) return
+        runCatching { readyLatch?.await(500, TimeUnit.MILLISECONDS) }
         val tid = nativeThreadId.get()
         if (tid != 0) {
             runCatching {
-                Win32OverlayBridge.User32Ext.INSTANCE.PostThreadMessageW(tid, WM_QUIT, 0L, 0L)
+                Win32OverlayBridge.User32Ext.INSTANCE.PostThreadMessageW(tid, WM_QUIT, WPARAM(0L), LPARAM(0L))
             }
         }
         runCatching { workerThread?.join(500) }
         workerThread = null
+        readyLatch = null
     }
 
     companion object {

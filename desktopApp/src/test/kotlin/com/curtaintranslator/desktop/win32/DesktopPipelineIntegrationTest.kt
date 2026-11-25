@@ -96,4 +96,37 @@ class DesktopPipelineIntegrationTest {
         }
         assertTrue(appliedOk, "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) must succeed on Windows 11")
     }
+
+    @Test
+    fun windowsOcrDownscalesOversized4KFrameCleanly() = runBlocking {
+        if (!Win32OverlayBridge.isWindows()) return@runBlocking
+
+        val img = BufferedImage(3200, 1800, BufferedImage.TYPE_INT_RGB)
+        val g = img.createGraphics()
+        try {
+            g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON)
+            g.color = Color(245, 246, 250)
+            g.fillRect(0, 0, img.width, img.height)
+            g.color = Color(20, 24, 34)
+            g.font = Font("Segoe UI", Font.BOLD, 56)
+            g.drawString("Oversized Display Verification", 180, 260)
+        } finally {
+            g.dispose()
+        }
+
+        val tmpFile = File.createTempFile("curtain-ocr-4k-", ".bmp")
+        try {
+            DesktopScreenCapture.writeFastBmp(img, tmpFile)
+            WindowsOcrEngine().use { engine ->
+                val result = engine.recognizeFile(tmpFile)
+                val fullText = result.blocks.joinToString(" ") { it.text }
+                assertTrue(
+                    fullText.contains("Oversized", ignoreCase = true) && fullText.contains("Verification", ignoreCase = true),
+                    "Expected downscaled 3200x1800 OCR to recognize text, got: $fullText",
+                )
+            }
+        } finally {
+            tmpFile.delete()
+        }
+    }
 }
