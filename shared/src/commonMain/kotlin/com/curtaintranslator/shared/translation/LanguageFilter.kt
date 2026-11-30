@@ -4,6 +4,8 @@ object LanguageFilter {
 
     private val SPANISH_DISTINCTIVE_CHARS = setOf('ñ', '¿', '¡')
     private val SPANISH_ACCENTS = setOf('á', 'í', 'ó', 'ú')
+    private val LATIN_READING_LANGUAGES = setOf("en", "es", "fr")
+    private val WORD = Regex("[\\p{L}\\p{M}]+(?:['’\\-][\\p{L}\\p{M}]+)*")
 
     /** A standalone "I", "y" or "à" can be dialogue, not punctuation/OCR noise. */
     fun hasTranslatableText(text: String, sourceLang: String): Boolean {
@@ -21,6 +23,8 @@ object LanguageFilter {
      * Decides whether an OCR text block should be translated from [sourceLang] to [targetLang].
      * Uses strict confidence thresholds + diacritic hints so bilingual screens do not get mangled
      * while short mixed/cognate headings (like "Ocultar original 100% opaco") are NOT falsely skipped.
+     * For an isolated en/es/fr word, [blockDetectedLang] and [blockConfidence] are optional evidence
+     * from its surrounding OCR block, not a second detection of that word. Without it, translate.
      */
     fun shouldTranslate(
         detectedLang: String?,
@@ -28,10 +32,18 @@ object LanguageFilter {
         sourceLang: String,
         targetLang: String,
         sampleText: String = "",
+        blockDetectedLang: String? = null,
+        blockConfidence: Float = 0f,
     ): Boolean {
         val src = normalizeCode(sourceLang)
         val dst = normalizeCode(targetLang)
         if (src == dst) return false
+
+        if (src in LATIN_READING_LANGUAGES && dst in LATIN_READING_LANGUAGES &&
+            WORD.findAll(sampleText).take(2).count() == 1
+        ) {
+            return !(blockDetectedLang?.let(::normalizeCode) == dst && blockConfidence >= 0.85f)
+        }
 
         // Strong script/diacritic hint: Spanish accented words must be translated when source is Spanish
         if (src == "es" && sampleText.any { it.lowercaseChar() in SPANISH_DISTINCTIVE_CHARS ||

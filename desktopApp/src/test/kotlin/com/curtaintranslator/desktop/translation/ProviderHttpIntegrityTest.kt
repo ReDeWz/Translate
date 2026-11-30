@@ -1,0 +1,255 @@
+package com.curtaintranslator.desktop.translation
+
+import com.curtaintranslator.desktop.util.SimpleJson
+import com.curtaintranslator.shared.translation.CachedTranslationPipeline
+import com.curtaintranslator.shared.translation.TranslationCache
+import com.curtaintranslator.shared.translation.TranslationProvider
+import com.sun.net.httpserver.HttpExchange
+import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import java.net.InetSocketAddress
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class ProviderHttpIntegrityTest {
+    private val originals = listOf("Filter", "Sort", "Read")
+
+    @Test fun deepLRejectsMissingMiddleEntry() = checkCardinality(Engine.DEEPL, listOf("Filtro", "Leer"))
+    @Test fun ollamaRejectsMissingMiddleEntry() = checkCardinality(Engine.OLLAMA, listOf("Filtro", "Leer"))
+    @Test fun fastWebRejectsMissingMiddleEntry() = checkCardinality(Engine.WEB, listOf("Filtro", "Leer"))
+    @Test fun deepLRejectsExtraEntry() = checkCardinality(Engine.DEEPL, listOf("Filtro", "Ordenar", "Leer", "Extra"))
+    @Test fun ollamaRejectsExtraEntry() = checkCardinality(Engine.OLLAMA, listOf("Filtro", "Ordenar", "Leer", "Extra"))
+    @Test fun fastWebRejectsExtraEntry() = checkCardinality(Engine.WEB, listOf("Filtro", "Ordenar", "Leer", "Extra"))
+
+    private fun checkCardinality(engine: Engine, entries: List<String>) = runBlocking {
+        loopback({ it.reply(200, engine.body(entries)) }) { server ->
+            val provider = engine.provider(server)
+            assertEquals(emptyMap(), provider.translateBatch(originals, "en", "es"), entries.toString())
+        }
+    }
+
+    @Test fun missingEntriesAreNeverCachedAndAnUnchangedNameCanBeCached() = runBlocking {
+        for (engine in Engine.entries) {
+            loopback({ it.reply(200, engine.body(listOf("Paris", null))) }) { server ->
+                val provider = engine.provider(server)
+                val keys = listOf("Paris", "Filter")
+                assertEquals(mapOf("Paris" to "Paris"), provider.translateBatch(keys, "en", "es"), engine.name)
+                val cache = TranslationCache()
+                CachedTranslationPipeline(provider, cache).translateAll(keys, "en", "es")
+                assertNull(cache.get("en", "es", "Filter"), engine.name)
+                assertEquals("Paris", cache.get("en", "es", "Paris"), engine.name)
+            }
+        }
+    }
+
+    @Test fun fastWebFailoverResendsOnlyTheIdentifiableMissingKey() = runBlocking {
+        val requests = CopyOnWriteArrayList<Pair<String, String>>()
+        loopback({ exchange ->
+            val path = exchange.requestURI.path
+            requests.add(path to exchange.requestBody.reader().readText())
+            exchange.reply(200, if (path == "/primary") """["Filtro",null,"Leer"]""" else """["Ordenar"]""")
+        }) { server ->
+            assertEquals(
+                mapOf("Filter" to "Filtro", "Sort" to "Ordenar", "Read" to "Leer"),
+                Engine.WEB.provider(server).translateBatch(originals, "en", "es"),
+            )
+            assertEquals(listOf("/primary" to "q=Filter&q=Sort&q=Read", "/backup" to "q=Sort"), requests)
+        }
+    }
+
+    @Test fun fastWebUsesBackupOnServerFailureWithoutRetryAfter() = runBlocking {
+        val calls = CopyOnWriteArrayList<String>()
+        loopback({ exchange ->
+            val path = exchange.requestURI.path
+            calls.add(path)
+            if (path == "/primary") exchange.reply(502, "") else exchange.reply(200, """["Filtro"]""")
+        }) { server ->
+            assertEquals(mapOf("Filter" to "Filtro"), Engine.WEB.provider(server).translateBatch(listOf("Filter"), "en", "es"))
+            assertEquals(listOf("/primary", "/backup"), calls)
+        }
+    }
+
+    @Test fun httpFailuresReturnNoIdentityAndTheNextCallCanResolveTheSameKey() = runBlocking {
+        for (engine in Engine.entries) {
+            val calls = AtomicInteger()
+            val failedAttempts = if (engine == Engine.WEB) 2 else 1
+            loopback({ exchange ->
+                if (calls.incrementAndGet() <= failedAttempts) exchange.reply(401, "")
+                else exchange.reply(200, engine.body(listOf("Filtro")))
+            }) { server ->
+                val provider = engine.provider(server)
+                assertEquals(emptyMap(), provider.translateBatch(listOf("Filter"), "en", "es"), engine.name)
+                assertEquals(failedAttempts, calls.get(), engine.name)
+                assertEquals(mapOf("Filter" to "Filtro"), provider.translateBatch(listOf("Filter"), "en", "es"), engine.name)
+                assertEquals(failedAttempts + 1, calls.get(), engine.name)
+            }
+        }
+    }
+
+    @Test fun ollamaUsesExplicitIdsAcrossMissingExtraReorderedAndDuplicateEntries() = runBlocking {
+        val replies = listOf(
+            """[{"id":2,"text":"Leer"},{"id":0,"text":"Filtro"},{"id":8,"text":"Extra"}]""",
+            """[{"id":0,"text":"Filtro"},{"id":2,"text":"Leer"},{"id":0,"text":"Ambiguous"}]""",
+        )
+        for ((index, reply) in replies.withIndex()) {
+            val request = CompletableDeferred<String>()
+            loopback({ exchange ->
+                request.complete(exchange.requestBody.reader().readText())
+                exchange.reply(200, Engine.OLLAMA.content(reply))
+            }) { server ->
+                val expected = if (index == 0) mapOf("Filter" to "Filtro", "Read" to "Leer") else mapOf("Read" to "Leer")
+                assertEquals(expected, Engine.OLLAMA.provider(server).translateBatch(originals, "en", "es"))
+                val messages = SimpleJson.parseObject(request.await())["messages"] as List<*>
+                val sent = SimpleJson.parseArray((messages.last() as Map<*, *>)["content"] as String)
+                assertEquals(originals.mapIndexed { id, text -> mapOf("id" to id.toDouble(), "text" to text) }, sent)
+            }
+        }
+    }
+
+    @Test fun ollamaCannotMistakeAnOriginalTextKeyForAnotherInputsId() = runBlocking {
+        val reply = Engine.OLLAMA.content("""{"0":"unchanged number","Read":"Leer"}""")
+        loopback({ it.reply(200, reply) }) { server ->
+            val provider = Engine.OLLAMA.provider(server)
+            assertEquals(mapOf("Read" to "Leer"), provider.translateBatch(listOf("Sort", "0", "Read"), "en", "es"))
+        }
+    }
+
+    @Test fun deepLCancelsWhileAwaitingHttp() = checkCancellation(Engine.DEEPL)
+    @Test fun ollamaCancelsWhileAwaitingHttp() = checkCancellation(Engine.OLLAMA)
+    @Test fun fastWebCancelsWhileAwaitingHttp() = checkCancellation(Engine.WEB)
+
+    private fun checkCancellation(engine: Engine) = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val finish = CountDownLatch(1)
+        val calls = AtomicInteger()
+        loopback({
+            calls.incrementAndGet()
+            started.complete(Unit)
+            if (finish.await(5, TimeUnit.SECONDS)) it.reply(200, engine.body(listOf("Filtro")))
+        }) { server ->
+            val pending = async { engine.provider(server).translateBatch(listOf("Filter"), "en", "es") }
+            try {
+                withTimeout(5_000) { started.await() }
+                withTimeout(1_500) { pending.cancelAndJoin() }
+                assertFailsWith<CancellationException> { pending.await() }
+                assertEquals(1, calls.get())
+            } finally {
+                finish.countDown()
+            }
+        }
+    }
+
+    @Test fun deepLHonorsRetryAfter() = checkRetryAfter(Engine.DEEPL)
+    @Test fun ollamaHonorsRetryAfter() = checkRetryAfter(Engine.OLLAMA)
+    @Test fun fastWebHonorsRetryAfter() = checkRetryAfter(Engine.WEB)
+
+    private fun checkRetryAfter(engine: Engine) = runBlocking {
+        for (status in listOf(429, 503)) {
+            val calls = CopyOnWriteArrayList<Pair<String, Instant>>()
+            val notBefore = CompletableDeferred<Instant>()
+            loopback({ exchange ->
+                val now = Instant.now()
+                calls.add(exchange.requestURI.path to now)
+                if (calls.size == 1) {
+                    if (status == 429) {
+                        exchange.responseHeaders.set("Retry-After", "1")
+                        notBefore.complete(now.plusSeconds(1))
+                    } else {
+                        val deadline = Instant.ofEpochSecond(now.epochSecond + 2)
+                        val header = DateTimeFormatter.RFC_1123_DATE_TIME.format(deadline.atOffset(ZoneOffset.UTC))
+                        exchange.responseHeaders.set("Retry-After", header)
+                        notBefore.complete(deadline)
+                    }
+                    exchange.reply(status, "")
+                } else {
+                    exchange.reply(200, engine.body(listOf("Filtro")))
+                }
+            }) { server ->
+                assertEquals(mapOf("Filter" to "Filtro"), engine.provider(server).translateBatch(listOf("Filter"), "en", "es"))
+                assertEquals(2, calls.size)
+                assertEquals(calls[0].first, calls[1].first)
+                assertTrue(calls[1].second >= notBefore.await().minusMillis(50), "HTTP $status retried too early")
+            }
+        }
+    }
+
+    @Test fun delayedRetryDoesNotHoldUpTheNextChunkAndIsBounded() = runBlocking {
+        val calls = CopyOnWriteArrayList<String>()
+        loopback({ exchange ->
+            val body = exchange.requestBody.reader().readText()
+            val sample = if ("Filter" in body) "Filter" else "Read"
+            calls.add(sample)
+            if (sample == "Filter") {
+                exchange.responseHeaders.set("Retry-After", "999999")
+                exchange.reply(503, "")
+            } else {
+                exchange.reply(200, Engine.OLLAMA.body(listOf("Leer")))
+            }
+        }) { server ->
+            val out = withTimeout(5_000) {
+                Engine.OLLAMA.provider(server, chunkSize = 1).translateBatch(listOf("Filter", "Read"), "en", "es")
+            }
+            assertEquals(mapOf("Read" to "Leer"), out)
+            assertEquals(listOf("Filter", "Read", "Filter"), calls)
+        }
+    }
+
+    private enum class Engine {
+        DEEPL, OLLAMA, WEB;
+
+        fun provider(server: String, chunkSize: Int = 14): TranslationProvider = when (this) {
+            DEEPL -> DeepLTranslationProvider.withEndpoint({ "fake-key" }, "$server/deepl")
+            OLLAMA -> OllamaTranslationProvider(server, { "fake-model" }, chunkSize)
+            WEB -> FastWebTranslationProvider.withEndpoints("$server/primary", "$server/backup")
+        }
+
+        fun body(entries: List<String?>): String {
+            val items = entries.joinToString(",", "[", "]") { text ->
+                when {
+                    text == null -> "null"
+                    this == DEEPL -> """{"text":${SimpleJson.quote(text)}}"""
+                    else -> SimpleJson.quote(text)
+                }
+            }
+            return when (this) {
+                DEEPL -> """{"translations":$items}"""
+                OLLAMA -> content(items)
+                WEB -> items
+            }
+        }
+
+        fun content(value: String) = """{"message":{"content":${SimpleJson.quote(value)}}}"""
+    }
+
+    private suspend fun loopback(handle: (HttpExchange) -> Unit, block: suspend (String) -> Unit) {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange -> exchange.use(handle) }
+        server.start()
+        try {
+            block("http://127.0.0.1:${server.address.port}")
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    private fun HttpExchange.reply(status: Int, body: String) {
+        val bytes = body.toByteArray()
+        sendResponseHeaders(status, if (bytes.isEmpty()) -1 else bytes.size.toLong())
+        if (bytes.isNotEmpty()) responseBody.write(bytes)
+    }
+}

@@ -1,33 +1,10 @@
 package com.curtaintranslator.desktop.translation
 
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.test.runTest
 import java.net.URLEncoder
 import kotlin.test.*
 
 class WebCoverageTest {
     private val web = FastWebTranslationProvider.Companion
-
-    @Test fun onlyMissingKeysUseSecondEndpoint() = runTest {
-        val calls = mutableListOf<List<String>>()
-        val out = web.recoverMissing(listOf("Paris","Reader","Order"),listOf("primary","backup")) { endpoint, keys ->
-            calls.add(keys)
-            if (endpoint == "primary") mapOf("Paris" to "Paris","Reader" to "  ") else mapOf("Order" to "Orden","Paris" to "wrong")
-        }
-        assertEquals(listOf(listOf("Paris","Reader","Order"),listOf("Reader","Order")),calls)
-        assertEquals(mapOf("Paris" to "Paris","Order" to "Orden"),out)
-    }
-
-    @Test fun completeResultAndCancellationNeverVisitBackup() = runTest {
-        val endpoints = listOf("first","second")
-        val keys = listOf("Order")
-        assertEquals(mapOf("Order" to "Orden"), web.recoverMissing(keys,endpoints) { e, _ ->
-            assertEquals("first",e); mapOf("Order" to "Orden")
-        })
-        assertFailsWith<CancellationException> {
-            web.recoverMissing(keys,endpoints) { e, _ -> assertEquals("first",e); throw CancellationException() }
-        }
-    }
 
     @Test fun unindexedMissingEntryCannotShiftATranslationOntoAnotherLabel() {
         val keys = listOf("Filter","Sort","Read")

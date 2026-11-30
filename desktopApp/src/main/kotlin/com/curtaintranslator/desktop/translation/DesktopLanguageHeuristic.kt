@@ -53,6 +53,7 @@ object DesktopLanguageHeuristic {
     )
 
     private val TOKEN_REGEX = Regex("[\\p{L}]+")
+    private val AMBIGUOUS_READING_WORDS = setOf("a", "de", "me", "pie", "son")
 
     fun detect(text: String): DetectedLanguage {
         val trimmed = text.trim()
@@ -104,6 +105,8 @@ object DesktopLanguageHeuristic {
         if (words.isEmpty()) return DetectedLanguage(null, 0f)
 
         for (w in words) {
+            // Homographs do not count as evidence for the language of the OCR block.
+            if (w in AMBIGUOUS_READING_WORDS) continue
             if (w in SPANISH_WORDS) esScore += 1.4f
             if (w in ENGLISH_WORDS) enScore += 1.4f
             if (w in GERMAN_WORDS) deScore += 1.4f

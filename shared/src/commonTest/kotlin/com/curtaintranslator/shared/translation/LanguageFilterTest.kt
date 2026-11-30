@@ -7,6 +7,22 @@ import kotlin.test.assertTrue
 class LanguageFilterTest {
 
     @Test
+    fun isolatedWordsRequireConfidentTargetBlockEvidenceInAllReadingDirections() {
+        val directions = listOf(
+            Triple("en", "es", "son"), Triple("en", "fr", "pie"),
+            Triple("es", "en", "a"), Triple("es", "fr", "de"),
+            Triple("fr", "en", "me"), Triple("fr", "es", "de"),
+        )
+        for ((src, dst, word) in directions) {
+            val message = "$src->$dst: $word"
+            assertTrue(LanguageFilter.shouldTranslate(dst, 0.99f, src, dst, word), message)
+            assertTrue(LanguageFilter.shouldTranslate(dst, 0.99f, src, dst, word, dst, 0.70f), message)
+            assertTrue(LanguageFilter.shouldTranslate(dst, 0.99f, src, dst, word, src, 0.96f), message)
+            assertFalse(LanguageFilter.shouldTranslate(null, 0f, src, dst, word, "$dst-XX", 0.96f), message)
+        }
+    }
+
+    @Test
     fun singleLetterWordsInDialogueAreEligibleButNumbersAndSymbolsAreNot() {
         for ((s, lang) in listOf("I" to "en", "y" to "es", "à" to "fr"))
             assertTrue(LanguageFilter.hasTranslatableText(s, lang))

@@ -9,6 +9,25 @@ import kotlin.test.assertTrue
 class DesktopTranslationProvidersTest {
 
     @Test
+    fun englishSonAloneIsNotSkippedAndFollowsConfidentBlockEvidence() {
+        val sample = "son"
+        val detected = DesktopLanguageHeuristic.detect(sample)
+        assertTrue(LanguageFilter.shouldTranslate(detected.languageCode, detected.confidence, "en", "es", sample))
+        val spanish = DesktopLanguageHeuristic.detect("Ellos son los que están en nuestra pantalla.")
+        assertFalse(LanguageFilter.shouldTranslate(detected.languageCode, detected.confidence, "en", "es", sample,
+            spanish.languageCode, spanish.confidence))
+        val english = DesktopLanguageHeuristic.detect("This was our son and this was their son.")
+        assertTrue(LanguageFilter.shouldTranslate(detected.languageCode, detected.confidence, "en", "es", sample,
+            english.languageCode, english.confidence))
+    }
+
+    @Test
+    fun repeatedAmbiguousWordsDoNotManufactureBlockEvidence() {
+        val detected = DesktopLanguageHeuristic.detect("son de son")
+        assertTrue(LanguageFilter.shouldTranslate(detected.languageCode, detected.confidence, "en", "es", "son de son"))
+    }
+
+    @Test
     fun readingPairsKeepSourceSentencesIncludingFrenchAccents() {
         val samples = mapOf("fr" to "Cet été, elle était déjà dans le train.", "es" to "¿Dónde está nuestro libro?",
             "en" to "They were looking for the book.")
@@ -23,7 +42,7 @@ class DesktopTranslationProvidersTest {
     fun missingAnswersRemainRetryableButUnchangedNamesAreValid() {
         val originals = listOf("Paris", "Bonjour")
         assertEquals(mapOf("Paris" to "Paris"), DeepLTranslationProvider.parseResponse(
-            """{"translations":[{"text":"Paris"}]}""", originals))
+            """{"translations":[{"text":"Paris"},null]}""", originals))
         assertEquals(mapOf("Paris" to "Paris"), OllamaTranslationProvider.parseBatchReply("""["Paris",""]""", originals))
         assertTrue(OllamaTranslationProvider.parseBatchReply("not JSON", originals).isEmpty())
     }
