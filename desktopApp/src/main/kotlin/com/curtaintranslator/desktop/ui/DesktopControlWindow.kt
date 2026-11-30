@@ -130,6 +130,7 @@ class DesktopControlWindow(
             controls.buildAppearanceCard(),
         ))
         split.add(scrollCards(
+            controls.buildRecordingCard(),
             buildHotkeysCard(),
             ReadingExamples.obsidian(),
             ReadingExamples.lightPaper(),
@@ -328,6 +329,18 @@ class DesktopControlWindow(
         return card
     }
 
+    private fun ControlBindings.buildRecordingCard(): JPanel {
+        val card = createCard("Grabación local")
+        styleSecondaryButton(recordBtn)
+        styleSecondaryButton(openRecordingBtn)
+        recordingStatusLabel.foreground = textMuted
+        recordingStatusLabel.alignmentX = LEFT_ALIGNMENT
+        card.add(recordBtn)
+        card.add(openRecordingBtn)
+        card.add(recordingStatusLabel)
+        return card
+    }
+
     private fun buildHotkeysCard(): JPanel {
         val card = createCard("Atajos globales (funcionan en cualquier app)")
         val row = JPanel(FlowLayout(FlowLayout.LEFT, 8, 6)).apply {
@@ -341,6 +354,7 @@ class DesktopControlWindow(
             GlobalHotkeyAction.FORCE_RESCAN to "Reescanear",
             GlobalHotkeyAction.CAPTURE_MODE to "Captura",
             GlobalHotkeyAction.CENTER_CURTAIN to "Centrar",
+            GlobalHotkeyAction.RECORD_VIEW to "Grabar",
         )
         for (action in GlobalHotkeyAction.entries) {
             val pill = JLabel(" ${action.shortcutLabel} · ${labels[action]} ").apply {

@@ -10,6 +10,14 @@ Cierra la instancia anterior y usa `Abrir-Translator-PC.cmd`: cada lanzamiento u
 
 **Color:** ya no se impone una sola tinta a toda una línea. Sobre papel uniforme se separan los tramos con colores distintos, como un enlace entre dos frases blancas. El color se elige entre los píxeles de tinta observados, no entre los del suavizado ni a partir del color de fondo. En la captura aportada se verificaron el enlace `#2C67C5` y el texto adyacente `#FFFFFF`. Un texto sobre ilustraciones o degradados sigue sujeto a la protección de imagen; no se promete recuperar un color que los píxeles no contienen.
 
+## Grabar lo que ves
+
+1. Con la cortina activa, pulsa **Alt + Mayús + G** o **Grabar lo que veo** en el panel. Puedes hacer scroll: los fotogramas muestran el monitor activo con la traducción, la línea y la barra tal como las ves. El OCR y el seguimiento siguen funcionando; la cortina sigue excluida de las capturas externas.
+2. Pulsa el mismo atajo o **Detener grabación** para parar. La grabación toma hasta **5 fotogramas por segundo** y termina a los **90 segundos**, o antes si desactivas la cortina, cambias de monitor o cierras la aplicación. Necesitas al menos **1 GB libre** para empezar. Si la escritura se retrasa, se descartan los fotogramas nuevos en vez de bloquear la captura.
+3. Pulsa **Abrir carpeta de grabación**. En `%LOCALAPPDATA%\CurtainTranslator\recordings\<yyyyMMdd-HHmmss>` encontrarás los JPEG numerados, `frames.csv` con los tiempos y descartes y `session.json` con los ajustes iniciales y los totales.
+
+Los fotogramas contienen toda la pantalla del monitor seleccionado y **solo se guardan en tu equipo: no se suben**. Para hacer visible la cortina en **Recortes de Windows**, sigue usando **Alt + Mayús + P**; ese modo termina cualquier grabación en curso y pausa el OCR.
+
 ## Qué se puede esperar
 
 - La aplicación trabaja con píxeles, también sobre imágenes y lectores sin HTML. No tiene acceso al CSS ni a la fuente original. Compara la forma de una palabra con familias locales en estilo normal, condensado, negrita o cursiva; no deduce el peso por el tamaño del texto.

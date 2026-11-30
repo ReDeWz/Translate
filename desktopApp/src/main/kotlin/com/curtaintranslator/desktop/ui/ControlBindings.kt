@@ -31,6 +31,12 @@ internal class ControlBindings {
     val snipBtn = JButton("Preparar recorte de Windows").apply {
         toolTipText = "Alt+Mayús+P: pausa el OCR durante 30 s para capturar con Win+Mayús+S"
     }
+    val recordBtn = JButton("Grabar lo que veo (Alt+Mayús+G)").apply {
+        isEnabled = false
+        toolTipText = "Graba el monitor activo con la cortina, sin pausar el OCR. Las imágenes se guardan solo en este equipo; no se suben."
+    }
+    val openRecordingBtn = JButton("Abrir carpeta de grabación").apply { isVisible = false }
+    val recordingStatusLabel = JLabel().apply { isVisible = false }
     val rescanBtn = JButton("Escanear ya")
     val statusLabel = JLabel("Listo")
     val metricsLabel = JLabel("WDA_EXCLUDEFROMCAPTURE · Sin parpadeo · 100% opaco + click-through")
@@ -83,6 +89,8 @@ internal class ControlBindings {
         toggleBtn.addActionListener { controller.toggleCurtain() }
         centerBtn.addActionListener { controller.centerCurtain() }
         snipBtn.addActionListener { controller.toggleCaptureMode() }
+        recordBtn.addActionListener { controller.toggleRecording() }
+        openRecordingBtn.addActionListener { controller.openRecordingFolder() }
         rescanBtn.addActionListener { controller.triggerScan(force = true) }
         monitorCombo.addActionListener {
             if (!syncingUi && monitorCombo.selectedIndex >= 0) {
@@ -171,6 +179,7 @@ internal class ControlBindings {
             if (previous?.snipMode != state.snipMode) {
                 snipBtn.text = if (state.snipMode) "Terminar recorte y reanudar" else "Preparar recorte de Windows"
             }
+            renderRecording(state)
             if (statusLabel.text != state.statusText) statusLabel.text = state.statusText
             if (previous == null || previous.snipMode != state.snipMode || previous.engineType != state.engineType ||
                 previous.excludeFromCaptureVerified != state.excludeFromCaptureVerified
@@ -190,6 +199,23 @@ internal class ControlBindings {
         } finally {
             syncingUi = false
         }
+    }
+
+    private fun renderRecording(state: DesktopCurtainState) {
+        val seconds = state.recordingSeconds
+        val label = when {
+            seconds != null -> "Detener grabación ($seconds s)"
+            state.recordingFinishing -> "Guardando grabación…"
+            else -> "Grabar lo que veo (Alt+Mayús+G)"
+        }
+        if (recordBtn.text != label) recordBtn.text = label
+        val canToggle = !state.recordingFinishing && state.isActive && !state.snipMode && state.excludeFromCaptureVerified
+        if (recordBtn.isEnabled != canToggle) recordBtn.isEnabled = canToggle
+        val canOpen = state.lastRecordingFolder != null && seconds == null && !state.recordingFinishing
+        if (openRecordingBtn.isVisible != canOpen) openRecordingBtn.isVisible = canOpen
+        val message = state.recordingMessage.orEmpty()
+        if (recordingStatusLabel.text != message) recordingStatusLabel.text = message
+        if (recordingStatusLabel.isVisible != message.isNotEmpty()) recordingStatusLabel.isVisible = message.isNotEmpty()
     }
 
     private fun renderPickers(state: DesktopCurtainState, previous: DesktopCurtainState?) {

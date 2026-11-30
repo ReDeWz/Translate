@@ -18,6 +18,12 @@ enum class GlobalHotkeyAction(val id: Int, val vkCode: Int, val shortcutLabel: S
     FORCE_RESCAN(4, 0x52, "Alt+Shift+R"),       // R
     CAPTURE_MODE(6, 0x50, "Alt+Shift+P"),       // P
     CENTER_CURTAIN(5, 0x43, "Alt+Shift+C"),     // C
+    RECORD_VIEW(7, 0x47, "Alt+Shift+G"),        // G
+    ;
+
+    companion object {
+        internal fun fromId(id: Int): GlobalHotkeyAction? = entries.firstOrNull { it.id == id }
+    }
 }
 
 /**
@@ -72,7 +78,7 @@ class GlobalHotkeyManager(
                 if (res <= 0) break
                 if (msg.message == WM_HOTKEY) {
                     val id = msg.wParam.toInt()
-                    val matched = GlobalHotkeyAction.entries.firstOrNull { it.id == id }
+                    val matched = GlobalHotkeyAction.fromId(id)
                     if (matched != null) {
                         runCatching { onAction(matched) }
                     }

@@ -10,6 +10,10 @@ import com.curtaintranslator.desktop.capture.WindowsOcrEngine
 import com.curtaintranslator.desktop.overlay.DesktopCurtainCanvasWindow
 import com.curtaintranslator.desktop.overlay.DesktopHandleWindow
 import com.curtaintranslator.desktop.overlay.DesktopLanguagePopup
+import com.curtaintranslator.desktop.recording.OverlayCompositor
+import com.curtaintranslator.desktop.recording.RecordingMetadata
+import com.curtaintranslator.desktop.recording.RecordingSession
+import com.curtaintranslator.desktop.recording.RecordingSpaceException
 import com.curtaintranslator.desktop.translation.DeepLTranslationProvider
 import com.curtaintranslator.desktop.translation.FastWebTranslationProvider
 import com.curtaintranslator.desktop.translation.OllamaTranslationProvider
@@ -35,9 +39,14 @@ import kotlinx.coroutines.swing.Swing
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.awt.Desktop
+import java.awt.Rectangle
+import java.awt.image.BufferedImage
 import java.io.Closeable
+import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.swing.SwingUtilities
+import javax.swing.Timer
 
 data class DesktopCurtainState(
     val isActive: Boolean = false,
@@ -56,9 +65,34 @@ data class DesktopCurtainState(
     val snipMode: Boolean = false,
     val excludeFromCaptureVerified: Boolean = false,
     internal val deepLRevision: Long = 0,
+    val recordingSeconds: Int? = null,
+    val recordingFinishing: Boolean = false,
+    val lastRecordingFolder: Path? = null,
+    val recordingMessage: String? = null,
 ) {
     val selectedMonitor: MonitorInfo?
         get() = monitors.getOrNull(selectedMonitorIndex) ?: monitors.firstOrNull()
+}
+
+internal fun desktopHotkeyHandler(
+    toggleRecording: () -> Unit,
+    toggleSnip: () -> Unit,
+    toggleCurtain: () -> Unit,
+    isActive: () -> Boolean,
+    invert: () -> Unit,
+    toggleMinimal: () -> Unit,
+    rescan: () -> Unit,
+    center: () -> Unit,
+): (GlobalHotkeyAction) -> Unit = fun(action: GlobalHotkeyAction) {
+    when (action) {
+        GlobalHotkeyAction.RECORD_VIEW -> toggleRecording()
+        GlobalHotkeyAction.CAPTURE_MODE -> toggleSnip()
+        GlobalHotkeyAction.TOGGLE_CURTAIN -> toggleCurtain()
+        GlobalHotkeyAction.INVERT_DIRECTION -> if (isActive()) invert()
+        GlobalHotkeyAction.TOGGLE_MINIMAL_LINE -> if (isActive()) toggleMinimal()
+        GlobalHotkeyAction.FORCE_RESCAN -> if (isActive()) rescan()
+        GlobalHotkeyAction.CENTER_CURTAIN -> if (isActive()) center()
+    }
 }
 
 /**
@@ -87,8 +121,22 @@ class DesktopCurtainController : Closeable {
     private var displayed: DisplayUpdate? = null
     private var installedView: ReadingView? = null
     private val closed = AtomicBoolean(false)
+    private val recordingLock = Any()
+    private var recordingSession: RecordingSession? = null
+    private val recordingTimer = Timer(200) { refreshRecordingStatus() }
 
     private var curtainYLocal: Float = 500f
+
+    private val handleGlobalHotkey = desktopHotkeyHandler(
+        toggleRecording = ::toggleRecording,
+        toggleSnip = ::toggleCaptureMode,
+        toggleCurtain = ::toggleCurtain,
+        isActive = { _state.value.isActive },
+        invert = ::cycleDirection,
+        toggleMinimal = { setMinimalLineOnly(!_state.value.config.minimalLineOnly) },
+        rescan = { triggerScan(force = true) },
+        center = ::centerCurtain,
+    )
 
     private val hotkeyManager = GlobalHotkeyManager { action ->
         scope.launch(Dispatchers.Swing) {
@@ -143,6 +191,7 @@ class DesktopCurtainController : Closeable {
                 return@launch
             }
             if (!monitor.sameCaptureAs(current.selectedMonitor)) return@launch
+            stopRecording()
             curtainYLocal = CurtainGeometry.fractionToY(current.config.curtainFraction, monitor.logicalHeight.toFloat())
             languagePopup?.hidePopup()
             canvasWindow?.attachToMonitor(monitor)
@@ -175,6 +224,96 @@ class DesktopCurtainController : Closeable {
 
     private var snipTimer: javax.swing.Timer? = null
 
+    fun toggleRecording() {
+        if (!SwingUtilities.isEventDispatchThread()) { SwingUtilities.invokeLater { toggleRecording() }; return }
+        val existing = synchronized(recordingLock) { recordingSession }
+        if (existing != null) {
+            existing.stop()
+            refreshRecordingStatus()
+            return
+        }
+
+        try {
+            synchronized(recordingLock) {
+                val snap = _state.value
+                val monitor = snap.selectedMonitor ?: return
+                if (closed.get() || !snap.isActive || snap.snipMode || !snap.excludeFromCaptureVerified) return
+                val localData = System.getenv("LOCALAPPDATA")
+                if (localData.isNullOrBlank()) {
+                    _state.update { it.copy(recordingMessage = "No se encontró la carpeta de datos locales de Windows.") }
+                    return
+                }
+                val capture = DesktopScreenCapture()
+                recordingSession = RecordingSession(
+                    root = Path.of(localData, "CurtainTranslator", "recordings"),
+                    metadata = RecordingMetadata(
+                        monitor.id, Rectangle(monitor.logicalBounds), monitor.scaleX, monitor.scaleY,
+                        snap.config.sourceLang, snap.config.targetLang, snap.engineType.name, snap.config.direction.name,
+                    ),
+                    capture = { capture.captureMonitor(monitor).image },
+                    compose = { image -> composeRecordingFrame(monitor, image) },
+                ).also { it.startSampling() }
+            }
+            _state.update { it.copy(recordingMessage = null) }
+            recordingTimer.start()
+            refreshRecordingStatus()
+        } catch (_: RecordingSpaceException) {
+            _state.update { it.copy(recordingMessage = "Se necesita al menos 1 GB libre para grabar.") }
+        } catch (_: Exception) {
+            _state.update { it.copy(recordingMessage = "No se pudo iniciar la grabación.") }
+        }
+    }
+
+    fun openRecordingFolder() {
+        val folder = _state.value.lastRecordingFolder ?: return
+        scope.launch(Dispatchers.IO) {
+            try {
+                Desktop.getDesktop().open(folder.toFile())
+            } catch (_: Exception) {
+                _state.update { it.copy(recordingMessage = "No se pudo abrir la carpeta de grabación.") }
+            }
+        }
+    }
+
+    private fun stopRecording() {
+        synchronized(recordingLock) { recordingSession?.stop() }
+    }
+
+    private fun refreshRecordingStatus() {
+        val current = synchronized(recordingLock) { recordingSession } ?: return
+        current.stopIfExpired()
+        val result = current.result
+        if (result != null) {
+            synchronized(recordingLock) { recordingSession = null }
+            recordingTimer.stop()
+            _state.update {
+                it.copy(recordingSeconds = null, recordingFinishing = false, lastRecordingFolder = result.folder,
+                    recordingMessage = if (result.failed) "La grabación se interrumpió por un error." else null)
+            }
+        } else {
+            val seconds = current.elapsedSeconds
+            val active = current.isRecording
+            _state.update { it.copy(recordingSeconds = seconds.takeIf { active }, recordingFinishing = !active) }
+        }
+    }
+
+    private fun composeRecordingFrame(monitor: MonitorInfo, image: BufferedImage): BufferedImage? {
+        val compositor = OverlayCompositor(monitor.logicalBounds, image.width, image.height)
+        var layers: List<OverlayCompositor.Layer>? = null
+        SwingUtilities.invokeAndWait {
+            val view = _state.value
+            if (closed.get() || !view.isActive || view.snipMode || !view.excludeFromCaptureVerified ||
+                !monitor.sameCaptureAs(view.selectedMonitor)) return@invokeAndWait
+            val canvas = canvasWindow?.takeIf { it.isShowing && it.bounds == monitor.logicalBounds } ?: return@invokeAndWait
+            val handle = handleWindow?.takeIf { it.isShowing } ?: return@invokeAndWait
+            layers = listOfNotNull(
+                compositor.renderLayer(canvas.bounds, canvas::renderTo),
+                compositor.renderLayer(handle.bounds, handle::renderTo),
+            )
+        }
+        return layers?.let { compositor.compose(image, it) }
+    }
+
     /** Freeze before exposing the two overlay windows; resume only after BOTH are protected. */
     fun toggleCaptureMode() {
         if (!SwingUtilities.isEventDispatchThread()) { SwingUtilities.invokeLater { toggleCaptureMode() }; return }
@@ -185,6 +324,7 @@ class DesktopCurtainController : Closeable {
         val entering = !state.snipMode
         snipTimer?.stop()
         if (entering) {
+            stopRecording()
             _state.update { it.copy(snipMode = true, isScanning = false, excludeFromCaptureVerified = false) }
             endSession()
             languagePopup?.hidePopup()
@@ -272,6 +412,7 @@ class DesktopCurtainController : Closeable {
                 statusText = "Cortina detenida · Pulsa Activar o Alt+Shift+T",
             )
         }
+        stopRecording()
 
         scope.launch(Dispatchers.Swing) {
             languagePopup?.hidePopup()
@@ -508,24 +649,17 @@ class DesktopCurtainController : Closeable {
         }
     }
 
-    private fun handleGlobalHotkey(action: GlobalHotkeyAction) {
-        when (action) {
-            GlobalHotkeyAction.CAPTURE_MODE -> toggleCaptureMode()
-            GlobalHotkeyAction.TOGGLE_CURTAIN -> toggleCurtain()
-            GlobalHotkeyAction.INVERT_DIRECTION -> if (_state.value.isActive) cycleDirection()
-            GlobalHotkeyAction.TOGGLE_MINIMAL_LINE -> if (_state.value.isActive) setMinimalLineOnly(!_state.value.config.minimalLineOnly)
-            GlobalHotkeyAction.FORCE_RESCAN -> if (_state.value.isActive) triggerScan(force = true)
-            GlobalHotkeyAction.CENTER_CURTAIN -> if (_state.value.isActive) centerCurtain()
-        }
-    }
-
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        // The encoder drains independently of the sampler and never calls Swing.
+        val recording = synchronized(recordingLock) { recordingSession }
+        recording?.close()
         hotkeyManager.close()
         endSession()
         scope.cancel()
         runCatching { ocrEngine.close() }
         val disposeWindows = Runnable {
+            recordingTimer.stop()
             runCatching { languagePopup?.dispose() }
             runCatching { handleWindow?.dispose() }
             runCatching { canvasWindow?.dispose() }

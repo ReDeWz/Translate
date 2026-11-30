@@ -119,6 +119,11 @@ class DesktopHandleWindow(
 
     fun getAnchorScreenBounds(): Rectangle = Rectangle(bounds)
 
+    internal fun renderTo(g: Graphics2D) {
+        check(SwingUtilities.isEventDispatchThread())
+        component.renderTo(g)
+    }
+
     private fun recomputeGeometry() {
         val mBounds = monitor.logicalBounds
         if (config.minimalLineOnly) {
@@ -288,7 +293,9 @@ class DesktopHandleWindow(
             isOpaque = false
         }
 
-        override fun paintComponent(g: Graphics) {
+        override fun paintComponent(g: Graphics) = renderTo(g as Graphics2D)
+
+        fun renderTo(g: Graphics2D) {
             val g2 = g.create() as Graphics2D
             try {
                 g2.composite = AlphaComposite.Clear

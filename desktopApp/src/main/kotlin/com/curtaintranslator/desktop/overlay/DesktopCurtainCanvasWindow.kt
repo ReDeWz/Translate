@@ -53,6 +53,11 @@ internal class DesktopCurtainCanvasWindow(initialMonitor: MonitorInfo) : JWindow
 
     fun hideOverlay() { isVisible = false }
 
+    fun renderTo(g: Graphics2D) {
+        check(SwingUtilities.isEventDispatchThread())
+        canvas.renderTo(g)
+    }
+
     fun showScene(value: ReadingScene, positions: List<Int?>) {
         scene = value
         val frame = value.anchor.frame
@@ -166,7 +171,9 @@ internal open class CurtainCanvasComponent(initialHeight: Float) : JComponent() 
         dirty?.intersection(Rectangle(0, 0, width, height))?.takeUnless { it.isEmpty }?.let { repaint(it) }
     }
 
-    override fun paintComponent(g: Graphics) {
+    override fun paintComponent(g: Graphics) = renderTo(g as Graphics2D)
+
+    fun renderTo(g: Graphics2D) {
         val g2 = g.create() as Graphics2D
         try {
             val damage = g2.clipBounds ?: Rectangle(0, 0, width, height)
