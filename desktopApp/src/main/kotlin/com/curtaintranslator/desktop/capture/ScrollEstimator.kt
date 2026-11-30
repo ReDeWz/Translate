@@ -9,14 +9,17 @@ import kotlin.math.abs
 object ScrollEstimator {
 
     /** Mean luminance per capture row (sampled over [COLS] columns). */
-    fun rowProfile(frame: CapturedFrame): FloatArray {
+    fun rowProfile(frame: CapturedFrame): FloatArray = rowProfile(frame,0,frame.image.width)
+
+    internal fun rowProfile(frame: CapturedFrame, left: Int, right: Int): FloatArray {
         val img = frame.image
         val w = img.width
         val h = img.height
         val profile = FloatArray(h)
-        val step = (w / COLS).coerceAtLeast(1)
         val pixels = IncrementalOcr.packed(img)
-        val xs = IntArray(COLS) { (it * step + step / 2).coerceAtMost(w - 1) }
+        val span = (right-left).coerceAtLeast(1)
+        val columns = minOf(span,COLS)
+        val xs = IntArray(columns) { (left + (2*it+1)*span/(2*columns)).coerceIn(0,w-1) }
         for (y in 0 until h) {
             var sum = 0
             for (x in xs) {
@@ -32,7 +35,39 @@ object ScrollEstimator {
      * @return s such that `current[y] ≈ anchor[y + s]` (content moved UP by s capture px when s > 0),
      * or null when no reliable match exists (page changed, video, navigation...).
      */
-    fun estimateShift(anchor: FloatArray, current: FloatArray): Int? {
+    internal fun landmarkShift(anchor: FloatArray, current: FloatArray): Int? {
+        if (anchor.size != current.size) return null
+        val h = current.size
+        // Vote with non-flat three-row landmarks over the entire screen. A fixed header
+        // votes for zero; it must not drown out a separate, verified body displacement.
+        // Common landmarks (blank paper, repeated rulings) are not useful evidence.
+        fun landmark(rows: FloatArray, y: Int): Long {
+            fun level(i: Int) = (rows[i] * 16).toLong()
+            return (level(y) shl 26) or (level(y + 1) shl 13) or level(y + 2)
+        }
+        val index = HashMap<Long,MutableList<Int>>()
+        for (y in 0 until h - 2) {
+            if (anchor[y] == anchor[y+1] && anchor[y] == anchor[y+2]) continue
+            val positions = index.getOrPut(landmark(anchor,y)) { mutableListOf() }
+            if (positions.size <= 8) positions += y
+        }
+        val votes = IntArray(2*h + 1)
+        for (y in 0 until h - 2) {
+            val matches = index[landmark(current,y)] ?: continue
+            if (matches.size <= 8) for (old in matches) if (old != y) votes[h + old - y]++
+        }
+        val bestIndex = votes.indices.maxByOrNull { votes[it] } ?: return null
+        val countBest = votes[bestIndex]
+        if (countBest >= 6 && votes.indices.none { it != bestIndex && votes[it] * 2 >= countBest })
+            return bestIndex - h
+
+        return null
+    }
+
+    fun estimateShift(anchor: FloatArray, current: FloatArray): Int? =
+        landmarkShift(anchor,current) ?: approximateShift(anchor,current)
+
+    internal fun approximateShift(anchor: FloatArray, current: FloatArray): Int? {
         if (anchor.size != current.size) return null
         val h = current.size
         if (h < 200) return null

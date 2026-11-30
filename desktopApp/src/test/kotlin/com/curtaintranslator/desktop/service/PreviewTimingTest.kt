@@ -1,32 +1,51 @@
 package com.curtaintranslator.desktop.service
 
+import com.curtaintranslator.desktop.translation.TranslationEngineType
 import kotlinx.coroutines.*
+import kotlinx.coroutines.test.*
 import kotlin.test.*
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class PreviewTimingTest {
-    @Test fun previewAndProviderDoNotWaitForEachOtherToFinish() = runBlocking {
-        withTimeout(3000) {
+    @Test fun cachedPreviewDoesNotWaitForIoAndClosingTheOwnerCancelsPendingRequests() = runTest {
+        val owner = CoroutineScope(coroutineContext + SupervisorJob())
+        try {
+            val queue = TranslationQueue(owner)
+            val route = TranslationRoute("es","en",TranslationEngineType.FAST_WEB)
+            queue.resolve(route, provider { mapOf("uno" to "one") }, listOf("uno")) {}
             val started = CompletableDeferred<Unit>()
-            val visible = CompletableDeferred<Unit>()
-            val result = loadWhileShowingPreview({
-                started.complete(Unit); visible.await(); 42
-            }) {
-                started.await(); visible.complete(Unit)
+            val stopped = CompletableDeferred<Unit>()
+            var preview = emptyMap<String,String>()
+            owner.launch {
+                queue.resolve(route, provider {
+                    try { started.complete(Unit); awaitCancellation() } finally { stopped.complete(Unit) }
+                }, listOf("uno","dos")) { preview = it }
             }
-            assertEquals(42,result)
-        }
+            runCurrent()
+            assertTrue(started.isCompleted)
+            assertEquals(mapOf("uno" to "one"),preview)
+            owner.cancel()
+            runCurrent()
+            assertTrue(stopped.isCompleted)
+        } finally { owner.cancel() }
     }
 
-    @Test fun failedPreviewCancelsPendingRequest() = runBlocking {
-        val stopped = CompletableDeferred<Unit>()
+    @Test fun failedPreviewReleasesItsOutstandingProviderSlot() = runTest {
+        val queue = TranslationQueue(backgroundScope)
+        val route = TranslationRoute("es","en",TranslationEngineType.OLLAMA_LOCAL)
+        queue.resolve(route,provider { mapOf("uno" to "one") },listOf("uno")) {}
         val started = CompletableDeferred<Unit>()
+        val stopped = CompletableDeferred<Unit>()
         assertFailsWith<IllegalStateException> {
-            withTimeout(3000) {
-                loadWhileShowingPreview({
-                    try { started.complete(Unit); awaitCancellation() } finally { stopped.complete(Unit) }
-                }) { started.await(); error("superseded") }
+            queue.resolve(route,provider {
+                try { started.complete(Unit); awaitCancellation() } finally { stopped.complete(Unit) }
+            },listOf("uno","dos")) {
+                started.await()
+                error("preview failed")
             }
         }
+        runCurrent()
         assertTrue(stopped.isCompleted)
+        queue.resolve(route,provider { mapOf("dos" to "two") },listOf("dos")) { assertEquals("two",it["dos"]) }
     }
 }
