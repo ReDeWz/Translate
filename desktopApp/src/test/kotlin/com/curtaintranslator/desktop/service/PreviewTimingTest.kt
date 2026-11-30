@@ -10,7 +10,7 @@ class PreviewTimingTest {
     @Test fun cachedPreviewDoesNotWaitForIoAndClosingTheOwnerCancelsPendingRequests() = runTest {
         val owner = CoroutineScope(coroutineContext + SupervisorJob())
         try {
-            val queue = TranslationQueue(owner)
+            val queue = TranslationQueue(owner, nowMs = { testScheduler.currentTime })
             val route = TranslationRoute("es","en",TranslationEngineType.FAST_WEB)
             queue.resolve(route, provider { mapOf("uno" to "one") }, listOf("uno")) {}
             val started = CompletableDeferred<Unit>()
@@ -21,6 +21,10 @@ class PreviewTimingTest {
                     try { started.complete(Unit); awaitCancellation() } finally { stopped.complete(Unit) }
                 }, listOf("uno","dos")) { preview = it }
             }
+            runCurrent()
+            assertEquals(mapOf("uno" to "one"),preview)
+            assertFalse(started.isCompleted)
+            advanceTimeBy(25)
             runCurrent()
             assertTrue(started.isCompleted)
             assertEquals(mapOf("uno" to "one"),preview)

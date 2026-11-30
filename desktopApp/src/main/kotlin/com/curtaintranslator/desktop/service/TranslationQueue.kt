@@ -38,21 +38,48 @@ internal data class TranslationRoute(val source: String, val target: String, val
  * Only dispatched batches outlive their subscribers. Queued priorities belong to live views. */
 internal class TranslationQueue(
     private val scope: CoroutineScope,
-    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000 },
+    private val nowMs: () -> Long = SYSTEM_NOW_MS,
     private val batchTime: (TranslationRoute, Long) -> Unit = { _, _ -> },
+    private val coalescingWindowMs: Long = DEFAULT_COALESCING_WINDOW_MS,
 ) {
+    // Keep trailing-lambda callers of the previous constructor source-compatible.
+    constructor(scope: CoroutineScope, nowMs: () -> Long = SYSTEM_NOW_MS, onBatch: (TranslationRoute, Long) -> Unit) :
+        this(scope, nowMs, onBatch, DEFAULT_COALESCING_WINDOW_MS)
+
     private data class Key(val route: TranslationRoute, val text: String)
     private data class Retry(val delay: Long, val until: Long)
+    // Only batch requests that use the same provider instance and cancellation owner.
+    private class DispatchGroup(val route: TranslationRoute, val provider: TranslationProvider, val owner: CoroutineScope) {
+        override fun equals(other: Any?) = other is DispatchGroup && route == other.route &&
+            provider === other.provider && owner === other.owner
+
+        override fun hashCode() = (route.hashCode() * 31 + System.identityHashCode(provider)) * 31 +
+            System.identityHashCode(owner)
+    }
+    private class Demand(val subscriber: Job?, val texts: MutableSet<String>) {
+        val isLive get() = subscriber?.isActive != false
+    }
+    private class Batch(val texts: List<String>, val queuedAt: Long) {
+        var job: Job? = null
+        var abandoned = false
+    }
+    private class Pending {
+        val demands = linkedSetOf<Demand>()
+        val queuedAt = mutableMapOf<String, Long>()
+        val batches = mutableSetOf<Batch>()
+        lateinit var worker: Job
+    }
+
     private val lock = Any()
     private val cache = TranslationCache(1200)
+    private val pendingGroups = mutableMapOf<DispatchGroup, Pending>()
     private val flights = mutableSetOf<Key>()
     private val running = mutableMapOf<TranslationEngineType, Int>()
     private val retries = LinkedHashMap<Key, Retry>()
     private var webCooldown = Long.MIN_VALUE
     private val version = MutableStateFlow(0L)
 
-    /** Emits deltas by original spelling. An omitted key is never synthesized as an identity. */
-    @OptIn(ExperimentalCoroutinesApi::class, DelicateCoroutinesApi::class)
+    /** Emits deltas by original spelling. Pass texts in viewport priority order. */
     suspend fun resolve(route: TranslationRoute, provider: TranslationProvider, texts: List<String>,
                         owner: CoroutineScope = scope,
                         deliver: suspend (Map<String,String>) -> Unit) {
@@ -65,71 +92,154 @@ internal class TranslationQueue(
             }
         }
         if (bypass.isNotEmpty()) deliver(bypass)
-        val started = mutableListOf<Job>()
-        var initial = true
-        while (aliases.isNotEmpty()) {
-            currentCoroutineContext().ensureActive()
-            val hits = linkedMapOf<String,String>()
-            val batches = mutableListOf<List<String>>()
-            var wakeAt = Long.MAX_VALUE
-            val seen = synchronized(lock) {
-                val now = nowMs()
-                val ready = mutableListOf<String>()
-                for ((text, raw) in aliases) {
-                    val value = cache.get(route.namespace, route.target, text)
-                    val key = Key(route,text)
-                    val due = maxOf(retries[key]?.until ?: Long.MIN_VALUE,
-                        if (route.engine == FAST_WEB) webCooldown else Long.MIN_VALUE)
-                    when {
-                        value != null -> raw.forEach { hits[it] = value }
-                        key in flights -> Unit
-                        due > now -> wakeAt = minOf(wakeAt,due)
-                        else -> ready += text
-                    }
+        if (aliases.isEmpty()) return
+
+        currentCoroutineContext().ensureActive()
+        owner.coroutineContext.ensureActive()
+        val group = DispatchGroup(route, provider, owner)
+        val demand = Demand(currentCoroutineContext()[Job], aliases.keys.toMutableSet())
+        val pending = synchronized(lock) {
+            val work = pendingGroups.getOrPut(group) {
+                Pending().also { state ->
+                    state.worker = owner.launch(start = CoroutineStart.LAZY) { dispatch(group, state) }
+                    state.worker.invokeOnCompletion { synchronized(lock) { version.value++ } }
                 }
-                val slots = (if (route.engine == FAST_WEB) 2 else 1) - running.getOrDefault(route.engine,0)
-                if (slots > 0 && ready.isNotEmpty()) {
-                    val groups = when (route.engine) {
-                        FAST_WEB -> FastWebTranslationProvider.partitionIntoBatches(ready)
-                        DEEPL_API -> ready.chunked(40)
-                        OLLAMA_LOCAL -> ready.chunked(12)
+            }
+            work.demands += demand
+            val now = nowMs()
+            for (text in demand.texts) {
+                if (Key(route, text) !in flights) work.queuedAt.putIfAbsent(text, now)
+            }
+            version.value++
+            work
+        }
+        pending.worker.start()
+        var deliveryFailed = false
+        try {
+            var initial = true
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                owner.coroutineContext.ensureActive()
+                val hits = linkedMapOf<String, String>()
+                val (seen, finished) = synchronized(lock) {
+                    demand.texts.removeAll { text ->
+                        val value = cache.get(route.namespace, route.target, text) ?: return@removeAll false
+                        aliases.getValue(text).forEach { hits[it] = value }
+                        true
                     }
-                    for (group in groups.take(slots)) {
-                        group.forEach { flights += Key(route,it) }
-                        batches += group
+                    version.value to demand.texts.isEmpty()
+                }
+                if (initial) {
+                    ReadingLog.event("event=cache_lookup engine=${route.engine} requested=${texts.size} cacheHits=${hits.size}")
+                    initial = false
+                }
+                if (hits.isNotEmpty()) deliver(hits)
+                if (finished) return
+                owner.coroutineContext.ensureActive()
+                version.first { it != seen }
+            }
+        } catch (e: CancellationException) {
+            throw e // Reprioritization can reuse ongoing I/O.
+        } catch (e: Exception) {
+            deliveryFailed = true
+            throw e
+        } finally {
+            val (empty, abandonedJobs) = synchronized(lock) {
+                pending.demands.remove(demand)
+                val empty = pending.demands.isEmpty()
+                if (empty) pendingGroups.remove(group)
+                val abandonedJobs = if (deliveryFailed) pending.batches.mapNotNull { batch ->
+                    // A preview failure releases its outstanding I/O unless another
+                    // subscriber still needs a key from the same indivisible batch.
+                    val shared = pendingGroups.any { (other, work) ->
+                        other.route == route && work.demands.any { subscriber ->
+                            subscriber.isLive && batch.texts.any { it in subscriber.texts }
+                        }
                     }
-                    running[route.engine] = running.getOrDefault(route.engine,0) + batches.size
+                    if (shared || batch.texts.none { it in demand.texts }) null
+                    else { batch.abandoned = true; batch.job }
+                } else emptyList()
+                version.value++
+                empty to abandonedJobs
+            }
+            if (empty) pending.worker.cancel()
+            abandonedJobs.forEach { it.cancel() }
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class, DelicateCoroutinesApi::class)
+    private suspend fun dispatch(group: DispatchGroup, pending: Pending) {
+        val route = group.route
+        while (currentCoroutineContext().isActive) {
+            var wakeAt = Long.MAX_VALUE
+            val batches = mutableListOf<Batch>()
+            val seen = synchronized(lock) {
+                if (pending.demands.isEmpty()) return
+                val active = running.getOrDefault(route.engine, 0)
+                val slots = concurrency(route.engine) - active
+                if (slots > 0) {
+                    val now = nowMs()
+                    // Preserve each live viewport's supplied priority order. Overlapping
+                    // views contribute a key once; canceled views no longer rank it.
+                    val wanted = linkedSetOf<String>()
+                    pending.demands.filter { it.isLive }.forEach { wanted.addAll(it.texts) }
+                    val ready = mutableListOf<String>()
+                    var flushAt = Long.MAX_VALUE
+                    wanted.removeAll { text ->
+                        Key(route, text) in flights || cache.get(route.namespace, route.target, text) != null
+                    }
+                    pending.queuedAt.keys.retainAll(wanted)
+                    for (text in wanted) {
+                        val retry = retries[Key(route, text)]
+                        val queuedAt = pending.queuedAt.getOrPut(text) { retry?.let { it.until - it.delay } ?: now }
+                        val due = maxOf(retry?.until ?: Long.MIN_VALUE,
+                            if (route.engine == FAST_WEB) webCooldown else Long.MIN_VALUE)
+                        if (due > now) {
+                            wakeAt = minOf(wakeAt, due)
+                        } else {
+                            ready += text
+                            // Backoff already held these keys; do not extend it with another window.
+                            flushAt = minOf(flushAt, if (due > queuedAt) due else queuedAt + coalescingWindowMs)
+                        }
+                    }
+                    if (flushAt <= now) {
+                        for (keys in partition(route.engine, ready).take(slots)) {
+                            val oldest = keys.minOf { pending.queuedAt.remove(it)!! }
+                            keys.forEach { flights += Key(route, it) }
+                            batches += Batch(keys, oldest)
+                        }
+                        pending.batches.addAll(batches)
+                        running[route.engine] = active + batches.size
+                    } else {
+                        wakeAt = minOf(wakeAt, flushAt)
+                    }
                 }
                 version.value
             }
-            started.removeAll { it.isCompleted }
-            // ATOMIC enters request's finally even if stop/snip wins just after the slot
-            // reservation. The cancellation check inside it precedes any provider access.
-            for (batch in batches) started += owner.launch(start = CoroutineStart.ATOMIC) { request(route, provider, batch) }
-            if (initial) {
-                ReadingLog.event("event=cache_lookup engine=${route.engine} requested=${texts.size} cacheHits=${hits.size}")
-                initial = false
+            // ATOMIC releases every reserved slot even if the owner was canceled just
+            // before launch. The check inside request precedes any provider access.
+            for (batch in batches) {
+                val job = group.owner.launch(start = CoroutineStart.ATOMIC) { request(group, pending, batch) }
+                val abandoned = synchronized(lock) { batch.job = job; batch.abandoned }
+                if (abandoned) job.cancel()
             }
-            if (hits.isNotEmpty()) {
-                hits.keys.forEach { aliases.remove(cache.normalize(it)) }
-                try { deliver(hits) }
-                catch (e: CancellationException) { throw e } // reprioritization can reuse ongoing I/O
-                catch (e: Exception) { started.forEach { it.cancel() }; throw e }
-            }
-            if (aliases.isEmpty()) return
             if (wakeAt == Long.MAX_VALUE) version.first { it != seen }
             else withTimeoutOrNull((wakeAt - nowMs()).coerceAtLeast(1L)) { version.first { it != seen } }
         }
     }
 
-    private suspend fun request(route: TranslationRoute, provider: TranslationProvider, keys: List<String>) {
+    private suspend fun request(group: DispatchGroup, pending: Pending, batch: Batch) {
+        val route = group.route
+        val keys = batch.texts
+        val queuedMs = (nowMs() - batch.queuedAt).coerceAtLeast(0L)
         val start = System.nanoTime()
         var reply = emptyMap<String,String>()
         var completed = false
         var failedRequest = false
         try {
+            if (synchronized(lock) { batch.abandoned }) currentCoroutineContext().cancel()
             currentCoroutineContext().ensureActive()
-            reply = provider.translateBatch(keys,route.source,route.target)
+            reply = group.provider.translateBatch(keys,route.source,route.target)
             currentCoroutineContext().ensureActive()
             completed = true
         } catch (e: CancellationException) {
@@ -166,12 +276,35 @@ internal class TranslationQueue(
                     }
                 }
                 while (retries.size > 1200) retries.remove(retries.keys.first())
+                pending.batches.remove(batch)
                 running[route.engine] = running.getValue(route.engine) - 1
                 version.value++
             }
             val elapsed = (System.nanoTime()-start)/1_000_000
             if (completed) batchTime(route,elapsed)
-            ReadingLog.event("event=provider_batch engine=${route.engine} requested=${keys.size} missing=$missing providerMs=$elapsed")
+            ReadingLog.event("event=provider_batch engine=${route.engine} requested=${keys.size} missing=$missing queuedMs=$queuedMs providerMs=$elapsed")
+        }
+    }
+
+    private companion object {
+        val SYSTEM_NOW_MS: () -> Long = { System.nanoTime() / 1_000_000 }
+        const val DEFAULT_COALESCING_WINDOW_MS = 25L
+        const val FAST_WEB_CONCURRENCY = 3
+        const val DEEPL_CONCURRENCY = 1
+        const val OLLAMA_CONCURRENCY = 1
+        const val DEEPL_BATCH_SIZE = 40
+        const val OLLAMA_BATCH_SIZE = 12
+
+        fun concurrency(engine: TranslationEngineType) = when (engine) {
+            FAST_WEB -> FAST_WEB_CONCURRENCY
+            DEEPL_API -> DEEPL_CONCURRENCY
+            OLLAMA_LOCAL -> OLLAMA_CONCURRENCY
+        }
+
+        fun partition(engine: TranslationEngineType, ready: List<String>) = when (engine) {
+            FAST_WEB -> FastWebTranslationProvider.partitionIntoBatches(ready)
+            DEEPL_API -> ready.chunked(DEEPL_BATCH_SIZE)
+            OLLAMA_LOCAL -> ready.chunked(OLLAMA_BATCH_SIZE)
         }
     }
 }

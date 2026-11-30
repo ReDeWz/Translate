@@ -23,7 +23,7 @@ class TranslationQueueTest {
         val calls = mutableListOf<List<String>>()
         val release = CompletableDeferred<Unit>()
         val p = provider { calls += it; release.await(); it.associateWith { "good morning" } }
-        val queue = TranslationQueue(backgroundScope)
+        val queue = TranslationQueue(backgroundScope, coalescingWindowMs = 0)
         val outputs = mutableListOf<Map<String,String>>()
         launch { queue.resolve(route, p, listOf(" buenos  días ")) { outputs += it } }
         runCurrent()
@@ -37,7 +37,7 @@ class TranslationQueueTest {
     }
 
     @Test fun omittedMiddleRetriesAfterBackoffButAnExplicitIdentityIsCached() = runTest {
-        val queue = TranslationQueue(backgroundScope, nowMs = { testScheduler.currentTime })
+        val queue = TranslationQueue(backgroundScope, nowMs = { testScheduler.currentTime }, coalescingWindowMs = 0)
         val calls = mutableListOf<List<String>>()
         val p = provider { keys ->
             calls += keys
@@ -58,7 +58,7 @@ class TranslationQueueTest {
     }
 
     @Test fun cacheSeparatesModelsEnginesAndLanguagePairs() = runTest {
-        val queue = TranslationQueue(backgroundScope)
+        val queue = TranslationQueue(backgroundScope, coalescingWindowMs = 0)
         var calls = 0
         suspend fun get(key: TranslationRoute): String? {
             var value: String? = null
@@ -96,7 +96,7 @@ class TranslationQueueTest {
 
 
     @Test fun partialOmissionAndItsSingletonRetriesDoNotBlockNewKeys() = runTest {
-        val queue = TranslationQueue(backgroundScope,nowMs={ testScheduler.currentTime })
+        val queue = TranslationQueue(backgroundScope, nowMs = { testScheduler.currentTime }, coalescingWindowMs = 0)
         val calls = mutableListOf<List<String>>()
         val p = provider { keys ->
             calls += keys
@@ -115,7 +115,7 @@ class TranslationQueueTest {
     }
 
     @Test fun singletonOmissionDoesNotDelayAnUnrelatedNewKey() = runTest {
-        val queue = TranslationQueue(backgroundScope,nowMs={ testScheduler.currentTime })
+        val queue = TranslationQueue(backgroundScope, nowMs = { testScheduler.currentTime }, coalescingWindowMs = 0)
         val calls = mutableListOf<List<String>>()
         val p = provider { keys ->
             calls += keys
@@ -130,7 +130,7 @@ class TranslationQueueTest {
     }
 
     @Test fun webCooldownAlsoDefersOtherNewMisses() = runTest {
-        val queue = TranslationQueue(backgroundScope, nowMs = { testScheduler.currentTime })
+        val queue = TranslationQueue(backgroundScope, nowMs = { testScheduler.currentTime }, coalescingWindowMs = 0)
         val calls = mutableListOf<List<String>>()
         val p = provider { keys ->
             calls += keys
@@ -143,11 +143,11 @@ class TranslationQueueTest {
         runCurrent()
         assertEquals(1,calls.size)
         advanceTimeBy(1000); runCurrent()
-        assertEquals(3,calls.size)
+        assertEquals(listOf("rate limited", "also missing", "new demand"), calls.drop(1).flatten())
     }
 
     @Test fun thrownWebFailureDefersTheLaneEvenForOneKey() = runTest {
-        val queue = TranslationQueue(backgroundScope,nowMs={ testScheduler.currentTime })
+        val queue = TranslationQueue(backgroundScope, nowMs = { testScheduler.currentTime }, coalescingWindowMs = 0)
         val calls = mutableListOf<List<String>>()
         val p = provider { keys ->
             calls += keys
@@ -160,7 +160,7 @@ class TranslationQueueTest {
         runCurrent()
         assertEquals(1,calls.size)
         advanceTimeBy(1000); runCurrent()
-        assertEquals(3,calls.size)
+        assertEquals(listOf("failed", "new"), calls.drop(1).flatten())
     }
 
     @Test fun translatedSideByDistanceThenOnlyAdjacentLookaheadInBothDirections() {
@@ -174,8 +174,8 @@ class TranslationQueueTest {
     }
 
     @Test fun providerBatchConcurrencyIsBoundedAcrossOverlappingRequests() = runTest {
-        for ((engine, limit) in listOf(FAST_WEB to 2, OLLAMA_LOCAL to 1, DEEPL_API to 1)) {
-            val queue = TranslationQueue(backgroundScope)
+        for ((engine, limit) in listOf(FAST_WEB to 3, OLLAMA_LOCAL to 1, DEEPL_API to 1)) {
+            val queue = TranslationQueue(backgroundScope, coalescingWindowMs = 0)
             var current = 0
             var peak = 0
             val release = CompletableDeferred<Unit>()
@@ -183,8 +183,10 @@ class TranslationQueueTest {
                 current++; peak = maxOf(peak,current)
                 try { release.await(); keys.associateWith { "ok" } } finally { current-- }
             }
-            repeat(5) { i -> launch { queue.resolve(route.copy(engine = engine), p, listOf("word $i")) {} } }
-            runCurrent()
+            repeat(5) { i ->
+                launch { queue.resolve(route.copy(engine = engine), p, listOf("word $i")) {} }
+                runCurrent()
+            }
             assertEquals(limit, peak)
             release.complete(Unit); runCurrent()
             assertEquals(limit, peak)

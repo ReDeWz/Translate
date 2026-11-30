@@ -49,13 +49,18 @@ class MotionReplayTest {
     private val route = TranslationRoute("es","en",TranslationEngineType.FAST_WEB)
     private val view = ReadingView(490f,500f,CurtainDirection.ABOVE_TRANSLATED,80f)
 
+    private fun TestScope.advanceTranslationWindow() {
+        advanceTimeBy(25)
+        runCurrent()
+    }
+
     @Test fun blockedProviderDoesNotBlockTrackingOrLatestOcrAndLatePageReplyCannotPaint() = runTest {
         val scans = mutableListOf<Probe>()
         val displays = mutableListOf<DisplayUpdate>()
         val replies = CompletableDeferred<Unit>()
         val secondOcr = CompletableDeferred<Unit>()
         var calls = 0
-        val queue = TranslationQueue(backgroundScope)
+        val queue = TranslationQueue(backgroundScope, nowMs = { testScheduler.currentTime })
         queue.resolve(route,provider { mapOf("body" to "Body translated") },listOf("body")) {}
         val coordinator = ScanCoordinator(backgroundScope, route, queue,
             provider { keys -> calls++; replies.await(); keys.associateWith { "late" } },
@@ -72,6 +77,7 @@ class MotionReplayTest {
         coordinator.offer(s.probe()); runCurrent()
         fun shown() = displays.last().scene.patches.associate { it.lines.single() to it.box.y }
         assertEquals(mapOf("Header" to 10,"Body translated" to 200), shown())
+        advanceTranslationWindow()
         assertEquals(1,calls)
         coordinator.offer(s.probe(scroll = 65)); runCurrent()
         assertEquals(mapOf("Header" to 10,"Body translated" to 135), shown())
@@ -160,7 +166,8 @@ class MotionReplayTest {
             var attempts = 0
             var room = canFit
             var latest: DisplayUpdate? = null
-            val coordinator = ScanCoordinator(backgroundScope,route,TranslationQueue(backgroundScope),
+            val queue = TranslationQueue(backgroundScope, nowMs = { testScheduler.currentTime })
+            val coordinator = ScanCoordinator(backgroundScope,route,queue,
                 provider { keys -> reply.await(); keys.associateWith { "Second label" } },
                 recognize = { Recognition(listOf(local,Candidate(other)),2,1) },
                 prepare = { _,c,text ->
@@ -172,6 +179,7 @@ class MotionReplayTest {
                 }, automatic = { false },view = { view },show = { latest = it })
             coordinator.offer(s.probe()); runCurrent()
             assertEquals(1,attempts)
+            advanceTranslationWindow()
             reply.complete(Unit); runCurrent()
             assertEquals(2,attempts)
             assertEquals(if (canFit) setOf("First label","Second label") else setOf("Second label"),
@@ -393,7 +401,8 @@ class MotionReplayTest {
     @Test fun firstReadyPatchDoesNotWaitForTheRestOfTheLayoutBatch() = runTest {
         val slow = CompletableDeferred<Unit>()
         var display: DisplayUpdate? = null
-        val coordinator = ScanCoordinator(backgroundScope,route,TranslationQueue(backgroundScope),
+        val queue = TranslationQueue(backgroundScope, nowMs = { testScheduler.currentTime })
+        val coordinator = ScanCoordinator(backgroundScope,route,queue,
             provider { keys -> keys.associateWith { "translated $it" } },
             recognize = { Recognition(listOf(Candidate(s.block(170,"near")),Candidate(s.block(100,"far"))),2,1) },
             prepare = { _,c,text ->
@@ -401,6 +410,7 @@ class MotionReplayTest {
                 listOf(s.patch(c.block.bounds.top.toInt(),text))
             },view = { view },show = { display = it })
         coordinator.offer(s.probe()); runCurrent()
+        advanceTranslationWindow()
         assertEquals(listOf("translated near"),display!!.scene.patches.single().lines)
         slow.complete(Unit); runCurrent()
         assertEquals(2,display!!.scene.patches.size)
@@ -426,7 +436,8 @@ class MotionReplayTest {
         val displays = mutableListOf<DisplayUpdate>()
         var curtain = view.copy(y=200f)
         var scans = 0
-        val coordinator = ScanCoordinator(backgroundScope,route,TranslationQueue(backgroundScope),
+        val queue = TranslationQueue(backgroundScope, nowMs = { testScheduler.currentTime })
+        val coordinator = ScanCoordinator(backgroundScope,route,queue,
             provider { keys -> calls += keys; keys.associateWith { "result $it" } },
             recognize = {
                 scans++
@@ -435,13 +446,16 @@ class MotionReplayTest {
             prepare = { _,c,text -> listOf(s.patch(c.block.bounds.top.toInt(),text)) },
             view = { curtain },show = { displays += it })
         coordinator.offer(s.probe()); runCurrent()
+        advanceTranslationWindow()
         assertEquals(listOf(listOf("row 185","row 100","row 225")),calls)
         assertTrue(displays.last().scene.patches.any { it.box.y == 225 })
         curtain = curtain.copy(y=240f)
         coordinator.viewportChanged(); runCurrent()
+        advanceTranslationWindow() // Give an unexpected miss time to dispatch, too.
         assertEquals(1,calls.size)
         curtain = curtain.copy(y=480f)
         coordinator.viewportChanged(); runCurrent()
+        advanceTranslationWindow()
         assertEquals(listOf("row 470"),calls.last())
         assertEquals(1,scans)
     }
