@@ -46,6 +46,22 @@ internal fun MutableStateFlow<DesktopCurtainState>.refreshCaptureMonitors(
     }
 }
 
+/** Candidates and local form context use the grouper's complete blocks, never colour runs. */
+internal fun readingCandidates(blocks: List<OcrTextBlock>, source: String, target: String): List<Candidate> {
+    val labels = FormLabels.resolve(blocks, source, target)
+    return blocks.mapNotNull { block ->
+        val local = labels[block]
+        if (local == null) {
+            val text = block.text.trim()
+            if (!LanguageFilter.hasTranslatableText(text, source)) return@mapNotNull null
+            val lang = DesktopLanguageHeuristic.detect(text)
+            if (!LanguageFilter.shouldTranslate(lang.languageCode, lang.confidence, source, target, text))
+                return@mapNotNull null
+        }
+        Candidate(block, local)
+    }
+}
+
 /** Windows adapters for one immutable scan epoch. Replacing it never replaces the native OCR mutex. */
 internal class DesktopReadingSession(
     parent: CoroutineScope,
@@ -78,30 +94,17 @@ internal class DesktopReadingSession(
             val frame = probe.frame
             val result = ocr.scan(frame,route.source,force = first)
             first = false
-            val blocks = result.blocks.flatMap {
-                ReadingPatchBuilder.separateInks(frame.image,it,frame.captureToLogicalX,frame.captureToLogicalY)
-            }
-            val labels = FormLabels.resolve(blocks,route.source,route.target)
-            val eligible = blocks.mapNotNull { block ->
-                val local = labels[block]
-                val text = block.text.trim()
-                if (local == null) {
-                    if (!LanguageFilter.hasTranslatableText(text,route.source)) return@mapNotNull null
-                    val lang = DesktopLanguageHeuristic.detect(text)
-                    if (!LanguageFilter.shouldTranslate(lang.languageCode,lang.confidence,route.source,route.target,text))
-                        return@mapNotNull null
-                }
-                Candidate(block,local)
-            }
+            val eligible = readingCandidates(result.blocks, route.source, route.target)
             ReadingLog.event("event=ocr_filter pair=${route.source}-${route.target} ocrLang=${ocrLanguage()} " +
-                "ocrBlocks=${result.blocks.size} colorParts=${blocks.size} eligible=${eligible.size} localLabels=${labels.size}")
+                "ocrBlocks=${result.blocks.size} eligible=${eligible.size} localLabels=${eligible.count { it.local != null }}")
             Recognition(eligible,result.blocks.size,result.ocrLatencyMs,result.mode,ocrLanguage())
         },
         prepare = { probe,c,value ->
             val f = probe.frame
             val patch = ReadingPatchBuilder.build(f.image,c.block,value,f.captureToLogicalX,f.captureToLogicalY,
                 cache,controlLabel = c.local != null) { why -> ReadingLog.event("event=patch_rejected reason=$why") }
-            patch?.let { ReadingScene.linePatches(f,c.block,it) }.orEmpty()
+            // Tracking must also install, move and invalidate the block atomically.
+            listOfNotNull(patch)
         },
         view = { state().readingView() },
         show = { update ->
@@ -141,4 +144,3 @@ internal class DesktopReadingSession(
 
     fun close() { scope.cancel() }
 }
-

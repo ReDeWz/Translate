@@ -44,7 +44,7 @@ internal class WordPixels(image: BufferedImage, val box: Rectangle) {
 
 /** All votes are local to one OCR word, in the same physical pixels used for erasure. */
 internal object StyleSampler {
-    fun sample(pixels: WordPixels): Evidence {
+    fun sample(pixels: WordPixels, blockPaper: Int? = null): Evidence {
         val r = pixels.box
         val ring = pixels.ring
         val right = r.x + r.width
@@ -66,7 +66,13 @@ internal object StyleSampler {
         rim.sort(0, n)
         val edge = if (n > 0) rim[n / 2] else 0
         val flat = n >= 4 && (0 until n).count { distance(edge, rim[it]) <= 36 } >= n * 0.90
-        val paper = if (flat) {
+        val paper = if (blockPaper != null) {
+            // A neighbour can contaminate one side of a tight OCR box. Unlike a
+            // mottled rim, the remaining sides still give coherent strips of paper.
+            if (interior.count { distance(blockPaper, it) <= 36 } <= interior.size / 2 ||
+                !corroboratingRim(pixels, blockPaper)) return Evidence()
+            blockPaper
+        } else if (flat) {
             val support = interior.count { distance(edge, it) <= 45 }
             if (support < interior.size * 0.20) return Evidence()
             // A dark outline around white paper is not the paper. Check an independent
@@ -122,13 +128,25 @@ internal object StyleSampler {
         }
         for (y in r.y until bottom) for (x in r.x until right) {
             val p = pixels[x, y]
-            if (distance(p, paper) <= 20 || onInkRamp(p, paper, ink)) continue
+            if (distance(p, paper) <= 20 || onColorSegment(p, paper, ink)) continue
             // LCD fringes are allowed only on independently verified flat paper.
-            if (flat && onInkRamp(mean(pixels[max(ring.x, x-1), y], p, pixels[min(ring.x+ring.width-1, x+1), y]), paper, ink)) continue
+            if (flat && onColorSegment(mean(pixels[max(ring.x, x-1), y], p, pixels[min(ring.x+ring.width-1, x+1), y]), paper, ink)) continue
             if (++outliers > count * 0.18) return Evidence(rejection = "mixedInk")
         }
         if (crossesWord(pixels, paper, max(32, distance(paper, ink)/3), interior)) return Evidence(rejection = "mixedInk")
         return Evidence(Pigment(paper or (255 shl 24), ink or (255 shl 24), flat))
+    }
+
+    private fun corroboratingRim(p: WordPixels, paper: Int): Boolean {
+        val r = p.box
+        fun clean(length: Int, at: (Int) -> Int) =
+            (0 until length).count { distance(at(it), paper) <= 36 } >= length * 0.90
+        var sides = 0
+        if (r.y > p.ring.y && clean(r.width) { p[r.x + it, r.y - 1] }) sides++
+        if (r.maxY < p.ring.maxY && clean(r.width) { p[r.x + it, r.y + r.height] }) sides++
+        if (r.x > p.ring.x && clean(r.height) { p[r.x - 1, r.y + it] }) sides++
+        if (r.maxX < p.ring.maxX && clean(r.height) { p[r.x + r.width, r.y + it] }) sides++
+        return sides >= 2
     }
 
     /** Type normally ends at the OCR box. A connected stroke entering AND leaving it
@@ -183,12 +201,116 @@ internal object StyleSampler {
         fun channel(s: Int) = ((a ushr s and 255) + (b ushr s and 255) + (c ushr s and 255)) / 3
         return (channel(16) shl 16) or (channel(8) shl 8) or channel(0)
     }
+}
 
-    private fun onInkRamp(pixel: Int, bg: Int, ink: Int): Boolean {
-        fun channel(p: Int, s: Int) = (p ushr s and 255) - (bg ushr s and 255)
-        val dr = channel(ink, 16); val dg = channel(ink, 8); val db = channel(ink, 0)
-        val r = channel(pixel, 16); val g = channel(pixel, 8); val b = channel(pixel, 0)
-        val f = ((r*dr + g*dg + b*db).toDouble() / max(1, dr*dr + dg*dg + db*db)).coerceIn(0.0, 1.0)
-        return abs(r-f*dr) + abs(g-f*dg) + abs(b-f*db) < 90
+private fun onColorSegment(pixel: Int, bg: Int, ink: Int, tolerance: Int = 90): Boolean {
+    fun channel(p: Int, s: Int) = (p ushr s and 255) - (bg ushr s and 255)
+    val dr = channel(ink, 16); val dg = channel(ink, 8); val db = channel(ink, 0)
+    val r = channel(pixel, 16); val g = channel(pixel, 8); val b = channel(pixel, 0)
+    val f = ((r*dr + g*dg + b*db).toDouble() / max(1, dr*dr + dg*dg + db*db)).coerceIn(0.0, 1.0)
+    return abs(r-f*dr) + abs(g-f*dg) + abs(b-f*db) < tolerance
+}
+
+/** A majority of non-ink pixels across actual line slots, not the paragraph rectangle.
+ * The candidate is only a hypothesis: each line independently verifies it before any fill. */
+internal class PaperVote {
+    private var color = 0
+    private var balance = 0
+    val candidate: Int? get() = if (balance > 0) color else null
+    fun add(pixel: Int) {
+        if (balance == 0) color = pixel
+        balance += if (color == pixel) 1 else -1
+    }
+}
+
+internal class SampledWord(val word: SourceWord, val pixels: WordPixels, var evidence: Evidence) {
+    val safeMask = evidence.pigment != null
+}
+
+/** Owner index zero denotes a gap (including space above/below shorter words).
+ * Gaps participate in the paper vote but never in the fallback source-ink mask. */
+internal class PaperLine(image: BufferedImage, val slot: Rectangle, val words: List<SampledWord>) {
+    private val source = image.getRGB(slot.x, slot.y, slot.width, slot.height, null, 0, slot.width)
+    private val owner = IntArray(source.size)
+    init {
+        for ((i, word) in words.withIndex()) {
+            val r = word.word.box
+            for (y in r.y until r.y + r.height) {
+                val start = (y - slot.y) * slot.width + r.x - slot.x
+                owner.fill(i + 1, start, start + r.width)
+            }
+        }
+    }
+
+    fun vote(vote: PaperVote) {
+        for (i in source.indices) {
+            val pigment = if (owner[i] == 0) null else words[owner[i]-1].evidence.pigment
+            if (pigment == null) vote.add(source[i])
+            else if (distance(source[i], pigment.paper) <= 16) vote.add(pigment.paper)
+        }
+    }
+
+    data class Background(val matching: Int, val samples: Int)
+
+    fun flatSupport(paper: Int): Background? {
+        val chips = words.filter { distance(it.evidence.pigment!!.paper, paper) > 12 }
+        if (chips.size == words.size || chips.any { !it.evidence.pigment!!.flatRim }) return null
+        var background = 0
+        var matching = 0
+        for (i in source.indices) {
+            val p = source[i]
+            val word = if (owner[i] == 0) null else words[owner[i]-1]
+            if (word != null && !word.safeMask) {
+                // This word borrowed the block's paper. Do not discard its disagreeing
+                // pixels as inferred "ink" and then count 100% agreement with that paper.
+                background++
+                if (distance(p, paper) <= 16) matching++
+                continue
+            }
+            val local = word?.evidence?.pigment
+            if (local != null && distance(p, local.paper) > 20) continue // verified ink
+            background++
+            if (distance(local?.paper ?: p, paper) <= 12) { matching++; continue }
+            if (local != null) continue // inside a verified chip word, not the surrounding gap
+            // An observed, flat alternate paper is allowed immediately around its own
+            // chip, not anywhere else in the row (e.g. a black stroke between words).
+            val x = slot.x + i % slot.width
+            val y = slot.y + i / slot.width
+            if (chips.none {
+                val r = it.word.box
+                val pad = r.height
+                x >= r.x - pad && x < r.maxX + pad && y >= r.y - pad / 2 && y < r.maxY + pad / 2 &&
+                    // Antialiased corners blend only the two observed papers.
+                    onColorSegment(p, paper, it.evidence.pigment!!.paper, tolerance = 12)
+            }) return null
+        }
+        return if (matching > 0) Background(matching, background) else null
+    }
+
+    fun eraseInk(sprite: BufferedImage, box: Rectangle) {
+        for (i in source.indices) {
+            if (owner[i] == 0) continue
+            val paper = words[owner[i]-1].evidence.pigment!!.paper
+            if (distance(source[i], paper) > 16)
+                sprite.setRGB(slot.x - box.x + i % slot.width, slot.y - box.y + i / slot.width, paper)
+        }
+    }
+
+    /** A narrow border can be masked; reflow across a broad patch of unverified art
+     * would cut pieces out of the target glyphs. In that case fail the entire block. */
+    fun verifiedGapMask(): IntArray? {
+        if (words.any { !it.safeMask }) return null
+        val papers = words.map { it.evidence.pigment!!.paper }.distinct()
+        val gaps = IntArray(source.size / 10)
+        var count = 0
+        for (i in source.indices) if (owner[i] == 0 && papers.none { distance(source[i], it) <= 36 }) {
+            if (count == gaps.size) return null
+            gaps[count++] = i
+        }
+        return gaps.copyOf(count)
+    }
+
+    fun protectArt(sprite: BufferedImage, box: Rectangle, gaps: IntArray) {
+        for (i in gaps) sprite.setRGB(slot.x - box.x + i % slot.width, slot.y - box.y + i / slot.width, 0)
     }
 }

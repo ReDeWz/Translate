@@ -23,7 +23,7 @@ internal object GlyphMaskCache {
         private set
 
     private val frc = FontRenderContext(null, true, true)
-    private val candidates = listOf("Segoe UI", "Arial", "Georgia", "Arial Narrow", "Impact", "Times New Roman", "Comic Sans MS")
+    private val candidates = listOf("Segoe UI", "Arial", "Georgia", "Arial Narrow", "Impact", "Times New Roman", "Comic Sans MS", "Consolas")
         .flatMap { family -> (0..3).map { style -> Font(family, style, 32) } }
         .filterNot { it.family == Font.DIALOG }
         .distinctBy { it.family to it.style }

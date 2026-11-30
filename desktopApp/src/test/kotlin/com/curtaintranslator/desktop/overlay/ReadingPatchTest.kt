@@ -32,17 +32,15 @@ class ReadingPatchTest {
         }
         val shades = listOf(Color.WHITE,blue,Color.WHITE)
         val (img,b) = render(shades)
-        val runs = ReadingPatchBuilder.separateInks(img,b,1f,1f)
-        assertEquals(listOf("Read","website","today"),runs.map { it.text })
-        for ((i,part) in runs.withIndex()) {
-            val p = assertNotNull(ReadingPatchBuilder.build(img,part,listOf("Lire","site","ici")[i],1f,1f))
-            val ink = p.lineInks.single()
-            assertEquals(shades[i].rgb,ink)
-            assertTrue((0 until p.pixels.width).any { x -> (0 until p.pixels.height).any { y -> p.pixels.getRGB(x,y)==ink } })
-        }
+        val p = assertNotNull(ReadingPatchBuilder.build(img,b,"Lire website ici",1f,1f))
+        assertEquals(shades.map { it.rgb }, p.lineInks)
+        for (ink in shades) assertTrue((0 until p.pixels.width).any { x ->
+            (0 until p.pixels.height).any { y -> p.pixels.getRGB(x,y) == ink.rgb }
+        })
+        val translated = assertNotNull(ReadingPatchBuilder.build(img,b,"Lire ce site",1f,1f))
+        assertEquals(listOf(Color.WHITE.rgb), translated.lineInks)
         val gray = Color(41,41,41)
         val (subtle,mono) = render(List(3) { gray })
-        assertEquals(listOf(mono),ReadingPatchBuilder.separateInks(subtle,mono,1f,1f))
         assertEquals(gray.rgb,assertNotNull(ReadingPatchBuilder.build(subtle,mono,"Lecture",1f,1f)).lineInks.single())
     }
 
@@ -64,7 +62,7 @@ class ReadingPatchTest {
             }
         } finally { g.dispose() }
         val block = OcrLayoutGrouper.groupLines(rows.map(::OcrRawLine)).single()
-        val translation = "Good morning to you, dear reader!"
+        val translation = "Good morning, reader!"
         val patch = assertNotNull(ReadingPatchBuilder.build(img, block, translation, 1f, 1f))
         assertEquals(translation, patch.lines.filter { it.isNotBlank() }.joinToString(" "))
         assertEquals(Rectangle(18,18,71,34), patch.box)
@@ -72,6 +70,38 @@ class ReadingPatchTest {
             assertEquals(0, patch.pixels.getRGB(x,y), "art between lines was painted")
         assertEquals(0, patch.pixels.getRGB(1, 24), "border left of shorter second line")
         assertTrue((0 until 14).any { y -> (0 until 40).any { x -> patch.pixels.getRGB(x,y) == Color.WHITE.rgb } })
+    }
+
+    @Test fun centeredMangaLinesLeaveTheBalloonAndArtworkOutsideTheSlotsUntouched() {
+        val image = BufferedImage(200, 125, BufferedImage.TYPE_INT_RGB)
+        val rows = listOf(listOf(word("Buenos", 55, 42, 42), word("días", 106, 42, 39)),
+            listOf(word("lectora", 77, 62, 46)))
+        val g = image.createGraphics()
+        try {
+            g.color = Color.WHITE; g.fillOval(22, 12, 156, 100)
+            g.color = Color.BLACK; g.drawOval(26, 16, 148, 92)
+            for (w in rows.flatten()) g.drawString(w.text, w.bounds.left, w.bounds.bottom - 1)
+        } finally { g.dispose() }
+        val slots = listOf(Rectangle(55, 42, 90, 14), Rectangle(77, 62, 46, 14))
+        val block = OcrLayoutGrouper.groupLines(rows.map(::OcrRawLine)).single()
+        val p = assertNotNull(ReadingPatchBuilder.build(image, block, "Hi", 1f, 1f))
+        val composed = BufferedImage(image.width, image.height, BufferedImage.TYPE_INT_RGB)
+        val out = composed.createGraphics()
+        try { out.drawImage(image, 0, 0, null); out.drawImage(p.pixels, p.box.x, p.box.y, null) }
+        finally { out.dispose() }
+        for (y in 0 until image.height) for (x in 0 until image.width) if (slots.none { it.contains(x, y) })
+            assertEquals(image.getRGB(x, y), composed.getRGB(x, y))
+        val slot = slots.first()
+        assertEquals(1.0, p.minWidthScale, "the short replacement should not need condensation")
+        // A narrow antialiased stem need not contain a pure black pixel. Measure the
+        // visible ink's outer edges in the same continuous coordinates as the slot.
+        val ink = (slot.x until slot.x + slot.width).filter { x ->
+            (slot.y until slot.y + slot.height).any { y -> (composed.getRGB(x, y) and 255) < 240 }
+        }
+        assertTrue(ink.isNotEmpty())
+        assertEquals(slot.centerX, (ink.first() + ink.last() + 1) / 2.0, 1.5,
+            "ink columns ${ink.first()}..${ink.last()}, font=${p.font}")
+        assertTrue((77 until 123).all { x -> (62 until 76).all { y -> composed.getRGB(x, y) == Color.WHITE.rgb } })
     }
 
     @Test fun partialScanKeepsOnlyIdenticalPatchesOfTheSameLanguage() {
@@ -114,12 +144,12 @@ class ReadingPatchTest {
         try {
             g.color = Color.WHITE; g.fillRect(0,0,120,60)
             g.color = Color.BLACK; g.drawString("Go",15,32)
-            g.color = Color.RED; g.fillRect(49,18,5,24)
+            g.color = Color.RED; g.fillRect(62,18,5,24)
         } finally { g.dispose() }
         val block = OcrLayoutGrouper.groupLines(listOf(OcrRawLine(listOf(word("Go",15,19,18))))).single()
         val patch = assertNotNull(ReadingPatchBuilder.build(img,block,"Continuer",1f,1f,controlLabel=true))
         assertTrue(patch.box.maxX > block.bounds.right)
-        assertTrue(patch.box.maxX <= 49.0)
+        assertTrue(patch.box.maxX <= 62.0)
     }
 
     @Test fun largeBodyTextIsNotBoldJustBecauseItIsTall() {
@@ -206,9 +236,10 @@ class ReadingPatchTest {
             g.drawString("Hello", 20,40)
         } finally { g.dispose() }
         val block = OcrLayoutGrouper.groupLines(listOf(OcrRawLine(listOf(word("Hello",20,28,40)))), 0.8f, 0.8f).single()
-        val patch = assertNotNull(ReadingPatchBuilder.build(img, block, "Bonjour tout le monde", 0.8f, 0.8f))
+        val patch = assertNotNull(ReadingPatchBuilder.build(img, block, "Bonjour", 0.8f, 0.8f))
         assertEquals(Rectangle(20,28,40,14),patch.box)
-        assertEquals(listOf("Bonjour tout le monde"), patch.lines)
+        assertEquals(listOf("Bonjour"), patch.lines)
+        assertNull(ReadingPatchBuilder.build(img, block, "Bonjour tout le monde", 0.8f, 0.8f))
         assertTrue((0 until patch.pixels.width).any { x -> (0 until patch.pixels.height).any { y -> patch.pixels.getRGB(x,y) == Color.BLACK.rgb } })
     }
 
