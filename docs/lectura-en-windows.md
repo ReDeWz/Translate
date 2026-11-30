@@ -18,6 +18,27 @@ Cierra la instancia anterior y usa `Abrir-Translator-PC.cmd`: cada lanzamiento u
 - Un sondeo breve compara la página con el fotograma del OCR. Cada bloque debe coincidir en su posición fija o desplazada antes de pintarse. Si no hay coincidencia, se oculta hasta el siguiente resultado, también cuando hay una respuesta tardía. Con el escaneo automático desactivado hay que volver a escanear manualmente.
 - Una traducción ya conocida se puede mostrar antes de que termine el resto del lote. La caché de dibujo está limitada a 2 millones de píxeles y 180 entradas. Solo reutiliza una máscara si coincide el texto traducido, la geometría relativa y la huella del papel y las letras. Un nombre que el motor devuelve idéntico no se considera un fallo. Una respuesta ausente sí: se reintenta con espera creciente (1–15 s si la página no cambia).
 
+## Cambios del 30-11-2026 (realtime v2)
+
+- **Scroll sin esperar al traductor.** Un bloque ya traducido sigue al texto en cuanto se verifica el desplazamiento, sin repetir el OCR ni la traducción. El texto que aparece al hacer scroll se reconoce enseguida, aunque el traductor siga respondiendo a un lote anterior. Una respuesta tardía de otra página, otro par de idiomas, otro motor o modelo, u otro monitor nunca se pinta.
+- **Prioridad junto a la cortina.** Primero se traduce lo que está en el lado traducido, de más cerca a más lejos de la línea. Después, una franja del lado original pegada a la cortina, para que al moverla o al hacer scroll el texto ya esté listo. Un mismo texto pedido dos veces genera una sola petición.
+- **Nada se queda sin traducir para siempre.** Si una línea pierde su parche (un foco, un tooltip o un cursor sobre una etiqueta), se vuelve a preparar. Si el motor no devuelve una frase, solo esa frase espera y se reintenta; el resto sigue. Una frase sin respuesta nunca se guarda en la caché como si fuera traducción.
+- **Tipografía por tramos.** La negrita, la cursiva y el color se estiman por grupos de palabras, no por párrafo. Un papel dudoso deja solo esa línea en el original. Los bordes de viñeta y el dibujo no se pintan.
+- **OCR más directo.** Los fotogramas viajan al OCR como píxeles BGRA (protocolo 3), sin construir un BMP. Si el ayudante se cuelga, se sustituye a los 5 segundos sin bloquear el cierre.
+- Los cambios que el scroll no explica (vídeo, GIF, cursor que parpadea) lanzan como mucho un OCR completo cada 350 ms.
+
+Datos nuevos en el registro:
+
+| Evento | Qué mide |
+|---|---|
+| `ocr_stages` | `packMs`, `receiveMs`, `convertMs`, `scaleMs`, `recognizeMs`: cada etapa del OCR por separado |
+| `first_paint` | `firstPaintMs`: desde el inicio del escaneo hasta el primer píxel traducido dibujado |
+| `motion_paint` | `motionToPaintMs`: desde el scroll detectado hasta que el texto movido se dibuja |
+| `provider_batch` | `requested`, `missing`, `providerMs` de cada lote del motor |
+| `error stage=...` | etapa y tipo de excepción; el bucle sigue funcionando |
+
+Referencia sintética (página de 2560 × 1440 llena de texto, OCR `en-GB`): empaquetado ~7 ms, envío ~14 ms, conversión ~26 ms, **ampliación ~107 ms** y **reconocimiento ~390 ms**. La ampliación 1,5× es hoy la parte cara que no es el propio OCR. Las mediciones de las secciones siguientes son anteriores a estos cambios.
+
 ## Leer los registros
 
 En PowerShell, también si el lanzador abrió la app sin consola:
