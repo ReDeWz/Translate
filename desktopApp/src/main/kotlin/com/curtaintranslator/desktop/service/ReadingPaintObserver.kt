@@ -2,6 +2,7 @@ package com.curtaintranslator.desktop.service
 
 import com.curtaintranslator.desktop.capture.Probe
 import com.curtaintranslator.desktop.capture.ReadingScene
+import com.curtaintranslator.desktop.capture.StripStamp
 import com.curtaintranslator.desktop.overlay.ReadingPatch
 import com.curtaintranslator.desktop.overlay.DesktopCurtainCanvasWindow
 import com.curtaintranslator.desktop.util.ReadingLog
@@ -15,11 +16,15 @@ import kotlin.math.floor
 
 internal data class ScanPaint(val id: Long, val startNs: Long) { var painted = false }
 internal class MotionPaint(val startNs: Long) { var painted = false }
-internal data class PaintTrace(val scan: ScanPaint?, val motion: MotionPaint? = null, val blockId: Any = Any())
+internal data class PaintTrace(val scan: ScanPaint?, val motion: MotionPaint? = null, val blockId: Any = Any(),
+                              val sourceWords: List<Rectangle> = emptyList())
 
 /** Attached to one installed scene. Only the actual Swing paint observer calls painted(). */
 internal class DisplayUpdate(val scene: ReadingScene, val traces: Map<ReadingPatch,PaintTrace>,
-                            val publication: String? = null, val scanStartNs: Long = 0) {
+                            val publication: String? = null, val scanStartNs: Long = 0,
+                            private val evidence: StripStamp? = null) {
+    private val boxes = scene.patches.map { it.box }
+    fun motionIsCurrent() = evidence?.current(boxes) != false
     fun visibleBlocks(view: ReadingView): Int {
         val clip = view.clip
         val sy = scene.anchor.frame.captureToLogicalY
@@ -59,7 +64,7 @@ internal fun isReadingPaintFresh(update: DisplayUpdate?, state: DesktopCurtainSt
     val scene = update?.scene ?: return true
     return scene.context == state.route().context &&
         scene.anchor.frame.monitor.sameCaptureAs(state.selectedMonitor) &&
-        (state.snipMode || (readerIsCurrent && matchesLatest(scene.anchor)))
+        (state.snipMode || (readerIsCurrent && matchesLatest(scene.anchor) && update.motionIsCurrent()))
 }
 
 /** Observe a completed Swing draw, not showScene()/repaint() (which only schedules one).

@@ -40,7 +40,18 @@ internal data class Candidate(val block: OcrTextBlock, val local: String? = null
 }
 
 internal data class Recognition(val candidates: List<Candidate>, val ocrBlocks: Int, val ocrMs: Long,
-                                val mode: String = "full", val language: String = "")
+                                val mode: String = "full", val language: String = "",
+                                val sourceBlocks: List<OcrTextBlock> = candidates.map { it.block })
+
+private fun OcrTextBlock.wordBoxes(frame: CapturedFrame) =
+    lines.flatten().map { it.bounds.physical(frame) }.ifEmpty { listOf(bounds.physical(frame)) }
+
+// Use source ink, not a widened sprite or the whitespace between a paragraph's lines.
+private fun Rectangle.sameWordArea(other: Rectangle): Boolean {
+    val overlap = intersection(other)
+    return !overlap.isEmpty && 2L*overlap.width*overlap.height >=
+        minOf(width.toLong()*height,other.width.toLong()*other.height)
+}
 /** Single writer for scene/coverage. Capture, recognition and provider/layout have independent
  * mailboxes/lifetimes. There is at most one native recognition plus one replaceable frame token.
  * A new coordinator is a new epoch (monitor, languages, provider/model or explicit rescan). */
@@ -72,7 +83,9 @@ internal class ScanCoordinator(
     private val results = Channel<Result>(Channel.UNLIMITED)
     private val strips = StripWatcher(scope,nowNs)
     // Display-only state. OCR, coverage, candidate shifts and layout always use scene.anchor.
-    private var fullTimeNs = Long.MIN_VALUE
+    private var lastFull: Probe? = null
+    private val stripConflicts = StripConflicts()
+    private var consumedEvidence = 0L
     private var sample: StripSample? = null
     private var registration: StripRegistration? = null
     private var stripPaint: MotionPaint? = null
@@ -103,6 +116,7 @@ internal class ScanCoordinator(
     private var retryAt = Long.MAX_VALUE
     private var retryMs = 1000L
     private var layout: Job? = null
+    private var viewportDemand: TranslationQueue.Subscription? = null
     private var layoutRetry: Job? = null
     private var layoutRetryMs = INITIAL_LAYOUT_RETRY_MS
     private var layoutPlan = emptyList<Any>()
@@ -192,19 +206,21 @@ internal class ScanCoordinator(
         })
     }
 
-    private fun register(s: StripSample, frame: CapturedFrame) =
-        if (frame.sameGeometry(s.basis)) StripRegistration(frame,s.strips) else null
+    private fun register(s: StripSample, full: Probe, stripLast: Boolean) =
+        if (full.frame.sameGeometry(s.basis)) StripRegistration(full.frame,s.strips,full,stripLast,stripConflicts) else null
 
     private fun installStrip(s: StripSample): Boolean {
-        val anchor = scene?.anchor ?: return false
-        if (s.startedNs < fullTimeNs) {
+        consumedEvidence = s.generation
+        val full = lastFull ?: return false
+        if (s.strips.all { it.endNs <= full.timeNs && it.startNs < full.endNs }) {
             strips.recheckAfterVerification()
-            return false
+            return missedDisplay || displayed?.motionIsCurrent() == false
         }
-        registration = register(s,anchor.frame) ?: return false
+        registration = register(s,full,true) ?: return missedDisplay
+        if (registration?.hasConflict == true) strips.recheckAfterVerification()
         sample = s
         stripPaint = MotionPaint(s.startedNs)
-        return registration?.changed == true || unverified.isNotEmpty()
+        return registration?.changed == true || unverified.isNotEmpty() || missedDisplay || displayed?.motionIsCurrent() == false
     }
 
     private suspend fun onStrip(s: StripSample) {
@@ -227,23 +243,25 @@ internal class ScanCoordinator(
         }
         val old = scene
         val motion = old?.let { FrameMotion(it.anchor,frame,registration?.shifts().orEmpty()) }
-        fullTimeNs = frame.timeNs
+        lastFull = frame
+        stripConflicts.verifiedFull(frame.timeNs)
         val pending = sample
         val wasProjected = unverified.isNotEmpty()
         // A slow full grab may arrive AFTER motion seen by the independent camera. Never
         // roll the display back to its older pixels; register the newer rows on the new base.
-        if (pending == null || frame.timeNs >= pending.startedNs) {
+        if (pending == null || pending.strips.all { it.endNs <= frame.timeNs }) {
             if (wasProjected) strips.recheckAfterVerification()
             clearLease()
             sample = null
             registration = null
         } else {
             if (leaseStart?.let { frame.timeNs >= it } == true) clearLease()
-            if (motion?.identical != true) registration = register(pending,frame.frame)
+            registration = register(pending,frame,false)
+            if (registration?.hasConflict == true) strips.recheckAfterVerification()
         }
         if (motion?.identical == true) {
             exactPair = motion.from to frame
-            if (missedDisplay || wasProjected) publish()
+            if (missedDisplay || wasProjected || registration?.changed == true) publish()
             if (automatic() && frame.timeNs >= retryAt) schedule(frame,immediate = true)
             return
         }
@@ -261,7 +279,7 @@ internal class ScanCoordinator(
                 val previous = traces[patch]
                 movedTraces[placed] = if (dy == 0 && previous != null) previous
                     else PaintTrace(previous?.scan,if (dy != 0) displayed?.traces?.get(placed)?.motion ?: movement else null,
-                        previous?.blockId ?: patch)
+                        previous?.blockId ?: patch,previous?.sourceWords.orEmpty().map { Rectangle(it).apply { translate(0,dy) } })
             }
         }
         hidden += (old?.patches?.size ?: 0) - next.size
@@ -357,7 +375,9 @@ internal class ScanCoordinator(
                 }
                 retryMs = 1000L
                 scan = result.ticket.paint
-                candidates = checkNotNull(page).candidates.map { c -> oldByBlock[c.block]?.takeIf { it.local == c.local } ?: c }
+                val authoritative = checkNotNull(page)
+                candidates = authoritative.candidates.map { c -> oldByBlock[c.block]?.takeIf { it.local == c.local } ?: c }
+                retireRegroupedWords(authoritative.sourceBlocks)
                 finished = finished.intersect(candidates.map { it.token }.toSet())
                 // Some scans contain only verified/cached lines. Count their next actual
                 // visible paint too; don't substitute the time at which we installed them.
@@ -370,6 +390,7 @@ internal class ScanCoordinator(
                 val old = scene ?: return
                 val live = candidates.associateBy { it.token }
                 val additions = linkedMapOf<ReadingPatch,PaintTrace>()
+                val replaced = mutableSetOf<Any>()
                 for ((c,sprites) in result.items) {
                     val current = live[c.token] ?: continue
                     val dy = current.physicalShift - c.physicalShift
@@ -379,7 +400,7 @@ internal class ScanCoordinator(
                         ReadingScene.samePatch(result.source.frame.image,old.anchor.frame.image,it,dy)
                     }
                     if (verified) {
-                        val trace = PaintTrace(result.scan,blockId = c.token)
+                        val trace = PaintTrace(result.scan,blockId = c.token,sourceWords = current.block.wordBoxes(old.anchor.frame))
                         val placed = sprites.map { sprite ->
                             if (dy == 0) sprite else sprite.copy(box = Rectangle(sprite.box).apply { translate(0,dy) })
                         }
@@ -390,6 +411,7 @@ internal class ScanCoordinator(
                             continue
                         }
                         finished = finished + c.token
+                        replaced += c.token
                         placed.forEach { additions[it] = trace }
                     } else {
                         layoutPlan = emptyList()
@@ -397,8 +419,7 @@ internal class ScanCoordinator(
                 }
                 if (layoutPlan.isEmpty()) arrange()
                 val patches = additions.keys.toList()
-                if (patches.isEmpty()) return
-                val replaced = additions.values.mapTo(mutableSetOf()) { it.blockId }
+                if (patches.isEmpty() && traces.values.none { it.blockId in replaced }) return
                 val previous = ReadingScene(old.anchor,old.patches.filterNot { traces.getValue(it).blockId in replaced },old.context)
                 val merged = ReadingScene(old.anchor,patches,old.context).keepingVerified(previous)
                 val lost = installTraces(merged.patches.associateWith { additions[it] ?: traces.getValue(it) },replaced)
@@ -415,6 +436,20 @@ internal class ScanCoordinator(
         }
     }
 
+    private fun retireRegroupedWords(sourceBlocks: List<OcrTextBlock>) {
+        val old = scene ?: return
+        val live = candidates.mapTo(mutableSetOf()) { it.token }
+        val orphans = traces.values.filter { it.blockId !in live }
+        if (orphans.isEmpty()) return
+        val owners = sourceBlocks.map { it.bounds.physical(old.anchor.frame) to it.wordBoxes(old.anchor.frame) }
+        val retired = orphans.filter { trace -> trace.sourceWords.any { word ->
+            owners.any { (box,words) -> box.intersects(word) && words.any(word::sameWordArea) }
+        } }.mapTo(mutableSetOf()) { it.blockId }
+        if (retired.isEmpty()) return
+        installTraces(traces.filterValues { it.blockId !in retired })
+        scene = ReadingScene(old.anchor,old.patches.filter { it in traces },old.context)
+    }
+
     private fun arrange(force: Boolean = false, retry: Boolean = false) {
         val frame = scene?.anchor ?: return
         val currentView = view()
@@ -425,6 +460,9 @@ internal class ScanCoordinator(
         if (!force && plan == layoutPlan) return
         layoutPlan = plan
         val gen = ++generation
+        val remote = wanted.filter { it.local == null }
+        val demand = queue.replaceViewport(viewportDemand,route,provider,remote.map { it.block.text },scope)
+        viewportDemand = demand
         layout?.cancel()
         layoutRetry?.cancel()
         if (!retry) layoutRetryMs = INITIAL_LAYOUT_RETRY_MS
@@ -452,9 +490,8 @@ internal class ScanCoordinator(
             }
             try {
                 coroutineScope {
-                    val remote = wanted.filter { it.local == null }
                     launch {
-                        queue.resolve(route,provider,remote.map { it.block.text }, owner = scope) { values ->
+                        demand.collect { values ->
                             build(remote.mapNotNull { c -> values[c.block.text]?.let { c to it } })
                         }
                     }
@@ -465,20 +502,20 @@ internal class ScanCoordinator(
                 ReadingLog.error("layout",e)
                 results.send(Result.LayoutFailure(gen))
             }
-        }
+        }.also { job -> job.invokeOnCompletion { demand.close() } }
     }
 
     private fun projected(value: ReadingScene): DisplayUpdate {
         val motion = registration
         if (motion == null || (!motion.changed && unverified.isEmpty()))
-            return DisplayUpdate(value,traces,publication,publicationStartNs)
+            return DisplayUpdate(value,traces,publication,publicationStartNs,strips.stamp(consumedEvidence))
         val visible = linkedMapOf<ReadingPatch,PaintTrace>()
         val now = nowNs()
         for (patch in value.patches) {
             val dy = motion.offset(patch.box)
             if (dy != 0) {
                 unverified += patch
-                if (dy == null) concealed += patch
+                if (dy == null && !motion.conflictAt(patch.box)) concealed += patch
                 if (leaseStart == null) {
                     val since = checkNotNull(sample).observedNs
                     leaseStart = since
@@ -497,7 +534,8 @@ internal class ScanCoordinator(
                 visible[placed] = trace.copy(motion = stripPaint)
             }
         }
-        return DisplayUpdate(ReadingScene(value.anchor,visible.keys.toList(),value.context),visible,publication,publicationStartNs)
+        return DisplayUpdate(ReadingScene(value.anchor,visible.keys.toList(),value.context),visible,publication,publicationStartNs,
+            strips.stamp(consumedEvidence))
     }
 
     private suspend fun publish(stripOnly: Boolean = false, onset: Long? = null) {
@@ -510,7 +548,7 @@ internal class ScanCoordinator(
         val detected = if (newest != null && installStrip(newest)) newest.observedNs else onset
         val update = projected(value)
         val changed = displayed?.scene?.patches != update.scene.patches
-        if (stripOnly && !missedDisplay && !changed) return
+        if (stripOnly && !missedDisplay && !changed && displayed?.motionIsCurrent() == true) return
         step("show") {
             missedDisplay = false
             show(update)

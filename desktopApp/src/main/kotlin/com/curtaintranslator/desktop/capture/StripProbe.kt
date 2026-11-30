@@ -5,6 +5,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import java.awt.Rectangle
 import java.awt.image.BufferedImage
+import java.util.BitSet
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -50,43 +51,101 @@ internal data class StripColumn(val bounds: Rectangle, val x: Int, val width: In
     }
 }
 
-internal class StripRows(val column: StripColumn, val hashes: IntArray) {
-    fun same(other: StripRows) = column == other.column && hashes.contentEquals(other.hashes)
+internal class StripRows(val column: StripColumn, val hashes: IntArray,
+                         val startNs: Long = Long.MIN_VALUE, val endNs: Long = Long.MIN_VALUE) {
+    fun during(start: Long, end: Long) = StripRows(column,hashes,start,end)
+}
+
+/** A caret above a paragraph and a spinner below it do not change the intervening rows. */
+private class RowChanges(a: IntArray, b: IntArray) {
+    val runs = mutableListOf<IntRange>()
+    var count = 0
+        private set
+    init {
+        var y = 0
+        while (y < a.size) {
+            if (a[y] == b[y]) { y++; continue }
+            val first = y++
+            while (y < a.size && a[y] != b[y]) y++
+            runs += first until y
+            count += y-first
+        }
+    }
+    fun isLocal(a: IntArray, b: IntArray): Boolean {
+        if (count == 0) return true
+        if (count > maxOf(12,a.size/20) || runs.zipWithNext().count { (x,y) -> y.first-x.last > 12 } > 3) return false
+        val shift = ScrollEstimator.stripShift(a,b) ?: return true
+        // Repeated stationary lines elsewhere can vote for a spurious nonzero shift. Only
+        // corresponding rows inside the actual damage distinguish motion from local animation.
+        var matches = 0
+        for (r in runs) for (y in r) if (y+shift in a.indices && b[y] == a[y+shift] && ++matches >= 6) return false
+        return true
+    }
+
+    fun touches(box: Rectangle) = runs.any { it.first < box.y+box.height && box.y <= it.last }
+}
+
+/** Contradictory overlapping exposures establish no ordering. A later overlapping exposure
+ * that happens to agree is not proof either; release those rows only past BOTH end times. */
+internal class StripConflicts {
+    private class Mark(var until: Long, val rows: BitSet = BitSet())
+    private val marks = mutableMapOf<StripColumn,Mark>()
+
+    fun verifiedFull(start: Long) { marks.entries.removeIf { it.value.until <= start } }
+
+    fun observe(column: StripColumn, start: Long, overlapEnd: Long?, differences: List<IntRange>): BitSet? {
+        marks[column]?.let { if (start >= it.until) marks.remove(column) }
+        if (overlapEnd != null && differences.isNotEmpty()) {
+            val mark = marks.getOrPut(column) { Mark(overlapEnd) }
+            mark.until = maxOf(mark.until,overlapEnd)
+            for (r in differences) mark.rows.set(r.first,r.last+1)
+        }
+        return marks[column]?.rows
+    }
 }
 
 /** Compare absolute samples to the VERIFIED anchor, not to the previous prediction. Each
  * column owns its own changed band and shift: a scrolling pane must not drag a fixed sidebar. */
-internal class StripRegistration(frame: CapturedFrame, samples: List<StripRows>) {
-    private class Lane(val old: StripRows, val now: StripRows) {
+internal class StripRegistration(frame: CapturedFrame, samples: List<StripRows>, full: Probe? = null,
+                                stripArrivedLast: Boolean = true, conflicts: StripConflicts = StripConflicts()) {
+    private class Lane(old: StripRows, now: StripRows, overlapEnd: Long?, newerFull: Boolean,
+                       conflicts: StripConflicts) {
         val column = now.column
         private val a = old.hashes
         private val b = now.hashes
-        val first = a.indices.firstOrNull { a[it] != b[it] } ?: a.size
-        private val last = a.indices.lastOrNull { a[it] != b[it] } ?: -1
-        val shift by lazy { ScrollEstimator.stripShift(a,b)?.let { -it } }
+        val changes = if (newerFull) null else RowChanges(a,b)
+        val disputed = conflicts.observe(column,now.startNs,overlapEnd,changes?.runs.orEmpty())
+        fun conflictAt(box: Rectangle) = disputed?.nextSetBit(maxOf(0,box.y))?.let { it >= 0 && it < box.y+box.height } == true
+        val shift by lazy { if (overlapEnd != null) null else ScrollEstimator.stripShift(a,b)?.let { -it } }
 
         fun offset(box: Rectangle, sampled: Boolean): Int? {
             val y = box.y
             val end = y+box.height
-            if (end <= first || y > last) return 0
+            if (conflictAt(box)) return null
+            if (changes?.touches(box) != true) return 0
             if (!sampled || y < 0 || end > a.size) return null
             val rows = y until end
             // Inside a changed band, blank rows alone cannot locate a sprite.
             if (rows.all { a[it] == a[y] }) return null
             val dy = shift ?: return null
             val moved = y+dy >= 0 && end+dy <= b.size && rows.all { a[it] == b[it+dy] }
-            val fixed = rows.all { a[it] == b[it] }
-            return when {
-                moved && !fixed -> dy
-                fixed && !moved -> 0
-                else -> null
-            }
+            return dy.takeIf { moved }
         }
     }
-    private val lanes = samples.map { Lane(it.column.rows(frame.image),it) }
-    val changed = lanes.any { it.first < frame.image.height }
+    private val lanes = samples.map { s ->
+        val after = full == null || s.startNs >= full.endNs
+        val before = full != null && s.endNs <= full.timeNs
+        val overlapEnd = if (!before && !after && full != null) maxOf(full.endNs,s.endNs) else null
+        Lane(s.column.rows(frame.image),s,overlapEnd,before && !(after && stripArrivedLast),conflicts)
+    }
+    val hasConflict = lanes.any { it.disputed != null }
+    val changed = hasConflict || lanes.any { (it.changes?.count ?: 0) > 0 }
+    fun shifts() = lanes.filter { (it.changes?.count ?: 0) > 0 }.mapNotNull { it.shift }.distinct()
 
-    fun shifts() = lanes.filter { it.first < it.old.hashes.size }.mapNotNull { it.shift }.distinct()
+    fun conflictAt(box: Rectangle): Boolean {
+        val sampled = lanes.filter { box.x < it.column.x+it.column.width && box.maxX > it.column.x }
+        return sampled.ifEmpty { lanes }.any { it.conflictAt(box) }
+    }
 
     fun offset(box: Rectangle): Int? {
         val sampled = lanes.filter { box.x < it.column.x+it.column.width && box.maxX > it.column.x }
@@ -100,7 +159,60 @@ internal class StripRegistration(frame: CapturedFrame, samples: List<StripRows>)
 }
 
 internal class StripSample(val basis: CapturedFrame, val startedNs: Long, val observedNs: Long,
-                          val strips: List<StripRows>)
+                          val strips: List<StripRows>, val generation: Long)
+
+/** A stamp identifies evidence consumed by the actor, not the camera's counter at show time. */
+internal class StripStamp(val generation: Long, private val fresh: (Long,List<Rectangle>) -> Boolean) {
+    fun current(boxes: List<Rectangle>) = fresh(generation,boxes)
+}
+
+/** The EDT reads a single immutable snapshot. Local animations invalidate only ink that
+ * intersects the changed rows in the sampled pane, including across conflated samples. */
+private class StripEvidence {
+    private class Snapshot(val version: Long, val global: Long, val local: Map<StripColumn,LongArray>)
+    @Volatile private var latest = Snapshot(0,0,emptyMap())
+    val version get() = latest.version
+
+    fun stamp(generation: Long) = StripStamp(generation) { v, boxes ->
+        val e = latest
+        v == e.version || (v >= e.global && boxes.none { box ->
+            val sampled = e.local.keys.filter { box.x < it.x+it.width && box.maxX > it.x }
+            sampled.ifEmpty { e.local.keys.toList() }.any { col ->
+                val rows = e.local.getValue(col)
+                (maxOf(0,box.y) until minOf(rows.size,box.y+box.height)).any { rows[it] > v }
+            }
+        })
+    }
+
+    // Identical pixels from a new exposure can resolve a disputed time interval.
+    fun confirm() {
+        val e = latest
+        latest = Snapshot(e.version+1,e.global,e.local)
+    }
+
+    /** Return true when the change should wake the fast cadence. */
+    fun record(local: Boolean, rows: List<StripRows>, diff: List<RowChanges>): Boolean {
+        val old = latest
+        val next = old.version+1
+        if (!local) {
+            latest = Snapshot(next,next,emptyMap())
+            return true
+        }
+        var novel = false
+        val touched = rows.indices.associate { i ->
+            val col = rows[i].column
+            val previous = old.local[col] ?: LongArray(0)
+            col to if (diff[i].count == 0) previous else previous.copyOf(rows[i].hashes.size).also { ages ->
+                for (run in diff[i].runs) for (y in run) {
+                    if (ages[y] == 0L) novel = true
+                    ages[y] = next
+                }
+            }
+        }
+        latest = Snapshot(next,old.global,touched)
+        return novel
+    }
+}
 
 /** The epoch owns the camera. Absolute rows can be conflated without accumulating displacement.
  * With no visible layout there is no camera or polling timer. */
@@ -111,22 +223,29 @@ internal class StripWatcher(private val scope: CoroutineScope, private val nowNs
     private var camera: Job? = null
     private val samples = AtomicLong()
     private val recheck = AtomicLong()
+    private val evidence = StripEvidence()
+    private var cameraId = 0L
+    fun stamp(generation: Long) = evidence.stamp(generation)
     @Volatile private var cadenceMs = 0L
 
     fun metrics() = "stripProbes=${samples.getAndSet(0)} probeCadenceMs=$cadenceMs"
 
     fun recheckAfterVerification() { recheck.incrementAndGet() }
 
-    fun watch(anchor: Probe, visible: List<Rectangle>) {
+    @Synchronized fun watch(anchor: Probe, visible: List<Rectangle>) {
         target = if (visible.isEmpty() || anchor.frame.readStrips == null) null
             else Target(anchor,StripColumn.plan(anchor.frame,visible))
         if (target == null) {
+            if (camera != null) cameraId++
             camera?.cancel()
             camera = null
-        } else if (camera?.isActive != true) camera = scope.launch { sample() }
+        } else if (camera?.isActive != true) {
+            val id = ++cameraId
+            camera = scope.launch { sample(id) }
+        }
     }
 
-    private suspend fun sample() {
+    private suspend fun sample(id: Long) {
         var previous: List<StripRows>? = null
         var previousTarget: Target? = null
         var previousCheck = -1L
@@ -140,7 +259,7 @@ internal class StripWatcher(private val scope: CoroutineScope, private val nowNs
             val start = nowNs()
             lastStart?.let { cadenceMs = (start-it)/1_000_000 }
             lastStart = start
-            val rows = try { read(basis,plan.columns) }
+            val captured = try { read(basis,plan.columns) }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 ReadingLog.error("strip_capture",e)
@@ -148,11 +267,30 @@ internal class StripWatcher(private val scope: CoroutineScope, private val nowNs
                 continue
             }
             val observed = nowNs()
+            currentCoroutineContext().ensureActive()
+            val rows = captured.map { if (it.startNs == Long.MIN_VALUE) it.during(start,observed) else it }
             val old = previous
-            val changed = old == null || rows.size != old.size || rows.indices.any { !rows[it].same(old[it]) }
-            if (changed) lastChange = observed
-            if (changed || plan != previousTarget || check != previousCheck)
-                changes.send(StripSample(basis,start,observed,rows))
+            val comparable = old != null && rows.size == old.size && rows.indices.all {
+                rows[it].column == old[it].column && rows[it].hashes.size == old[it].hashes.size
+            }
+            val base = if (comparable) checkNotNull(old) else rows.map { it.column.rows(basis.image) }
+            val delta = rows.indices.map { RowChanges(base[it].hashes,rows[it].hashes) }
+            val reset = !comparable && (old != null || evidence.version != 0L)
+            val changed = reset || delta.any { it.count > 0 }
+            val resync = plan != previousTarget || check != previousCheck
+            // A recheck with identical camera pixels may be NEW evidence relative to the
+            // last full grab. Fence those rows, not unrelated ink or the idle cadence.
+            val reference = if (resync && !changed && comparable) rows.map { it.column.rows(basis.image) } else base
+            val diff = if (reference === base) delta else rows.indices.map { RowChanges(reference[it].hashes,rows[it].hashes) }
+            val damage = reset || diff.any { it.count > 0 }
+            val local = damage && !reset && rows.indices.all { i -> diff[i].isLocal(reference[i].hashes,rows[i].hashes) }
+            synchronized(this) {
+                if (cameraId != id) return // Cancellation may race the return from a native grab.
+                if (damage) {
+                    if (evidence.record(local,rows,diff) && changed) lastChange = observed
+                } else if (resync) evidence.confirm()
+                if (changed || resync) changes.trySend(StripSample(basis,start,observed,rows,evidence.version))
+            }
             previous = rows
             previousTarget = plan
             previousCheck = check

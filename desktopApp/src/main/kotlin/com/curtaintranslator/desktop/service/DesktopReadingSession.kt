@@ -84,7 +84,7 @@ internal class DesktopReadingSession(
     private val grab: suspend () -> Probe = {
         withContext(Dispatchers.IO) {
             val start = System.nanoTime()
-            Probe(capture.captureMonitor(monitor),start)
+            Probe(capture.captureMonitor(monitor),start,System.nanoTime())
         }
     }
     private var first = true
@@ -97,7 +97,7 @@ internal class DesktopReadingSession(
             val eligible = readingCandidates(result.blocks, route.source, route.target)
             ReadingLog.event("event=ocr_filter pair=${route.source}-${route.target} ocrLang=${ocrLanguage()} " +
                 "ocrBlocks=${result.blocks.size} eligible=${eligible.size} localLabels=${eligible.count { it.local != null }}")
-            Recognition(eligible,result.blocks.size,result.ocrLatencyMs,result.mode,ocrLanguage())
+            Recognition(eligible,result.blocks.size,result.ocrLatencyMs,result.mode,ocrLanguage(),result.blocks)
         },
         prepare = { probe,c,value ->
             val f = probe.frame
@@ -109,7 +109,7 @@ internal class DesktopReadingSession(
         view = { state().readingView() },
         show = { update ->
             withContext(Dispatchers.Swing) {
-                if (current(this@DesktopReadingSession)) installIfFresh(update,display)
+                installIfFresh(update,display)
             }
         },
         status = { busy,page ->
@@ -121,7 +121,10 @@ internal class DesktopReadingSession(
     )
 
     private fun installIfFresh(update: DisplayUpdate, display: (DisplayUpdate) -> Unit) {
-        if (coordinator.matchesLatest(update.scene.anchor)) display(update) else coordinator.deferDisplay()
+        val live = state()
+        if (live.snipMode || !current(this)) return // Snip can freeze an installed update, never install a new one.
+        if (isReadingPaintFresh(update,live,true,coordinator::matchesLatest)) display(update)
+        else coordinator.deferDisplay()
     }
 
     fun captureFrames() {

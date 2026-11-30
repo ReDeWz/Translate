@@ -55,13 +55,15 @@ class DesktopScreenCapture {
         withContext(Dispatchers.IO) {
             val robot = stripRobot.forMonitor(frame.monitor)
             columns.map { column ->
+                val start = System.nanoTime()
                 val image = capture(robot,column.bounds)
+                val end = System.nanoTime()
                 // At fractional DPI, round(origin+width)-round(origin) can differ from
                 // round(width) by one. Use the common prefix; never resample source ink.
                 check(kotlin.math.abs(image.width-column.width) <= 1 && image.height == frame.image.height) {
                     "Strip geometry changed"
                 }
-                column.copy(width = minOf(image.width,column.width)).rows(image,left = 0)
+                column.copy(width = minOf(image.width,column.width)).rows(image,left = 0).during(start,end)
             }
         }
 

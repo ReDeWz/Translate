@@ -79,10 +79,26 @@ internal class TranslationQueue(
     private var webCooldown = Long.MIN_VALUE
     private val version = MutableStateFlow(0L)
 
+    internal class Subscription(
+        val collect: suspend (suspend (Map<String,String>) -> Unit) -> Unit,
+        val close: () -> Unit,
+    )
+
     /** Emits deltas by original spelling. Pass texts in viewport priority order. */
     suspend fun resolve(route: TranslationRoute, provider: TranslationProvider, texts: List<String>,
-                        owner: CoroutineScope = scope,
-                        deliver: suspend (Map<String,String>) -> Unit) {
+                        owner: CoroutineScope = scope, deliver: suspend (Map<String,String>) -> Unit) {
+        currentCoroutineContext().ensureActive()
+        subscribe(route,provider,texts,owner,currentCoroutineContext()[Job],null).collect(deliver)
+    }
+
+    /** Replace the subscription under the dispatch lock, before cancelling layout. A worker
+     * can see the old viewport or the new one, never their union or a gap between them. */
+    fun replaceViewport(previous: Subscription?, route: TranslationRoute, provider: TranslationProvider,
+                        texts: List<String>, owner: CoroutineScope): Subscription =
+        subscribe(route,provider,texts,owner,owner.coroutineContext[Job],previous)
+
+    private fun subscribe(route: TranslationRoute, provider: TranslationProvider, texts: List<String>,
+                          owner: CoroutineScope, subscriber: Job?, previous: Subscription?): Subscription {
         val aliases = texts.distinct().groupBy(cache::normalize).toMutableMap()
         val bypass = linkedMapOf<String,String>()
         for ((normalized, originals) in aliases.toMap()) {
@@ -91,13 +107,13 @@ internal class TranslationQueue(
                 aliases.remove(normalized)
             }
         }
-        if (bypass.isNotEmpty()) deliver(bypass)
-        if (aliases.isEmpty()) return
-
-        currentCoroutineContext().ensureActive()
         owner.coroutineContext.ensureActive()
+        if (aliases.isEmpty()) {
+            previous?.close?.invoke()
+            return Subscription({ deliver -> if (bypass.isNotEmpty()) deliver(bypass) },{})
+        }
         val group = DispatchGroup(route, provider, owner)
-        val demand = Demand(currentCoroutineContext()[Job], aliases.keys.toMutableSet())
+        val demand = Demand(subscriber, aliases.keys.toMutableSet())
         val pending = synchronized(lock) {
             val work = pendingGroups.getOrPut(group) {
                 Pending().also { state ->
@@ -106,6 +122,7 @@ internal class TranslationQueue(
                 }
             }
             work.demands += demand
+            previous?.close?.invoke()
             val now = nowMs()
             for (text in demand.texts) {
                 if (Key(route, text) !in flights) work.queuedAt.putIfAbsent(text, now)
@@ -113,41 +130,13 @@ internal class TranslationQueue(
             version.value++
             work
         }
-        pending.worker.start()
-        var deliveryFailed = false
-        try {
-            var initial = true
-            while (true) {
-                currentCoroutineContext().ensureActive()
-                owner.coroutineContext.ensureActive()
-                val hits = linkedMapOf<String, String>()
-                val (seen, finished) = synchronized(lock) {
-                    demand.texts.removeAll { text ->
-                        val value = cache.get(route.namespace, route.target, text) ?: return@removeAll false
-                        aliases.getValue(text).forEach { hits[it] = value }
-                        true
-                    }
-                    version.value to demand.texts.isEmpty()
-                }
-                if (initial) {
-                    ReadingLog.event("event=cache_lookup engine=${route.engine} requested=${texts.size} cacheHits=${hits.size}")
-                    initial = false
-                }
-                if (hits.isNotEmpty()) deliver(hits)
-                if (finished) return
-                owner.coroutineContext.ensureActive()
-                version.first { it != seen }
-            }
-        } catch (e: CancellationException) {
-            throw e // Reprioritization can reuse ongoing I/O.
-        } catch (e: Exception) {
-            deliveryFailed = true
-            throw e
-        } finally {
+        fun detach(deliveryFailed: Boolean) {
             val (empty, abandonedJobs) = synchronized(lock) {
-                pending.demands.remove(demand)
+                if (!pending.demands.remove(demand)) return
                 val empty = pending.demands.isEmpty()
                 if (empty) pendingGroups.remove(group)
+                // Preserve ages only for continuously wanted keys, even when dispatch hasn't run.
+                else pending.queuedAt.keys.retainAll(pending.demands.flatMap { it.texts }.toSet())
                 val abandonedJobs = if (deliveryFailed) pending.batches.mapNotNull { batch ->
                     // A preview failure releases its outstanding I/O unless another
                     // subscriber still needs a key from the same indivisible batch.
@@ -165,6 +154,40 @@ internal class TranslationQueue(
             if (empty) pending.worker.cancel()
             abandonedJobs.forEach { it.cancel() }
         }
+        pending.worker.start()
+        return Subscription({ deliver ->
+            var deliveryFailed = false
+            try {
+                if (bypass.isNotEmpty()) deliver(bypass)
+                var initial = true
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    owner.coroutineContext.ensureActive()
+                    val hits = linkedMapOf<String, String>()
+                    val (seen, finished) = synchronized(lock) {
+                        demand.texts.removeAll { text ->
+                            val value = cache.get(route.namespace, route.target, text) ?: return@removeAll false
+                            aliases.getValue(text).forEach { hits[it] = value }
+                            true
+                        }
+                        version.value to demand.texts.isEmpty()
+                    }
+                    if (initial) {
+                        ReadingLog.event("event=cache_lookup engine=${route.engine} requested=${texts.size} cacheHits=${hits.size}")
+                        initial = false
+                    }
+                    if (hits.isNotEmpty()) deliver(hits)
+                    if (finished) break
+                    owner.coroutineContext.ensureActive()
+                    version.first { it != seen }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                deliveryFailed = true
+                throw e
+            } finally { detach(deliveryFailed) }
+        },{ detach(false) })
     }
 
     @OptIn(ExperimentalCoroutinesApi::class, DelicateCoroutinesApi::class)

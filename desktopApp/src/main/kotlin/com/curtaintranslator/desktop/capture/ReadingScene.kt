@@ -9,8 +9,8 @@ import kotlin.math.ceil
 import kotlin.math.floor
 
 /** Frames and patch coordinates are physical pixels until Swing paints them. */
-internal class Probe(val frame: CapturedFrame, val timeNs: Long) {
-    val captureMs = (System.nanoTime() - timeNs) / 1_000_000
+internal class Probe(val frame: CapturedFrame, val timeNs: Long, val endNs: Long = timeNs) {
+    val captureMs = (endNs - timeNs) / 1_000_000
     val profile by lazy { ScrollEstimator.rowProfile(frame) }
     val lanes by lazy { List(3) { i ->
         ScrollEstimator.rowProfile(frame,i*frame.image.width/3,(i+1)*frame.image.width/3)
