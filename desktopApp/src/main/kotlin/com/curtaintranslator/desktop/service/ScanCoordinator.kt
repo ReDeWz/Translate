@@ -64,11 +64,23 @@ internal class ScanCoordinator(
                           val scan: ScanPaint?, val elapsedMs: Long) : Result
         data class LayoutFailure(val generation: Long) : Result
         data class RetryLayout(val generation: Long) : Result
+        data class ExpirePrediction(val since: Long) : Result
     }
     private val frames = Channel<Probe>(Channel.CONFLATED)
     private val ocr = Channel<Ticket>(Channel.CONFLATED)
     private val viewport = Channel<Unit>(Channel.CONFLATED)
     private val results = Channel<Result>(Channel.UNLIMITED)
+    private val strips = StripWatcher(scope,nowNs)
+    // Display-only state. OCR, coverage, candidate shifts and layout always use scene.anchor.
+    private var fullTimeNs = Long.MIN_VALUE
+    private var sample: StripSample? = null
+    private var registration: StripRegistration? = null
+    private var stripPaint: MotionPaint? = null
+    private var leaseStart: Long? = null
+    private var expiry: Job? = null
+    private val unverified = mutableSetOf<ReadingPatch>()
+    private val concealed = mutableSetOf<ReadingPatch>()
+    private var displayed: DisplayUpdate? = null
     @Volatile private var latest: Probe? = null
     @Volatile private var exactPair: Pair<Probe,Probe>? = null
     private var revision = 0L
@@ -132,8 +144,14 @@ internal class ScanCoordinator(
         scope.launch {
             while (isActive) select<Unit> {
                 frames.onReceive { step("tracking") { track(frames.tryReceive().getOrNull() ?: it) } }
+                strips.changes.onReceive { step("strip_tracking") { onStrip(it) } }
                 results.onReceive { step("scan_result") { accept(it) } }
-                viewport.onReceive { step("viewport") { if (readingView != view()) arrange() } }
+                viewport.onReceive { step("viewport") {
+                    if (readingView != view()) {
+                        arrange()
+                        scene?.let(::watchVisible)
+                    }
+                } }
             }
         }
     }
@@ -166,18 +184,66 @@ internal class ScanCoordinator(
 
     fun deferDisplay() { missedDisplay = true }
 
+    private fun watchVisible(value: ReadingScene) {
+        val clip = view().clip
+        val sy = value.anchor.frame.captureToLogicalY
+        strips.watch(value.anchor,value.patches.map { it.box }.filter {
+            it.y*sy < clip.bottomPx && it.maxY*sy > clip.topPx
+        })
+    }
+
+    private fun register(s: StripSample, frame: CapturedFrame) =
+        if (frame.sameGeometry(s.basis)) StripRegistration(frame,s.strips) else null
+
+    private fun installStrip(s: StripSample): Boolean {
+        val anchor = scene?.anchor ?: return false
+        if (s.startedNs < fullTimeNs) {
+            strips.recheckAfterVerification()
+            return false
+        }
+        registration = register(s,anchor.frame) ?: return false
+        sample = s
+        stripPaint = MotionPaint(s.startedNs)
+        return registration?.changed == true || unverified.isNotEmpty()
+    }
+
+    private suspend fun onStrip(s: StripSample) {
+        if (installStrip(s)) publish(stripOnly = true,onset = s.observedNs)
+    }
+
+    private fun clearLease() {
+        expiry?.cancel()
+        leaseStart = null
+        concealed.clear()
+        unverified.clear()
+    }
+
     private suspend fun track(frame: Probe) {
         probes++
         if (frame.timeNs - reportAt >= 5_000_000_000L) {
-            ReadingLog.event("event=tracking probes=$probes hiddenSamples=$hidden movedSamples=$moved windowMs=${(frame.timeNs-reportAt)/1_000_000}")
+            ReadingLog.event("event=tracking probes=$probes ${strips.metrics()} hiddenSamples=$hidden movedSamples=$moved windowMs=${(frame.timeNs-reportAt)/1_000_000}")
             reportAt = frame.timeNs
             probes = 0; moved = 0; hidden = 0
         }
         val old = scene
-        val motion = old?.let { FrameMotion(it.anchor,frame) }
+        val motion = old?.let { FrameMotion(it.anchor,frame,registration?.shifts().orEmpty()) }
+        fullTimeNs = frame.timeNs
+        val pending = sample
+        val wasProjected = unverified.isNotEmpty()
+        // A slow full grab may arrive AFTER motion seen by the independent camera. Never
+        // roll the display back to its older pixels; register the newer rows on the new base.
+        if (pending == null || frame.timeNs >= pending.startedNs) {
+            if (wasProjected) strips.recheckAfterVerification()
+            clearLease()
+            sample = null
+            registration = null
+        } else {
+            if (leaseStart?.let { frame.timeNs >= it } == true) clearLease()
+            if (motion?.identical != true) registration = register(pending,frame.frame)
+        }
         if (motion?.identical == true) {
             exactPair = motion.from to frame
-            if (missedDisplay) publish()
+            if (missedDisplay || wasProjected) publish()
             if (automatic() && frame.timeNs >= retryAt) schedule(frame,immediate = true)
             return
         }
@@ -194,7 +260,8 @@ internal class ScanCoordinator(
                 next += placed
                 val previous = traces[patch]
                 movedTraces[placed] = if (dy == 0 && previous != null) previous
-                    else PaintTrace(previous?.scan,movement.takeIf { dy != 0 },previous?.blockId ?: patch)
+                    else PaintTrace(previous?.scan,if (dy != 0) displayed?.traces?.get(placed)?.motion ?: movement else null,
+                        previous?.blockId ?: patch)
             }
         }
         hidden += (old?.patches?.size ?: 0) - next.size
@@ -243,6 +310,7 @@ internal class ScanCoordinator(
 
     private suspend fun accept(result: Result) {
         when (result) {
+            is Result.ExpirePrediction -> if (leaseStart == result.since) publish(stripOnly = true)
             is Result.LayoutFailure -> if (result.generation == generation) {
                 val wait = layoutRetryMs
                 layoutRetryMs = (wait*2).coerceAtMost(4000L)
@@ -400,13 +468,57 @@ internal class ScanCoordinator(
         }
     }
 
-    private suspend fun publish() {
+    private fun projected(value: ReadingScene): DisplayUpdate {
+        val motion = registration
+        if (motion == null || (!motion.changed && unverified.isEmpty()))
+            return DisplayUpdate(value,traces,publication,publicationStartNs)
+        val visible = linkedMapOf<ReadingPatch,PaintTrace>()
+        val now = nowNs()
+        for (patch in value.patches) {
+            val dy = motion.offset(patch.box)
+            if (dy != 0) {
+                unverified += patch
+                if (dy == null) concealed += patch
+                if (leaseStart == null) {
+                    val since = checkNotNull(sample).observedNs
+                    leaseStart = since
+                    expiry = scope.launch {
+                        delay(((since+PREDICTION_NS-nowNs()+999_999)/1_000_000).coerceAtLeast(0L))
+                        results.send(Result.ExpirePrediction(since))
+                    }
+                }
+            }
+            if (dy == null || patch in concealed ||
+                (patch in unverified && now-checkNotNull(leaseStart) >= PREDICTION_NS)) continue
+            val trace = traces.getValue(patch)
+            if (dy == 0) visible[patch] = trace
+            else {
+                val placed = patch.copy(box = Rectangle(patch.box).apply { translate(0,dy) })
+                visible[placed] = trace.copy(motion = stripPaint)
+            }
+        }
+        return DisplayUpdate(ReadingScene(value.anchor,visible.keys.toList(),value.context),visible,publication,publicationStartNs)
+    }
+
+    private suspend fun publish(stripOnly: Boolean = false, onset: Long? = null) {
         val value = scene ?: return
+        if (!stripOnly) watchVisible(value)
         if (!matchesLatest(value.anchor)) { missedDisplay = true; return }
+        // Verification/layout can run while the camera is sampling. Rebase before handing
+        // off even one display, not in a second update after showing the older frame.
+        val newest = strips.changes.tryReceive().getOrNull()
+        val detected = if (newest != null && installStrip(newest)) newest.observedNs else onset
+        val update = projected(value)
+        val changed = displayed?.scene?.patches != update.scene.patches
+        if (stripOnly && !missedDisplay && !changed) return
         step("show") {
             missedDisplay = false
-            show(DisplayUpdate(value,traces,publication,publicationStartNs))
-            if (!missedDisplay) publication = null
+            show(update)
+            if (!missedDisplay) {
+                publication = null
+                displayed = update
+                if (detected != null && changed) ReadingLog.event("event=motion_onset motionOnsetMs=${(nowNs()-detected)/1_000_000}")
+            }
         }
     }
 
@@ -414,6 +526,7 @@ internal class ScanCoordinator(
         private val ids = AtomicLong()
         private const val INITIAL_LAYOUT_RETRY_MS = 250L
         private const val UNEXPLAINED_INTERVAL_NS = 350_000_000L
+        private const val PREDICTION_NS = 150_000_000L
     }
 }
 

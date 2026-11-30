@@ -26,11 +26,10 @@ internal fun BoundingBox.physical(frame: CapturedFrame): Rectangle {
 
 /** One motion analysis per adjacent pair, shared by OCR coverage and all patch/word verifiers.
  * A profile only proposes a placement: it is never proof that any rectangle may paint. */
-internal class FrameMotion(val from: Probe, val to: Probe) {
+internal class FrameMotion(val from: Probe, val to: Probe, private val predictions: List<Int> = emptyList()) {
     private val a = from.frame
     private val b = to.frame
-    val compatible = a.monitor == b.monitor && a.image.width == b.image.width && a.image.height == b.image.height &&
-        a.captureToLogicalX == b.captureToLogicalX && a.captureToLogicalY == b.captureToLogicalY
+    val compatible = a.sameGeometry(b)
     val identical = compatible && (from === to || IncrementalOcr.samePixels(a.image,b.image))
     private val shifts by lazy {
         val full = ScrollEstimator.landmarkShift(from.profile,to.profile)
@@ -42,6 +41,9 @@ internal class FrameMotion(val from: Probe, val to: Probe) {
             .filter { it != 0 }.map { -it }
     }
     private val coverage by lazy { classify() }
+    // Narrow panes can move without giving the full-width profiles a landmark. A hint
+    // adds a position to CHECK, never evidence of page identity, coverage or a pixel match.
+    private val placements by lazy { if (predictions.isEmpty()) shifts else (shifts+predictions).distinct() }
     val related get() = compatible && (identical || coverage.related)
     val fullyCovered get() = compatible && (identical || coverage.covered)
     val verifiedScroll get() = compatible && !identical && coverage.moved
@@ -50,7 +52,7 @@ internal class FrameMotion(val from: Probe, val to: Probe) {
         !compatible -> null
         identical -> 0.takeIf { Rectangle(0,0,b.image.width,b.image.height).contains(box) }
         sameRegion(a.image,b.image,box,0) -> 0
-        else -> shifts.filter { sameRegion(a.image,b.image,box,it) }.singleOrNull()
+        else -> placements.filter { sameRegion(a.image,b.image,box,it) }.singleOrNull()
     }
 
     private data class Coverage(val related: Boolean = false, val covered: Boolean = false, val moved: Boolean = false)

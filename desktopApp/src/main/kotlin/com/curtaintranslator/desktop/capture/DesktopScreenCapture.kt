@@ -1,7 +1,10 @@
 package com.curtaintranslator.desktop.capture
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.awt.Graphics2D
 import java.awt.Image
+import java.awt.Rectangle
 import java.awt.Robot
 import java.awt.image.BufferedImage
 import java.io.BufferedOutputStream
@@ -14,7 +17,14 @@ data class CapturedFrame(
     val monitor: MonitorInfo,
     val captureToLogicalX: Float,
     val captureToLogicalY: Float,
-)
+) {
+    // Only live captures supply a camera. Replayed, copied or decoded frames never touch Robot.
+    internal var readStrips: (suspend (CapturedFrame, List<StripColumn>) -> List<StripRows>)? = null
+
+    internal fun sameGeometry(other: CapturedFrame) =
+        monitor == other.monitor && image.width == other.image.width && image.height == other.image.height &&
+            captureToLogicalX == other.captureToLogicalX && captureToLogicalY == other.captureToLogicalY
+}
 
 /**
  * Captures a specific monitor via Java AWT Robot.
@@ -23,15 +33,13 @@ data class CapturedFrame(
  */
 class DesktopScreenCapture {
 
-    private var cachedDeviceId: String? = null
-    private var cachedRobot: Robot? = null
+    // Robot synchronizes capture on the instance. Don't queue onset behind a full-monitor grab.
+    private val fullRobot = MonitorRobot()
+    private val stripRobot = MonitorRobot()
 
     fun captureMonitor(monitor: MonitorInfo): CapturedFrame {
-        val robot = robotFor(monitor)
         val bounds = monitor.logicalBounds
-        val multiRes = robot.createMultiResolutionScreenCapture(bounds)
-        val bestVariant = multiRes.resolutionVariants.maxByOrNull { it.getWidth(null) * it.getHeight(null) }
-        val buffered = toBufferedImage(bestVariant ?: robot.createScreenCapture(bounds))
+        val buffered = capture(fullRobot.forMonitor(monitor),bounds)
         val sx = monitor.logicalWidth.toFloat() / buffered.width.coerceAtLeast(1).toFloat()
         val sy = monitor.logicalHeight.toFloat() / buffered.height.coerceAtLeast(1).toFloat()
         return CapturedFrame(
@@ -39,17 +47,38 @@ class DesktopScreenCapture {
             monitor = monitor,
             captureToLogicalX = sx,
             captureToLogicalY = sy,
-        )
+        ).also { it.readStrips = ::captureStrips }
     }
 
-    @Synchronized
-    private fun robotFor(monitor: MonitorInfo): Robot {
-        val existing = cachedRobot
-        if (existing != null && cachedDeviceId == monitor.id) return existing
-        val created = Robot(monitor.device)
-        cachedDeviceId = monitor.id
-        cachedRobot = created
-        return created
+    /** Same excluded-window capture path as verification, but no full-monitor bitmap. */
+    internal suspend fun captureStrips(frame: CapturedFrame, columns: List<StripColumn>): List<StripRows> =
+        withContext(Dispatchers.IO) {
+            val robot = stripRobot.forMonitor(frame.monitor)
+            columns.map { column ->
+                val image = capture(robot,column.bounds)
+                // At fractional DPI, round(origin+width)-round(origin) can differ from
+                // round(width) by one. Use the common prefix; never resample source ink.
+                check(kotlin.math.abs(image.width-column.width) <= 1 && image.height == frame.image.height) {
+                    "Strip geometry changed"
+                }
+                column.copy(width = minOf(image.width,column.width)).rows(image,left = 0)
+            }
+        }
+
+    private fun capture(robot: Robot, bounds: Rectangle): BufferedImage {
+        val variants = robot.createMultiResolutionScreenCapture(bounds).resolutionVariants
+        val best = variants.maxByOrNull { it.getWidth(null) * it.getHeight(null) }
+        return toBufferedImage(best ?: robot.createScreenCapture(bounds))
+    }
+
+    private class MonitorRobot {
+        private var id: String? = null
+        private var cached: Robot? = null
+
+        @Synchronized fun forMonitor(monitor: MonitorInfo): Robot {
+            cached?.let { if (id == monitor.id) return it }
+            return Robot(monitor.device).also { cached = it; id = monitor.id }
+        }
     }
 
     private fun toBufferedImage(img: Image): BufferedImage {

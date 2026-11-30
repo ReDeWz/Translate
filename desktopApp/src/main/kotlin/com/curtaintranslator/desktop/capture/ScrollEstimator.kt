@@ -45,15 +45,31 @@ object ScrollEstimator {
             fun level(i: Int) = (rows[i] * 16).toLong()
             return (level(y) shl 26) or (level(y + 1) shl 13) or level(y + 2)
         }
+        return vote(h, { y -> anchor[y] == anchor[y+1] && anchor[y] == anchor[y+2] },
+            { y -> landmark(anchor,y) }, { y -> landmark(current,y) })
+    }
+
+    /** Same uniqueness and confidence rules, but narrow strips can cheaply fingerprint
+     * every pixel of a row instead of losing dark or isoluminant ink in a mean. */
+    internal fun stripShift(anchor: IntArray, current: IntArray): Int? {
+        if (anchor.size != current.size) return null
+        fun landmark(rows: IntArray, y: Int) =
+            (rows[y].toLong()*1_000_003 + rows[y+1])*1_000_003 + rows[y+2]
+        return vote(anchor.size, { y -> anchor[y] == anchor[y+1] && anchor[y] == anchor[y+2] },
+            { y -> landmark(anchor,y) }, { y -> landmark(current,y) })
+    }
+
+    private inline fun vote(h: Int, flat: (Int) -> Boolean, anchorKey: (Int) -> Long,
+                            currentKey: (Int) -> Long): Int? {
         val index = HashMap<Long,MutableList<Int>>()
         for (y in 0 until h - 2) {
-            if (anchor[y] == anchor[y+1] && anchor[y] == anchor[y+2]) continue
-            val positions = index.getOrPut(landmark(anchor,y)) { mutableListOf() }
+            if (flat(y)) continue
+            val positions = index.getOrPut(anchorKey(y)) { mutableListOf() }
             if (positions.size <= 8) positions += y
         }
         val votes = IntArray(2*h + 1)
         for (y in 0 until h - 2) {
-            val matches = index[landmark(current,y)] ?: continue
+            val matches = index[currentKey(y)] ?: continue
             if (matches.size <= 8) for (old in matches) if (old != y) votes[h + old - y]++
         }
         val bestIndex = votes.indices.maxByOrNull { votes[it] } ?: return null
