@@ -1,16 +1,16 @@
 package com.curtaintranslator.desktop.capture
 
+import com.curtaintranslator.desktop.util.ReadingLog
 import com.curtaintranslator.desktop.util.SimpleJson
 import com.curtaintranslator.shared.model.BoundingBox
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.BufferedReader
-import java.io.BufferedWriter
+import java.io.BufferedOutputStream
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
 import java.io.InputStreamReader
-import java.io.OutputStreamWriter
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -18,6 +18,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 data class OcrScanResult(
     val blocks: List<OcrTextBlock>,
     val ocrLatencyMs: Long,
+    val mode: String = "full",
 )
 
 /**
@@ -35,11 +36,9 @@ class WindowsOcrEngine(
     @Volatile
     private var process: Process? = null
     @Volatile
-    private var writer: BufferedWriter? = null
+    private var writer: BufferedOutputStream? = null
     @Volatile
     private var reader: BufferedReader? = null
-    @Volatile
-    private var tempBmpFile: File? = null
 
     @Volatile
     var availableLanguages: List<String> = emptyList()
@@ -48,43 +47,42 @@ class WindowsOcrEngine(
     var activeLanguage: String = ""
         private set
 
-    suspend fun recognizeFrame(frame: CapturedFrame): OcrScanResult = withContext(Dispatchers.IO) {
+    private var requestedHint: String? = null
+
+    suspend fun recognizeFrame(frame: CapturedFrame, source: String): OcrScanResult = withContext(Dispatchers.IO) {
         synchronized(processLock) {
             check(!closed.get()) { "WindowsOcrEngine is closed" }
-            val bmp = ensureTempBmpFile()
-            DesktopScreenCapture.writeFastBmp(frame.image, bmp)
-            val responseLine = sendCommandWithRetryLocked(bmp.absolutePath)
+            val responseLine = sendCommandWithRetryLocked("FRAME:${DesktopScreenCapture.bmpSize(frame.image)}", source) {
+                DesktopScreenCapture.writeFastBmp(frame.image, it)
+            }
             parseOcrResponse(responseLine, frame.captureToLogicalX, frame.captureToLogicalY)
         }
     }
 
-    suspend fun recognizeFile(imageFile: File, scaleX: Float = 1f, scaleY: Float = 1f): OcrScanResult =
+    suspend fun recognizeFile(imageFile: File, scaleX: Float = 1f, scaleY: Float = 1f, source: String? = null): OcrScanResult =
         withContext(Dispatchers.IO) {
             synchronized(processLock) {
                 check(!closed.get()) { "WindowsOcrEngine is closed" }
-                val responseLine = sendCommandWithRetryLocked(imageFile.absolutePath)
+                val responseLine = sendCommandWithRetryLocked(imageFile.absolutePath, source)
                 parseOcrResponse(responseLine, scaleX, scaleY)
             }
         }
 
-    suspend fun setLanguageHint(langCode: String) = withContext(Dispatchers.IO) {
-        synchronized(processLock) {
-            if (closed.get()) return@withContext
-            runCatching {
-                val resp = sendCommandWithRetryLocked("LANG:$langCode")
-                val obj = SimpleJson.parseObject(resp)
-                (obj["active"] as? String)?.let { activeLanguage = it }
-            }
-        }
-    }
-
-    private fun sendCommandWithRetryLocked(command: String): String {
+    private fun sendCommandWithRetryLocked(command: String, source: String? = null, body: ((BufferedOutputStream) -> Unit)? = null): String {
         var lastError: Throwable? = null
         repeat(2) { attempt ->
             try {
                 ensureStartedLocked()
-                return sendSingleCommandLocked(command)
+                if (source != null && source != requestedHint) {
+                    val result = SimpleJson.parseObject(sendSingleCommandLocked("LANG:$source"))
+                    check(result["ok"] == true) { "No se pudo configurar OCR" }
+                    activeLanguage = result["active"] as? String ?: ""
+                    requestedHint = source
+                    ReadingLog.event("event=ocr_language requested=$source active=$activeLanguage")
+                }
+                return sendSingleCommandLocked(command, body)
             } catch (e: IOException) {
+                ReadingLog.error("ocr_worker_io", e)
                 lastError = e
                 shutdownLocked()
                 if (closed.get() || attempt == 1) throw e
@@ -105,7 +103,7 @@ class WindowsOcrEngine(
             .redirectError(ProcessBuilder.Redirect.DISCARD)
             .start()
 
-        val outWriter = BufferedWriter(OutputStreamWriter(proc.outputStream, StandardCharsets.UTF_8))
+        val outWriter = BufferedOutputStream(proc.outputStream, 65536)
         val inReader = BufferedReader(InputStreamReader(proc.inputStream, StandardCharsets.UTF_8))
 
         val readyLine = inReader.readLine()
@@ -120,6 +118,10 @@ class WindowsOcrEngine(
             error(err)
         }
 
+        if ((handshake["protocol"] as? Number)?.toInt() != 2) {
+            proc.destroyForcibly()
+            error("El ejecutable OCR no coincide con la aplicación. Recompila :desktopApp:stageRuntime y vuelve a abrirla.")
+        }
         activeLanguage = handshake["active"] as? String ?: ""
         @Suppress("UNCHECKED_CAST")
         availableLanguages = (handshake["languages"] as? List<Any?>)?.mapNotNull { it as? String } ?: emptyList()
@@ -129,11 +131,11 @@ class WindowsOcrEngine(
         reader = inReader
     }
 
-    private fun sendSingleCommandLocked(command: String): String {
+    private fun sendSingleCommandLocked(command: String, body: ((BufferedOutputStream) -> Unit)? = null): String {
         val w = writer ?: throw IOException("OCR writer not initialized")
         val r = reader ?: throw IOException("OCR reader not initialized")
-        w.write(command)
-        w.newLine()
+        w.write((command + "\n").toByteArray(StandardCharsets.UTF_8))
+        body?.invoke(w)
         w.flush()
         return r.readLine() ?: throw IOException("El worker nativo de Windows OCR se cerró inesperadamente.")
     }
@@ -142,7 +144,7 @@ class WindowsOcrEngine(
     private fun parseOcrResponse(jsonLine: String, scaleX: Float, scaleY: Float): OcrScanResult {
         val root = SimpleJson.parseObject(jsonLine)
         if (root["ok"] != true) {
-            return OcrScanResult(emptyList(), 0L)
+            throw IOException("El OCR de Windows no pudo leer el fotograma")
         }
         val latencyMs = (root["ms"] as? Number)?.toLong() ?: 0L
         val rawLinesList = root["lines"] as? List<Any?> ?: emptyList()
@@ -171,17 +173,6 @@ class WindowsOcrEngine(
         return OcrScanResult(blocks = blocks, ocrLatencyMs = latencyMs)
     }
 
-    private fun ensureTempBmpFile(): File {
-        val existing = tempBmpFile
-        if (existing != null && existing.parentFile?.exists() == true) return existing
-        val dir = File(System.getProperty("java.io.tmpdir"), "curtain-translator")
-        dir.mkdirs()
-        return File(dir, "capture-frame-${ProcessHandle.current().pid()}.bmp").also {
-            it.deleteOnExit()
-            tempBmpFile = it
-        }
-    }
-
     private fun resolveHelperExecutable(): File? {
         helperOverride?.takeIf { it.isFile }?.let { return it }
 
@@ -208,11 +199,11 @@ class WindowsOcrEngine(
     }
 
     private fun shutdownLocked() {
+        requestedHint = null
         val proc = process
         runCatching {
             writer?.apply {
-                write("QUIT")
-                newLine()
+                write("QUIT\n".toByteArray(StandardCharsets.UTF_8))
                 flush()
                 close()
             }
@@ -233,8 +224,6 @@ class WindowsOcrEngine(
         closed.set(true)
         synchronized(processLock) {
             shutdownLocked()
-            runCatching { tempBmpFile?.delete() }
-            tempBmpFile = null
         }
     }
 }

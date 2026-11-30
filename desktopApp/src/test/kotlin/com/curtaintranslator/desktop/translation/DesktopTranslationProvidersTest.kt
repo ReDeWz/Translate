@@ -9,6 +9,26 @@ import kotlin.test.assertTrue
 class DesktopTranslationProvidersTest {
 
     @Test
+    fun readingPairsKeepSourceSentencesIncludingFrenchAccents() {
+        val samples = mapOf("fr" to "Cet été, elle était déjà dans le train.", "es" to "¿Dónde está nuestro libro?",
+            "en" to "They were looking for the book.")
+        for ((src, sentence) in samples) for (dst in samples.keys - src) {
+            val detected = DesktopLanguageHeuristic.detect(sentence)
+            assertTrue(LanguageFilter.shouldTranslate(detected.languageCode, detected.confidence, src, dst, sentence), "$src->$dst")
+            assertFalse(LanguageFilter.shouldTranslate(detected.languageCode, detected.confidence, dst, src, sentence), "$dst->$src (already translated)")
+        }
+    }
+
+    @Test
+    fun missingAnswersRemainRetryableButUnchangedNamesAreValid() {
+        val originals = listOf("Paris", "Bonjour")
+        assertEquals(mapOf("Paris" to "Paris"), DeepLTranslationProvider.parseResponse(
+            """{"translations":[{"text":"Paris"}]}""", originals))
+        assertEquals(mapOf("Paris" to "Paris"), OllamaTranslationProvider.parseBatchReply("""["Paris",""]""", originals))
+        assertTrue(OllamaTranslationProvider.parseBatchReply("not JSON", originals).isEmpty())
+    }
+
+    @Test
     fun fastWebParserJoinsMultiSentenceSegmentsCleanly() {
         val raw = """[[["Encuentra notas relacionadas. ","Find related notes. ",null,null,10],["Tu enlace de IA.","Your AI link.",null,null,10]],null,"en"]"""
         val translated = FastWebTranslationProvider.parseSingleTranslateResponse(raw)

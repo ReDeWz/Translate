@@ -78,12 +78,17 @@ class DesktopScreenCapture {
             topPx = topPx,
             bottomPx = bottomPx,
             pixels = { x, y -> img.getRGB(x, y) },
-            cols = 14,
-            rows = 12,
+            cols = 80,
+            rows = 52,
         )
     }
 
-    fun hasScreenChanged(previous: IntArray?, current: IntArray, threshold: Double = 2.8): Boolean =
+    /** Occasional exact check for tiny edits that fall between signature samples. Capture normalizes both buffers to INT_RGB. */
+    internal fun hasPixelChanges(a: CapturedFrame, b: CapturedFrame): Boolean {
+        return !IncrementalOcr.samePixels(a.image, b.image)
+    }
+
+    fun hasScreenChanged(previous: IntArray?, current: IntArray, threshold: Double = 0.9): Boolean =
         PixelStyleSampler.hasRegionChanged(previous, current, threshold)
 
     @Synchronized
@@ -116,45 +121,56 @@ class DesktopScreenCapture {
          * readable directly by Windows.Graphics.Imaging.BitmapDecoder in ~3ms.
          */
         fun writeFastBmp(image: BufferedImage, targetFile: File) {
+            BufferedOutputStream(FileOutputStream(targetFile), 65536).use { writeFastBmp(image, it) }
+        }
+
+        internal fun bmpSize(image: BufferedImage): Int {
+            val size = 54L + ((image.width * 3L + 3) and -4L) * image.height
+            require(size in 54..134217728L) { "Fotograma demasiado grande para Windows OCR" }
+            return size.toInt()
+        }
+
+        /** Same top-down BMP as file replay, but never close the persistent worker's stdin. */
+        internal fun writeFastBmp(image: BufferedImage, out: java.io.OutputStream) {
             val width = image.width
             val height = image.height
             val rowStride = (width * 3 + 3) and 3.inv()
             val pixelDataSize = rowStride * height
-            val fileSize = 54 + pixelDataSize
+            val fileSize = bmpSize(image)
 
-            val rgbRow = IntArray(width)
+            val packed = IncrementalOcr.packed(image)
+            val rgbRow = packed ?: IntArray(width)
             val byteRow = ByteArray(rowStride)
 
-            BufferedOutputStream(FileOutputStream(targetFile), 65536).use { out ->
-                val header = ByteArray(54)
-                // BMP file header
-                header[0] = 'B'.code.toByte()
-                header[1] = 'M'.code.toByte()
-                putIntLE(header, 2, fileSize)
-                putIntLE(header, 10, 54)
-                // DIB BITMAPINFOHEADER
-                putIntLE(header, 14, 40)
-                putIntLE(header, 18, width)
-                putIntLE(header, 22, -height) // top-down DIB so rows stream sequentially!
-                header[26] = 1
-                header[28] = 24 // 24-bit BGR
-                putIntLE(header, 34, pixelDataSize)
-                out.write(header)
+            val header = ByteArray(54)
+            // BMP file header
+            header[0] = 'B'.code.toByte()
+            header[1] = 'M'.code.toByte()
+            putIntLE(header, 2, fileSize)
+            putIntLE(header, 10, 54)
+            // DIB BITMAPINFOHEADER
+            putIntLE(header, 14, 40)
+            putIntLE(header, 18, width)
+            putIntLE(header, 22, -height) // top-down DIB so rows stream sequentially!
+            header[26] = 1
+            header[28] = 24 // 24-bit BGR
+            putIntLE(header, 34, pixelDataSize)
+            out.write(header)
 
-                for (y in 0 until height) {
-                    image.getRGB(0, y, width, 1, rgbRow, 0, width)
-                    var bi = 0
-                    for (x in 0 until width) {
-                        val p = rgbRow[x]
-                        byteRow[bi++] = (p and 0xFF).toByte()          // B
-                        byteRow[bi++] = ((p ushr 8) and 0xFF).toByte() // G
-                        byteRow[bi++] = ((p ushr 16) and 0xFF).toByte()// R
-                    }
-                    while (bi < rowStride) {
-                        byteRow[bi++] = 0
-                    }
-                    out.write(byteRow)
+            for (y in 0 until height) {
+                val offset = if (packed != null) y * width else 0
+                if (packed == null) image.getRGB(0, y, width, 1, rgbRow, 0, width)
+                var bi = 0
+                for (x in 0 until width) {
+                    val p = rgbRow[offset + x]
+                    byteRow[bi++] = (p and 0xFF).toByte()          // B
+                    byteRow[bi++] = ((p ushr 8) and 0xFF).toByte() // G
+                    byteRow[bi++] = ((p ushr 16) and 0xFF).toByte()// R
                 }
+                while (bi < rowStride) {
+                    byteRow[bi++] = 0
+                }
+                out.write(byteRow)
             }
         }
 

@@ -55,15 +55,23 @@ object Win32OverlayBridge {
         }.getOrNull()
     }
 
+    // EDT-owned. Delayed Swing restyling must not silently hide a window during a snip.
+    private val snipWindows = java.util.WeakHashMap<Window, Boolean>()
+    private fun affinity(window: Window) = if (snipWindows.containsKey(window)) WDA_NONE else WDA_EXCLUDEFROMCAPTURE
+
+    /** Change only capture visibility; do not change click-through, focus or Z-order. */
+    fun setSnipVisible(window: Window, visible: Boolean): Boolean {
+        val hwnd = getHwnd(window) ?: return false
+        if (visible) snipWindows[window] = true else snipWindows.remove(window)
+        return runCatching { User32Ext.INSTANCE.SetWindowDisplayAffinity(hwnd, affinity(window)) }.getOrDefault(false)
+    }
+
     /**
      * Excludes [window] from all screen capture APIs (BitBlt, Robot, WGC) while keeping it
      * 100% visible to the user's eyes on screen.
      */
     fun excludeFromCapture(window: Window): Boolean {
-        val hwnd = getHwnd(window) ?: return false
-        return runCatching {
-            User32Ext.INSTANCE.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
-        }.getOrDefault(false)
+        return setSnipVisible(window, false)
     }
 
     /**
@@ -89,7 +97,7 @@ object Win32OverlayBridge {
                 0,
                 SWP_NOMOVE or SWP_NOSIZE or SWP_NOACTIVATE or SWP_FRAMECHANGED,
             )
-            User32Ext.INSTANCE.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+            User32Ext.INSTANCE.SetWindowDisplayAffinity(hwnd, affinity(window))
         }.getOrDefault(false)
     }
 
@@ -115,7 +123,7 @@ object Win32OverlayBridge {
                 0,
                 SWP_NOMOVE or SWP_NOSIZE or SWP_NOACTIVATE or SWP_FRAMECHANGED,
             )
-            User32Ext.INSTANCE.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+            User32Ext.INSTANCE.SetWindowDisplayAffinity(hwnd, affinity(window))
         }.getOrDefault(false)
     }
 

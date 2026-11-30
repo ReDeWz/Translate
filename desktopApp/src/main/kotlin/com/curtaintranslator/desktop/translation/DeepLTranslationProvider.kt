@@ -1,5 +1,6 @@
 package com.curtaintranslator.desktop.translation
 
+import com.curtaintranslator.desktop.util.ReadingLog
 import com.curtaintranslator.desktop.util.SimpleJson
 import com.curtaintranslator.shared.translation.TranslationProvider
 import kotlinx.coroutines.Dispatchers
@@ -32,9 +33,14 @@ class DeepLTranslationProvider(
 
         val output = LinkedHashMap<String, String>(texts.size)
         for (chunk in texts.chunked(40)) {
-            val translated = runCatching {
+            val translated = try {
                 requestChunk(key, chunk, sourceLang, targetLang)
-            }.getOrDefault(emptyMap())
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                ReadingLog.error("deepl_request", e)
+                emptyMap()
+            }
             output.putAll(translated)
         }
         output
@@ -65,6 +71,7 @@ class DeepLTranslationProvider(
 
         val response = client.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
         if (response.statusCode() !in 200..299) {
+            ReadingLog.event("event=provider_http engine=deepl status=${response.statusCode()} blocks=${chunk.size}")
             return emptyMap()
         }
         return parseResponse(response.body(), chunk)
@@ -80,12 +87,12 @@ class DeepLTranslationProvider(
 
         fun parseResponse(rawJson: String, originals: List<String>): Map<String, String> {
             val root = SimpleJson.parseObject(rawJson)
-            val translations = root["translations"] as? List<*> ?: return originals.associateWith { it }
+            val translations = root["translations"] as? List<*> ?: return emptyMap()
             val result = LinkedHashMap<String, String>(originals.size)
             for (i in originals.indices) {
                 val item = translations.getOrNull(i) as? Map<*, *>
                 val translated = (item?.get("text") as? String)?.trim()
-                result[originals[i]] = if (!translated.isNullOrEmpty()) translated else originals[i]
+                if (!translated.isNullOrEmpty()) result[originals[i]] = translated
             }
             return result
         }

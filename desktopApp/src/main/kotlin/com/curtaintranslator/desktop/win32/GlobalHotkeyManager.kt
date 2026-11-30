@@ -16,6 +16,7 @@ enum class GlobalHotkeyAction(val id: Int, val vkCode: Int, val shortcutLabel: S
     INVERT_DIRECTION(2, 0x49, "Alt+Shift+I"),   // I
     TOGGLE_MINIMAL_LINE(3, 0x4C, "Alt+Shift+L"),// L
     FORCE_RESCAN(4, 0x52, "Alt+Shift+R"),       // R
+    CAPTURE_MODE(6, 0x50, "Alt+Shift+P"),       // P
     CENTER_CURTAIN(5, 0x43, "Alt+Shift+C"),     // C
 }
 

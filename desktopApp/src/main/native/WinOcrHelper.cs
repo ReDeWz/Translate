@@ -9,7 +9,7 @@ using Windows.Foundation;
 using Windows.Globalization;
 using Windows.Graphics.Imaging;
 using Windows.Media.Ocr;
-using Windows.Storage;
+
 using Windows.Storage.Streams;
 
 /// <summary>
@@ -36,7 +36,7 @@ public static class WinOcrHelper
 
             // Emit ready handshake with available OCR languages
             var sb = new StringBuilder(256);
-            sb.Append("{\"ready\":true,\"active\":\"");
+            sb.Append("{\"ready\":true,\"protocol\":2,\"active\":\"");
             AppendJsonEscaped(sb, _engine.RecognizerLanguage.LanguageTag);
             sb.Append("\",\"languages\":[");
             var langs = OcrEngine.AvailableRecognizerLanguages;
@@ -53,13 +53,15 @@ public static class WinOcrHelper
             // Optional single-shot CLI mode for quick testing: win-ocr-helper.exe <imagePath>
             if (args != null && args.Length > 0 && !string.IsNullOrWhiteSpace(args[0]))
             {
-                string response = ProcessImage(args[0].Trim());
+                string response = ProcessFile(args[0].Trim());
                 WriteLine(response);
                 return 0;
             }
 
+            // One buffered stream owns both UTF-8 command lines and their exact binary payloads.
+            var input = new BufferedStream(Console.OpenStandardInput(), 65536);
             string line;
-            while ((line = Console.ReadLine()) != null)
+            while ((line = ReadCommand(input)) != null)
             {
                 string cmd = line.Trim();
                 if (cmd.Length == 0) continue;
@@ -72,7 +74,21 @@ public static class WinOcrHelper
                     continue;
                 }
 
-                string result = ProcessImage(cmd);
+                if (cmd.StartsWith("FRAME:", StringComparison.Ordinal))
+                {
+                    int count = int.Parse(cmd.Substring(6), CultureInfo.InvariantCulture);
+                    if (count < 54 || count > 134217728) throw new InvalidDataException("Invalid frame size");
+                    var bytes = new byte[count];
+                    for (int pos = 0; pos < count;)
+                    {
+                        int read = input.Read(bytes, pos, count - pos);
+                        if (read == 0) throw new EndOfStreamException();
+                        pos += read;
+                    }
+                    WriteLine(ProcessImage(bytes));
+                    continue;
+                }
+                string result = ProcessFile(cmd);
                 WriteLine(result);
             }
             return 0;
@@ -166,20 +182,40 @@ public static class WinOcrHelper
         }
     }
 
-    private static string ProcessImage(string imagePath)
+    private static string ReadCommand(Stream input)
+    {
+        using (var buffer = new MemoryStream())
+        {
+            int b;
+            while ((b = input.ReadByte()) >= 0 && b != 10)
+            {
+                if (buffer.Length >= 32768) throw new InvalidDataException("Invalid command length");
+                buffer.WriteByte((byte)b);
+            }
+            return b < 0 && buffer.Length == 0 ? null : Encoding.UTF8.GetString(buffer.ToArray());
+        }
+    }
+
+    private static string ProcessFile(string path)
+    {
+        try { return ProcessImage(File.ReadAllBytes(path)); }
+        catch (IOException) { return "{\"ok\":false,\"error\":\"Could not read input file\"}"; }
+    }
+
+    private static string ProcessImage(byte[] bytes)
     {
         var sw = Stopwatch.StartNew();
         try
         {
-            if (!File.Exists(imagePath))
+            using (var stream = new InMemoryRandomAccessStream())
             {
-                return "{\"ok\":false,\"error\":\"Image file not found.\"}";
-            }
-
-            string fullPath = Path.GetFullPath(imagePath);
-            StorageFile file = AwaitWinRt(StorageFile.GetFileFromPathAsync(fullPath));
-            using (IRandomAccessStream stream = AwaitWinRt(file.OpenAsync(FileAccessMode.Read)))
-            {
+                using (var writer = new DataWriter(stream))
+                {
+                    writer.WriteBytes(bytes);
+                    AwaitWinRt(writer.StoreAsync());
+                    writer.DetachStream();
+                }
+                stream.Seek(0);
                 BitmapDecoder decoder = AwaitWinRt(BitmapDecoder.CreateAsync(stream));
                 uint origW = decoder.PixelWidth;
                 uint origH = decoder.PixelHeight;

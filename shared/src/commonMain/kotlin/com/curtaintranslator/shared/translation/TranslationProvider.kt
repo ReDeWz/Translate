@@ -67,7 +67,7 @@ class CachedTranslationPipeline(
 
         for (raw in texts) {
             val normalized = cache.normalize(raw)
-            if (!isTranslatable(normalized)) {
+            if (!LanguageFilter.hasTranslatableText(normalized, sourceLang)) {
                 result[raw] = raw
                 continue
             }
@@ -102,8 +102,4 @@ class CachedTranslationPipeline(
         return result
     }
 
-    private fun isTranslatable(normalized: String): Boolean {
-        if (normalized.length < 2) return false
-        return normalized.any { it.isLetter() }
-    }
 }

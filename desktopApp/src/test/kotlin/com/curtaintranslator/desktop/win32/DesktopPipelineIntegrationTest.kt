@@ -19,6 +19,26 @@ import kotlin.test.assertTrue
 class DesktopPipelineIntegrationTest {
 
     @Test
+    fun sequentialLiveFramesDoNotLockOrReuseThePreviousImage() = runBlocking {
+        if (!Win32OverlayBridge.isWindows() || GraphicsEnvironment.isHeadless()) return@runBlocking
+        val monitor = com.curtaintranslator.desktop.capture.MonitorEnumerator.listMonitors().first()
+        WindowsOcrEngine().use { engine ->
+            repeat(8) { i ->
+                val word = if (i % 2 == 0) "Morning" else "Evening"
+                val image = BufferedImage(520, 130, BufferedImage.TYPE_INT_RGB)
+                val g = image.createGraphics()
+                try {
+                    g.color = Color.WHITE; g.fillRect(0, 0, image.width, image.height)
+                    g.color = Color.BLACK; g.font = Font("Segoe UI", Font.PLAIN, 36)
+                    g.drawString("$word reading", 20, 70)
+                } finally { g.dispose() }
+                val frame = com.curtaintranslator.desktop.capture.CapturedFrame(image, monitor, 1f, 1f)
+                assertTrue(engine.recognizeFrame(frame, "en").blocks.any { word in it.text })
+            }
+        }
+    }
+
+    @Test
     fun windowsOcrRecognizesRenderedObsidianCardAndRecoversExactColors() = runBlocking {
         if (!Win32OverlayBridge.isWindows()) return@runBlocking
 
@@ -95,6 +115,64 @@ class DesktopPipelineIntegrationTest {
             }
         }
         assertTrue(appliedOk, "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) must succeed on Windows 11")
+    }
+
+    @Test
+    fun windowsCaptureSeesOverlayOnlyDuringSnipEvenAfterRestyling() {
+        if (!Win32OverlayBridge.isWindows() || GraphicsEnvironment.isHeadless()) return
+        val ink = Color(44,103,197)
+        val line = Color(225,65,18)
+        val paper = Color(18,116,51)
+        val device = com.curtaintranslator.desktop.capture.MonitorEnumerator.listMonitors().first()
+        val area = java.awt.Rectangle(device.logicalBounds.x+32,device.logicalBounds.y+32,110,90)
+        val monitor = device.copy(logicalBounds=area)
+        lateinit var base: JWindow
+        lateinit var layer: com.curtaintranslator.desktop.overlay.DesktopCurtainCanvasWindow
+        val robot = java.awt.Robot(device.device)
+        fun visible(expected: Boolean): Boolean {
+            repeat(40) {
+                val shot = robot.createScreenCapture(area)
+                var glyph = 0; var divider = 0; var background = 0
+                for (y in 3 until shot.height-3) for (x in 3 until shot.width-3) when (shot.getRGB(x,y)) {
+                    ink.rgb -> glyph++
+                    line.rgb -> divider++
+                    paper.rgb -> background++
+                }
+                if (background > 100 && (if (expected) glyph > 4 && divider > 10 else glyph == 0 && divider == 0)) return true
+                Thread.sleep(30)
+            }
+            return false
+        }
+        SwingUtilities.invokeAndWait {
+            base = JWindow().apply {
+                bounds = area; contentPane.background = paper; isAlwaysOnTop = true; isVisible = true
+            }
+            layer = com.curtaintranslator.desktop.overlay.DesktopCurtainCanvasWindow(monitor)
+        }
+        try {
+            SwingUtilities.invokeAndWait {
+                val sprite = BufferedImage(100,36,BufferedImage.TYPE_INT_ARGB)
+                sprite.createGraphics().apply {
+                    try { color = ink; font = Font("Segoe UI",Font.BOLD,22); drawString("Reader",4,27) } finally { dispose() }
+                }
+                val source = com.curtaintranslator.desktop.capture.CapturedFrame(sprite,monitor,1f,1f)
+                val scene = com.curtaintranslator.desktop.capture.ReadingScene(
+                    com.curtaintranslator.desktop.capture.Probe(source,System.nanoTime()),
+                    listOf(com.curtaintranslator.desktop.overlay.ReadingPatch(sprite,java.awt.Rectangle(4,6,100,36),listOf("Reader"))))
+                layer.showScene(scene,listOf(0))
+                layer.updateCurtain(60f,com.curtaintranslator.shared.model.CurtainDirection.ABOVE_TRANSLATED,20f,false,line.rgb,
+                    com.curtaintranslator.shared.model.LineThickness.THICK)
+                layer.showOverlay()
+            }
+            assertTrue(visible(false),"clean OCR screenshot")
+            SwingUtilities.invokeAndWait {
+                check(Win32OverlayBridge.setSnipVisible(layer,true))
+                check(Win32OverlayBridge.applyClickThroughOverlay(layer))
+            }
+            assertTrue(visible(true),"native screenshot contains translated glyphs AND curtain divider")
+            SwingUtilities.invokeAndWait { check(Win32OverlayBridge.setSnipVisible(layer,false)) }
+            assertTrue(visible(false),"OCR screenshot clean again")
+        } finally { SwingUtilities.invokeAndWait { layer.dispose(); base.dispose() } }
     }
 
     @Test

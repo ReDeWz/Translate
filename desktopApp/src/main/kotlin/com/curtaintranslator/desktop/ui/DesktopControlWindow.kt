@@ -76,6 +76,9 @@ class DesktopControlWindow(
 
     private val toggleBtn = JButton("Activar Cortina")
     private val centerBtn = JButton("Centrar")
+    private val snipBtn = JButton("Preparar recorte de Windows").apply {
+        toolTipText = "Alt+Mayús+P: pausa el OCR durante 30 s para capturar con Win+Mayús+S"
+    }
     private val rescanBtn = JButton("Escanear ya")
     private val statusLabel = JLabel("Listo")
     private val metricsLabel = JLabel("WDA_EXCLUDEFROMCAPTURE · Sin parpadeo · 100% opaco + click-through")
@@ -334,6 +337,8 @@ class DesktopControlWindow(
 
         styleCheckBox(autoScanCheck)
         card.add(autoScanCheck)
+        styleSecondaryButton(snipBtn)
+        card.add(snipBtn)
         return card
     }
 
@@ -430,6 +435,7 @@ class DesktopControlWindow(
             GlobalHotkeyAction.INVERT_DIRECTION to "Invertir",
             GlobalHotkeyAction.TOGGLE_MINIMAL_LINE to "Solo línea",
             GlobalHotkeyAction.FORCE_RESCAN to "Reescanear",
+            GlobalHotkeyAction.CAPTURE_MODE to "Captura",
             GlobalHotkeyAction.CENTER_CURTAIN to "Centrar",
         )
         for (action in GlobalHotkeyAction.entries) {
@@ -554,6 +560,7 @@ class DesktopControlWindow(
     private fun wireListeners() {
         toggleBtn.addActionListener { controller.toggleCurtain() }
         centerBtn.addActionListener { controller.centerCurtain() }
+        snipBtn.addActionListener { controller.toggleCaptureMode() }
         rescanBtn.addActionListener { controller.triggerScan(force = true) }
 
         monitorCombo.addActionListener {
@@ -632,10 +639,12 @@ class DesktopControlWindow(
                 toggleBtn.background = accentPurple
             }
             centerBtn.isEnabled = s.isActive
-            rescanBtn.isEnabled = s.isActive
+            rescanBtn.isEnabled = s.isActive && !s.snipMode
+            snipBtn.isEnabled = s.isActive
+            snipBtn.text = if (s.snipMode) "Terminar recorte y reanudar" else "Preparar recorte de Windows"
 
             statusLabel.text = s.statusText
-            val captureTag = if (s.excludeFromCaptureVerified) "Captura limpia (WDA_EXCLUDEFROMCAPTURE · OK)" else "Windows 11 Click-Through"
+            val captureTag = if (s.snipMode) "Visible en Recortes · OCR en pausa" else if (s.excludeFromCaptureVerified) "Captura limpia (WDA_EXCLUDEFROMCAPTURE · OK)" else "Windows 11 Click-Through"
             metricsLabel.text = "$captureTag · Motor: ${s.engineType.label}"
 
             // Monitors

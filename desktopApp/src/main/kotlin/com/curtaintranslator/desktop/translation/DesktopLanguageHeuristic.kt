@@ -39,7 +39,7 @@ object DesktopLanguageHeuristic {
     private val FRENCH_WORDS = setOf(
         "le", "la", "les", "des", "une", "est", "sont", "dans", "pour", "avec", "sur", "par",
         "plus", "pas", "vous", "nous", "mais", "qui", "que", "aux", "cette", "ces", "votre", "notre",
-        "être", "avoir", "faire", "peut", "tous", "tout", "paramètres", "fichier", "recherche",
+        "je", "elle", "il", "était", "été", "déjà", "très", "livre", "être", "avoir", "faire", "peut", "tous", "tout", "paramètres", "fichier", "recherche",
     )
 
     private val ITALIAN_WORDS = setOf(
@@ -85,7 +85,8 @@ object DesktopLanguageHeuristic {
         for (c in trimmed.lowercase()) {
             when (c) {
                 'ñ', '¿', '¡' -> esScore += 3.0f
-                'á', 'é', 'í', 'ó', 'ú' -> {
+                'é' -> { frScore += 0.8f; esScore += 0.8f }
+                'á', 'í', 'ó', 'ú' -> {
                     esScore += 0.9f
                     ptScore += 0.4f
                 }

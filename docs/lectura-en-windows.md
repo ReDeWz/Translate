@@ -1,0 +1,87 @@
+# Probar y diagnosticar la cortina de lectura en Windows
+
+Cierra la instancia anterior y usa `Abrir-Translator-PC.cmd`: cada lanzamiento usa una copia del runtime. Activa el escaneo automático, elige **Español → English** y sube y baja la cortina sobre un bocadillo. El trazo de la viñeta y el texto del lado original deben seguir visibles. En una página con cabecera fija, haz scroll sin mover la cortina: el cuerpo debe acompañar al contenido, no arrastrar la cabecera.
+
+## Capturar lo que ves con Recortes de Windows
+
+1. Con la traducción visible y la página quieta, pulsa **Alt + Mayús + P**. También puedes pulsar **Preparar recorte de Windows** en el panel.
+2. Pulsa **Win + Mayús + S** y selecciona la zona. La traducción, la línea y la barra son visibles para la captura. El OCR queda en pausa para no releer la propia cortina. Durante esta ventana, otros grabadores también pueden verla.
+3. Pulsa **Alt + Mayús + P** otra vez para volver a leer, o espera **30 segundos**. La aplicación vuelve a excluir la cortina antes de reanudar el OCR. Fuera de este modo, las capturas normales siguen mostrando el original.
+
+**Color:** ya no se impone una sola tinta a toda una línea. Sobre papel uniforme se separan los tramos con colores distintos, como un enlace entre dos frases blancas. El color se elige entre los píxeles de tinta observados, no entre los del suavizado ni a partir del color de fondo. En la captura aportada se verificaron el enlace `#2C67C5` y el texto adyacente `#FFFFFF`. Un texto sobre ilustraciones o degradados sigue sujeto a la protección de imagen; no se promete recuperar un color que los píxeles no contienen.
+
+## Qué se puede esperar
+
+- La aplicación trabaja con píxeles, también sobre imágenes y lectores sin HTML. No tiene acceso al CSS ni a la fuente original. Compara la forma de una palabra con familias locales en estilo normal, condensado, negrita o cursiva; no deduce el peso por el tamaño del texto.
+- Traduce el párrafo con su contexto, conservando las cajas de cada línea y palabra. Estima el papel y la tinta en esas palabras. La máscara no se extiende al rectángulo del párrafo ni al espacio entre renglones. El texto traducido se reparte entre las líneas sin puntos suspensivos; una expansión muy larga puede quedar comprimida.
+- Si el fondo no es suficientemente uniforme o sus colores no parecen papel y tinta, deja el bloque original visible. No es un detector semántico de imágenes: una portada con un rótulo sobre papel uniforme se puede traducir. Un texto que el OCR ni siquiera detectó no entra en los contadores.
+- Un sondeo breve compara la página con el fotograma del OCR. Cada bloque debe coincidir en su posición fija o desplazada antes de pintarse. Si no hay coincidencia, se oculta hasta el siguiente resultado, también cuando hay una respuesta tardía. Con el escaneo automático desactivado hay que volver a escanear manualmente.
+- Una traducción ya conocida se puede mostrar antes de que termine el resto del lote. La caché de dibujo está limitada a 2 millones de píxeles y 180 entradas. Solo reutiliza una máscara si coincide el texto traducido, la geometría relativa y la huella del papel y las letras. Un nombre que el motor devuelve idéntico no se considera un fallo. Una respuesta ausente sí: se reintenta con espera creciente (1–15 s si la página no cambia).
+
+## Leer los registros
+
+En PowerShell, también si el lanzador abrió la app sin consola:
+
+```powershell
+Get-Content "$env:LOCALAPPDATA\CurtainTranslator\logs\reading-0.log" -Tail 30 -Wait
+```
+
+Se conservan tres ficheros rotatorios de aproximadamente 500 KB cada uno por instancia. Los nuevos registros guardan **recuentos, estados y tiempos**, no texto leído, traducciones, respuestas HTTP, imágenes ni claves. Las capturas en vivo pasan al proceso OCR por un canal binario local: no se escribe un BMP temporal. La elección del motor sigue determinando si los textos salen del equipo.
+
+| Si observas… | Mira estos datos |
+|---|---|
+| Letras mal reconocidas antes de traducir | `ocr_language`: compara `requested` y `active`. Si falta el paquete OCR de español o francés en Windows, el selector de destino no lo instala. Tras instalarlo, reinicia la app. |
+| Faltan bloques | En `scan`, compara `ocrBlocks` con `eligible` (filtro), `missing` (motor), `unchanged` (respuesta idéntica), `artwork` (fondo/tinta no seguros), `prepared` (nuevos), `retained` (conservados con píxeles idénticos), `aligned` (situados) y `visible` (en el lado traducido al publicar). No se puede deducir cobertura semántica de estos números. |
+| Resultados lentos | `captureMs`, `ocrMs` (incluye BMP y puente), `providerMs` (tiempo de los lotes del motor; puede solaparse con `previewMs`), `previewMs`, `layoutMs` y `ageMs` hasta publicar. `cacheHits` cuenta textos; `renderHits`, composiciones. `partial_preview` indica una publicación parcial. |
+| Texto desplazado, demasiado pequeño o grueso | `tracking` agrega cada ~5 s los sondeos reales y el número acumulado de bloques movidos u ocultos; no son FPS. `condensed` cuenta ajustes por debajo del 65 % del ancho natural; `bold` cuenta los bloques con peso fuerte. |
+| Se interrumpe la traducción | `provider_http` incluye motor y código HTTP; `error` incluye etapa y tipo de excepción. Si `overlay captureExcluded=false`, se detiene la cortina para evitar realimentar el OCR con su propia salida. |
+
+## Velocidad y cobertura: comprobación del 26-11-2026
+
+| Qué se midió | Resultado | Qué significa |
+|---|---|---|
+| 36 escaneos finales del registro anterior a este cambio | Mediana hasta publicar: **780 ms**. Medianas por separado: captura 36 ms, OCR 227 ms, proveedor 474 ms. | No hubo respuestas ausentes en esa muestra; eso no prueba que el OCR reconociera todo ni que la traducción fuera correcta. |
+| Reproducción local del segundo vídeo (01:36 y 01:06), con un rótulo añadido para simular una edición pequeña | Seis fotogramas, con dos repeticiones idénticas. **1.313 ms** forzando OCR completo frente a **885 ms** con reutilización. Las dos repeticiones pasaron de 237/228 ms a 9/1 ms. | Se compararon las palabras, su multiplicidad y sus cuatro coordenadas con el OCR completo en cada paso: **cero diferencias**. Es solo tiempo de OCR local, no latencia del servicio ni velocidad garantizada durante scroll continuo. |
+| Respuesta incompleta, cancelación y párrafo largo con acentos y caracteres suplementarios | Pruebas con respuestas simuladas; sin conexiones externas. | Fast Web reintenta solo claves identificables que faltan. Si la lista viene acortada sin índices, se rechaza entera para no desplazar traducciones. Un párrafo dividido no se publica si falta algún fragmento. |
+
+**Cómo interpretar el registro:** `ocrMode=identical` reutiliza el OCR solo si todos los píxeles son iguales, con el mismo monitor, escala e idioma. En una edición, cambio de página o escaneo manual se hace OCR completo. No se usa OCR por franjas: en una prueba las palabras seguían siendo correctas, pero sus cajas se desviaron más de 20 px. En lectura automática estable, una comparación exacta cada ~900 ms complementa la firma dispersa para detectar pequeños cambios; no es un plazo máximo de traducción. `provider_partial` indica que al menos una entrada del lote no se resolvió en ese intento. Un resultado vacío de OCR tampoco queda guardado como éxito.
+
+Para repetir la comparación local con dos imágenes, sin proveedor de traducción:
+
+```powershell
+.\gradlew.bat --offline :desktopApp:replayReading '--args=--bench-ocr es "C:/QA/formulario.bmp" "C:/QA/otra-pagina.bmp"'
+```
+
+## Segundo vídeo: qué fallaba y cómo repetir la comprobación
+
+- **Escaneos interrumpidos.** El registro de la sesión contiene 38 errores de archivo. Al reescribir inmediatamente el BMP que acababa de procesar el ayudante antiguo, Windows rechazó la escritura. El ayudante nuevo recibe `FRAME:<longitud>` y exactamente esos bytes por stdin; anuncia la versión de protocolo en el saludo. En una prueba con cuatro fotogramas reales alternados 48 veces en total hubo cero errores (mediana del OCR nativo: 194 ms, sin proveedor ni dibujo).
+- **Traducción que volvía al original.** Una respuesta parcial podía reemplazar la escena entera por sus pocos aciertos. Un sondeo más reciente también bastaba para ocultar toda la escena aunque la página siguiera quieta. Ahora se verifican las posiciones, se conservan zonas idénticas del mismo idioma/motor y se publican los lotes empezando por el lado de lectura. Un cambio real de página sigue invalidando los bloques viejos.
+- **Controles sin pintar.** El suavizado de la letra produce bordes de colores, incluso en botones planos. La nueva comprobación distingue esos bordes de una ilustración; solo concede espacio adicional si está libre hasta el siguiente borde o icono. El contador `artwork` se desglosa en `noPaper`, `noInk` y `mixedInk`. La etiqueta `localLabels` cuenta términos de formulario resueltos localmente, en un grupo de controles, no en el texto de una novela.
+- **Sentido de lectura.** El registro comenzó en EN → ES sobre una página española y después cambió a ES → EN. En escritorio se propone ES → EN si no hay preferencia; se guarda el par cuando el lector lo cambia. El contador visible no incluye traducciones que han quedado del otro lado de la cortina.
+- **Resultado en 01:36.** De los 22 rótulos y valores en la zona de filtros, 20 tuvieron traducción local y todos esos 20 llegaron a pintarse, entre ellos «Orden», «Filtrar» y «Aleatorio». Es una composición a partir de un fotograma del vídeo de 2:03,60, no una captura de la ventana en vivo. No se usó red. Lo demás sigue la vía normal del motor. En 01:06 del manga, el OCR inglés confunde letras de diálogo español: no se verificó una traducción completa de esos bocadillos.
+
+Repetir la composición real de los controles, sin proveedor ni texto de prueba (el PNG de salida no debe existir):
+
+```powershell
+.\gradlew.bat --offline :desktopApp:replayReading '--args=--form-preview es en "C:/QA/filtros.bmp" "C:/QA/comprobacion.png"'
+```
+
+## Primer vídeo: comprobaciones del 25-11-2026
+
+- **Vídeo de 3:12,90, 1904 × 1002 a 30 fps.** En la grabación se distingue el manga y después la página de filtros y portadas. No aparece una capa de Windows medible: el overlay solicita exclusión de capturas. La prueba separa las páginas grabadas, los síntomas descritos y la composición reconstruida localmente.
+- El OCR nativo en los segundos **68, 82, 128 y 149** devolvió **60, 50, 69 y 68 líneas** respectivamente (141–148 ms en esas ejecuciones). Solo anunció `en-GB`, incluso al solicitar español. En el manga llegó a confundir «TUYA» con «TOYA». Ningún cambio de tipografía posterior puede reparar ese dato con certeza.
+- **Reproducción local sin proveedor:** se usó texto de prueba para ejercitar los 32 bloques agrupados a 01:08, no para evaluar calidad lingüística. Se prepararon 29 y se protegieron 3. A 01:18,40 y 01:18,55, el estimador detectó desplazamientos de 64 y 100 px: 19 bloques siguieron a la página, 9 siguieron fijos y 1 quedó oculto. Al cambiar al sitio de portadas se ocultaron 26; solo siguieron visibles 3 coincidencias fijas. La preparación de esa muestra en frío rondó 396 ms y la repetición del mismo fotograma, 3 ms (29 aciertos). Son medidas de esa ejecución, no latencia en vivo ni tiempo del traductor.
+- Pruebas locales: máscara en un bocadillo irregular, arte con textura, papel oscuro, tipografía normal/negrita, escala 125 %, caché de dibujo, scroll en ambos sentidos, respuestas parciales, filtrado de las seis direcciones EN/ES/FR y OCR nativo. **No se enviaron el vídeo ni sus textos a un servicio remoto.**
+
+Para ejecutar la batería y preparar el runtime que usa el lanzador:
+```powershell
+.\gradlew.bat --offline :desktopApp:test :shared:jvmTest :desktopApp:stageRuntime
+```
+
+Para repetir el diagnóstico con tus propios fotogramas (rutas absolutas, sin capturar el escritorio ni usar un traductor):
+```powershell
+.\gradlew.bat --offline :desktopApp:replayReading '--args=es "C:/QA/antes.bmp" "C:/QA/despues.bmp"'
+```
+El primer fichero es el ancla. El resto se compara con ella, no entre sí. La herramienta imprime el idioma OCR activo, recuentos y desplazamientos en píxeles. En la repetición incluida durante la validación: 191 ms para preparar en frío, 3 ms para reutilizar y 9/11 ms para situar los bloques en los dos fotogramas de scroll. Estas cifras excluyen la latencia del proveedor.
+
+Para auditar la calidad de traducción real, probar por separado diálogo y prosa con un original legible, el paquete OCR de origen instalado y el motor elegido. Primero distinguir una palabra mal reconocida de una traducción incorrecta; después comparar sentido, tono y omisiones en contexto. El vídeo por sí solo no prueba ninguna de esas tres cosas.

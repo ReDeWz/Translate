@@ -7,6 +7,14 @@ import kotlin.test.assertTrue
 class LanguageFilterTest {
 
     @Test
+    fun singleLetterWordsInDialogueAreEligibleButNumbersAndSymbolsAreNot() {
+        for ((s, lang) in listOf("I" to "en", "y" to "es", "à" to "fr"))
+            assertTrue(LanguageFilter.hasTranslatableText(s, lang))
+        for (s in listOf("7", "@", "12:45", ""))
+            assertFalse(LanguageFilter.hasTranslatableText(s, "en"))
+    }
+
+    @Test
     fun skipsBlocksClearlyInTargetLanguage() {
         assertFalse(
             LanguageFilter.shouldTranslate(

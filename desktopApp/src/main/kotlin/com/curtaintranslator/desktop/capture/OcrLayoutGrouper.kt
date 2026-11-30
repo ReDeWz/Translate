@@ -19,6 +19,8 @@ data class OcrTextBlock(
     val text: String,
     val lineCount: Int,
     val averageLineHeightPx: Float,
+    /** Logical word boxes, in reading order. Do not erase the union of these lines. */
+    val lines: List<List<OcrWord>>,
 )
 
 /**
@@ -34,6 +36,7 @@ object OcrLayoutGrouper {
         val bounds: BoundingBox,
         val text: String,
         val height: Float,
+        val words: List<OcrWord>,
     )
 
     private class MutableBlock(first: LineSegment) {
@@ -48,6 +51,7 @@ object OcrLayoutGrouper {
         var totalHeight: Float = first.height
         var lineCount: Int = 1
         val textLines = mutableListOf(first.text)
+        val wordLines = mutableListOf(first.words)
 
         val avgLineHeight: Float get() = totalHeight / lineCount.coerceAtLeast(1)
 
@@ -63,6 +67,7 @@ object OcrLayoutGrouper {
             totalHeight += seg.height
             lineCount++
             textLines.add(seg.text)
+            wordLines.add(seg.words)
         }
 
         fun toBlock(): OcrTextBlock = OcrTextBlock(
@@ -70,6 +75,7 @@ object OcrLayoutGrouper {
             text = joinLines(textLines),
             lineCount = lineCount,
             averageLineHeightPx = avgLineHeight,
+            lines = wordLines.toList(),
         )
     }
 
@@ -157,18 +163,21 @@ object OcrLayoutGrouper {
             val leftDelta = abs(seg.bounds.left - block.left)
             val maxLeftDelta = max(22f, refH * 1.6f)
             val horizOverlap = min(block.right, seg.bounds.right) - max(block.left, seg.bounds.left)
-            if (leftDelta > maxLeftDelta) continue
+            val centersMatch = abs((seg.bounds.left + seg.bounds.right - block.lastLineLeft - block.lastLineRight) / 2) <= refH * 0.65f
+            val tightDialogue = centersMatch && vGap <= refH * 0.55f
+            if (leftDelta > maxLeftDelta && !tightDialogue) continue
             if (horizOverlap <= 0f) continue
 
             // Avoid merging short single-word sidebar items ("Links 84", "Navigation 54", "AI 38") into one blob
-            if (isShortSidebarOrCounterItem(block.textLines.last()) && isShortSidebarOrCounterItem(seg.text)) {
+            if (isShortSidebarOrCounterItem(block.textLines.last()) && isShortSidebarOrCounterItem(seg.text) &&
+                (!tightDialogue || seg.text.last().isDigit())) {
                 continue
             }
 
             // Avoid merging wildly wider line into a tiny label/chip
             val blockW = (block.right - block.left).coerceAtLeast(1f)
             val segW = seg.bounds.width.coerceAtLeast(1f)
-            if (block.lineCount == 1 && segW > blockW * 2.15f && block.textLines.first().split(' ').size <= 3) {
+            if (!tightDialogue && block.lineCount == 1 && segW > blockW * 2.15f && block.textLines.first().split(' ').size <= 3) {
                 continue
             }
 
@@ -206,7 +215,7 @@ object OcrLayoutGrouper {
             if (w.bounds.bottom > maxB) maxB = w.bounds.bottom
         }
         val box = BoundingBox(minL, minT, maxR, maxB)
-        return LineSegment(box, sb.toString(), box.height.coerceAtLeast(8f))
+        return LineSegment(box, sb.toString(), box.height.coerceAtLeast(8f), words.toList())
     }
 
     private fun joinLines(lines: List<String>): String {

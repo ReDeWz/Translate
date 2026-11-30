@@ -2,7 +2,20 @@ package com.curtaintranslator.shared.translation
 
 object LanguageFilter {
 
-    private val SPANISH_DISTINCTIVE_CHARS = setOf('á', 'é', 'í', 'ó', 'ú', 'ñ', 'ü', '¿', '¡')
+    private val SPANISH_DISTINCTIVE_CHARS = setOf('ñ', '¿', '¡')
+    private val SPANISH_ACCENTS = setOf('á', 'í', 'ó', 'ú')
+
+    /** A standalone "I", "y" or "à" can be dialogue, not punctuation/OCR noise. */
+    fun hasTranslatableText(text: String, sourceLang: String): Boolean {
+        val sample = text.trim()
+        if (sample.length != 1) return sample.any(Char::isLetter)
+        return when (normalizeCode(sourceLang)) {
+            "en" -> sample.equals("I", true) || sample.equals("a", true)
+            "es" -> sample[0].lowercaseChar() in "aeiouy"
+            "fr" -> sample[0].lowercaseChar() in "aày"
+            else -> false
+        }
+    }
 
     /**
      * Decides whether an OCR text block should be translated from [sourceLang] to [targetLang].
@@ -21,7 +34,8 @@ object LanguageFilter {
         if (src == dst) return false
 
         // Strong script/diacritic hint: Spanish accented words must be translated when source is Spanish
-        if (src == "es" && sampleText.any { it.lowercaseChar() in SPANISH_DISTINCTIVE_CHARS }) {
+        if (src == "es" && sampleText.any { it.lowercaseChar() in SPANISH_DISTINCTIVE_CHARS ||
+                (dst == "en" && it.lowercaseChar() in SPANISH_ACCENTS) }) {
             return true
         }
         // Conversely, Spanish accented text should NOT be re-translated when target is already Spanish

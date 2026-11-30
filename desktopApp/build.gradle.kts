@@ -97,3 +97,12 @@ val stageRuntime by tasks.registering(Sync::class) {
     from(configurations.runtimeClasspath) { into("lib") }
     from(compileWinOcrHelper) { into("bin") }
 }
+
+tasks.register<JavaExec>("replayReading") {
+    group = "verification"
+    description = "Replays local OCR and overlay tracking on saved frames without a translation service"
+    dependsOn(tasks.named("testClasses"), compileWinOcrHelper)
+    classpath = sourceSets["test"].runtimeClasspath
+    mainClass.set("com.curtaintranslator.desktop.qa.ReadingReplayKt")
+    systemProperty("curtain.ocr.helper", nativeOcrExe.get().asFile.absolutePath)
+}

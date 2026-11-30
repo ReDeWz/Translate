@@ -6,56 +6,33 @@ import com.curtaintranslator.shared.geometry.CurtainGeometry
 import com.curtaintranslator.shared.model.CurtainDirection
 import com.curtaintranslator.shared.model.CurtainLineColors
 import com.curtaintranslator.shared.model.LineThickness
-import com.curtaintranslator.shared.model.TranslatedBlock
+import com.curtaintranslator.desktop.capture.ReadingScene
 import java.awt.AlphaComposite
 import java.awt.BasicStroke
 import java.awt.Color
-import java.awt.Font
-import java.awt.FontMetrics
 import java.awt.Graphics
 import java.awt.Graphics2D
 import java.awt.RenderingHints
 import java.awt.geom.Line2D
 import java.awt.geom.Rectangle2D
-import java.awt.image.BufferedImage
 import javax.swing.JComponent
 import javax.swing.JWindow
 import javax.swing.SwingUtilities
-import kotlin.math.ceil
-import kotlin.math.max
 
 /**
  * Window A: Full-monitor, 100%-opaque seamless typography overlay with 100% click-through &
  * scroll-through (`WS_EX_LAYERED | WS_EX_TRANSPARENT`) and `WDA_EXCLUDEFROMCAPTURE`.
  *
- * Pre-computes wrapped text lines and erase rectangles ONCE when new blocks arrive so dragging
+ * Paints only precomputed, locally verified transparent sprites, so dragging
  * the curtain line up and down renders smoothly with zero layout churn.
  */
-class DesktopCurtainCanvasWindow(
+internal class DesktopCurtainCanvasWindow(
     initialMonitor: MonitorInfo,
 ) : JWindow(initialMonitor.device.defaultConfiguration) {
 
-    private data class PreparedLine(
-        val text: String,
-        val baselineY: Float,
-    )
-
-    private data class PreparedBlock(
-        val eraseLeft: Float,
-        val eraseTop: Float,
-        val eraseRight: Float,
-        val eraseBottom: Float,
-        val textX: Float,
-        val bgColor: Color,
-        val textColor: Color,
-        val font: Font,
-        val lines: List<PreparedLine>,
-    )
-
-    private var monitor: MonitorInfo = initialMonitor
-    private var rawBlocks: List<TranslatedBlock> = emptyList()
-    private var preparedBlocks: List<PreparedBlock> = emptyList()
-    private var preparedWidthPx: Float = initialMonitor.logicalWidth.toFloat()
+    private var monitor = initialMonitor
+    private var scene: ReadingScene? = null
+    private var offsets = emptyList<Int?>()
 
     private var curtainY: Float = initialMonitor.logicalHeight * 0.48f
     private var direction: CurtainDirection = CurtainDirection.ABOVE_TRANSLATED
@@ -64,7 +41,6 @@ class DesktopCurtainCanvasWindow(
     private var lineColorArgb: Int = CurtainLineColors.PURPLE
     private var lineThickness: LineThickness = LineThickness.MEDIUM
 
-    private val measureContextImg = BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB)
     private val canvas = CurtainCanvasComponent()
 
     init {
@@ -78,9 +54,6 @@ class DesktopCurtainCanvasWindow(
     fun attachToMonitor(newMonitor: MonitorInfo) {
         monitor = newMonitor
         bounds = newMonitor.logicalBounds
-        if (rawBlocks.isNotEmpty() && newMonitor.logicalWidth.toFloat() != preparedWidthPx) {
-            rebuildPreparedBlocks()
-        }
         if (isVisible) {
             Win32OverlayBridge.applyClickThroughOverlay(this)
         }
@@ -102,18 +75,22 @@ class DesktopCurtainCanvasWindow(
         isVisible = false
     }
 
-    fun setTranslatedBlocks(blocks: List<TranslatedBlock>) {
-        rawBlocks = blocks
-        rebuildPreparedBlocks()
+    fun showScene(value: ReadingScene, positions: List<Int?>) {
+        scene = value
+        offsets = positions
+        canvas.repaint()
+    }
+
+    fun track(value: ReadingScene, positions: List<Int?>) {
+        if (scene !== value || offsets == positions) return
+        offsets = positions
         canvas.repaint()
     }
 
     fun clearBlocks() {
-        if (rawBlocks.isNotEmpty() || preparedBlocks.isNotEmpty()) {
-            rawBlocks = emptyList()
-            preparedBlocks = emptyList()
-            canvas.repaint()
-        }
+        scene = null
+        offsets = emptyList()
+        canvas.repaint()
     }
 
     fun updateCurtain(
@@ -131,204 +108,6 @@ class DesktopCurtainCanvasWindow(
         lineColorArgb = newLineColorArgb
         lineThickness = newLineThickness
         canvas.repaint()
-    }
-
-    private fun rebuildPreparedBlocks() {
-        val screenW = monitor.logicalWidth.toFloat().coerceAtLeast(100f)
-        preparedWidthPx = screenW
-        if (rawBlocks.isEmpty()) {
-            preparedBlocks = emptyList()
-            return
-        }
-
-        val mg = measureContextImg.createGraphics()
-        try {
-            mg.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON)
-            mg.setRenderingHint(RenderingHints.KEY_FRACTIONALMETRICS, RenderingHints.VALUE_FRACTIONALMETRICS_ON)
-
-            val eraseLeftPad = 4f
-            val eraseRightPad = 8f
-            val eraseTopPad = 3f
-            val eraseBottomPad = 4f
-
-            val out = ArrayList<PreparedBlock>(rawBlocks.size)
-            for (block in rawBlocks) {
-                if (block.translatedText.trim().equals(block.originalText.trim(), ignoreCase = true)) {
-                    continue
-                }
-                val origLeft = block.bounds.left
-                val origTop = block.bounds.top
-                val origRight = block.bounds.right
-                val origBottom = block.bounds.bottom
-                val origBoxH = (origBottom - origTop).coerceAtLeast(12f)
-                val isSingleLineUi = block.estimatedLineCount <= 1
-
-                val baseLineH = if (block.averageLineHeightPx > 8f) {
-                    block.averageLineHeightPx
-                } else {
-                    origBoxH / block.estimatedLineCount.coerceAtLeast(1)
-                }
-                val naturalSizePx = (baseLineH * 0.96f).coerceIn(11f, 44f)
-                val minSizePx = if (isSingleLineUi) {
-                    (naturalSizePx * 0.68f).coerceAtLeast(9.5f)
-                } else {
-                    (naturalSizePx * 0.80f).coerceAtLeast(10.5f)
-                }
-
-                val maxRightAllowed = if (isSingleLineUi) {
-                    (origRight + 22f).coerceAtMost(screenW - 4f)
-                } else {
-                    (origRight + 14f).coerceAtMost(screenW - 4f)
-                }
-                val maxWrapWidth = (maxRightAllowed - origLeft).coerceAtLeast(24f)
-                val maxAllowedH = if (isSingleLineUi) origBoxH + 4f else origBoxH + 12f
-                val fontStyle = if (block.isBold) Font.BOLD else Font.PLAIN
-
-                var sizePx = naturalSizePx
-                var chosenFont = Font("Segoe UI", fontStyle, 14).deriveFont(sizePx)
-                var wrapped = layoutText(mg, chosenFont, block.translatedText, maxWrapWidth, isSingleLineUi)
-
-                while (
-                    (wrapped.totalHeight > maxAllowedH || (isSingleLineUi && wrapped.truncated)) &&
-                    sizePx > minSizePx
-                ) {
-                    sizePx = (sizePx * 0.90f).coerceAtLeast(minSizePx)
-                    chosenFont = Font("Segoe UI", fontStyle, 14).deriveFont(sizePx)
-                    wrapped = layoutText(mg, chosenFont, block.translatedText, maxWrapWidth, isSingleLineUi)
-                }
-
-                val eraseLeft = (origLeft - eraseLeftPad).coerceAtLeast(0f)
-                val eraseTop = (origTop - eraseTopPad).coerceAtLeast(0f)
-                val finalEraseRight = max(origRight + eraseRightPad, origLeft + wrapped.maxLineWidth + 5f)
-                    .coerceAtMost(screenW)
-                val finalEraseBottom = if (isSingleLineUi) {
-                    max(origBottom + eraseBottomPad, origTop + wrapped.totalHeight + 2f)
-                        .coerceAtMost(origBottom + 8f)
-                } else {
-                    max(origBottom + eraseBottomPad, origTop + wrapped.totalHeight + 3f)
-                }
-
-                val yAdjust = if (wrapped.totalHeight < origBoxH) (origBoxH - wrapped.totalHeight) * 0.35f else 0f
-                val baseY = (origTop + yAdjust).coerceAtLeast(0f)
-                val positionedLines = wrapped.lines.mapIndexed { idx, txt ->
-                    PreparedLine(
-                        text = txt,
-                        baselineY = baseY + wrapped.ascent + idx * wrapped.lineStep,
-                    )
-                }
-
-                out.add(
-                    PreparedBlock(
-                        eraseLeft = eraseLeft,
-                        eraseTop = eraseTop,
-                        eraseRight = finalEraseRight,
-                        eraseBottom = finalEraseBottom,
-                        textX = origLeft.coerceAtLeast(0f),
-                        bgColor = opaqueColor(block.backgroundColorArgb),
-                        textColor = opaqueColor(block.textColorArgb),
-                        font = chosenFont,
-                        lines = positionedLines,
-                    ),
-                )
-            }
-            preparedBlocks = out
-        } finally {
-            mg.dispose()
-        }
-    }
-
-    private data class WrappedResult(
-        val lines: List<String>,
-        val maxLineWidth: Float,
-        val totalHeight: Float,
-        val ascent: Float,
-        val lineStep: Float,
-        val truncated: Boolean,
-    )
-
-    private fun layoutText(
-        g: Graphics2D,
-        font: Font,
-        text: String,
-        maxWidth: Float,
-        singleLine: Boolean,
-    ): WrappedResult {
-        val fm: FontMetrics = g.getFontMetrics(font)
-        val ascent = fm.ascent.toFloat()
-        val lineStep = (fm.height * 1.06f).coerceAtLeast(ascent + fm.descent)
-
-        if (singleLine) {
-            val fullW = fm.stringWidth(text).toFloat()
-            if (fullW <= maxWidth) {
-                return WrappedResult(
-                    lines = listOf(text),
-                    maxLineWidth = fullW,
-                    totalHeight = lineStep,
-                    ascent = ascent,
-                    lineStep = lineStep,
-                    truncated = false,
-                )
-            }
-            val ellipsized = ellipsize(text, fm, maxWidth)
-            return WrappedResult(
-                lines = listOf(ellipsized),
-                maxLineWidth = fm.stringWidth(ellipsized).toFloat(),
-                totalHeight = lineStep,
-                ascent = ascent,
-                lineStep = lineStep,
-                truncated = true,
-            )
-        }
-
-        val words = text.trim().split(WHITESPACE_REGEX)
-        val lines = mutableListOf<String>()
-        var current = StringBuilder()
-        var maxW = 0f
-
-        for (word in words) {
-            if (current.isEmpty()) {
-                current.append(word)
-            } else {
-                val candidate = "$current $word"
-                if (fm.stringWidth(candidate).toFloat() <= maxWidth) {
-                    current.append(' ').append(word)
-                } else {
-                    val finished = current.toString()
-                    lines.add(finished)
-                    maxW = max(maxW, fm.stringWidth(finished).toFloat())
-                    current = StringBuilder(word)
-                }
-            }
-        }
-        if (current.isNotEmpty()) {
-            val finished = current.toString()
-            lines.add(finished)
-            maxW = max(maxW, fm.stringWidth(finished).toFloat())
-        }
-        if (lines.isEmpty()) {
-            lines.add(text)
-            maxW = fm.stringWidth(text).toFloat()
-        }
-
-        return WrappedResult(
-            lines = lines,
-            maxLineWidth = maxW,
-            totalHeight = ceil(lines.size * lineStep),
-            ascent = ascent,
-            lineStep = lineStep,
-            truncated = false,
-        )
-    }
-
-    private fun ellipsize(text: String, fm: FontMetrics, maxWidth: Float): String {
-        val ellipsis = "…"
-        val ellW = fm.stringWidth(ellipsis)
-        if (ellW >= maxWidth) return ellipsis
-        var end = text.length
-        while (end > 1 && fm.stringWidth(text.substring(0, end)) + ellW > maxWidth) {
-            end--
-        }
-        return text.substring(0, end).trimEnd() + ellipsis
     }
 
     private inner class CurtainCanvasComponent : JComponent() {
@@ -359,29 +138,18 @@ class DesktopCurtainCanvasWindow(
                     bandHeightPx = bandHeightPx,
                 )
 
-                if (!clip.isEmpty && preparedBlocks.isNotEmpty()) {
-                    val savedClip = g2.clip
-                    g2.clip(Rectangle2D.Float(0f, clip.topPx, w, clip.heightPx))
-
-                    for (block in preparedBlocks) {
-                        if (block.eraseBottom <= clip.topPx || block.eraseTop >= clip.bottomPx) continue
-                        g2.color = block.bgColor
-                        g2.fill(
-                            Rectangle2D.Float(
-                                block.eraseLeft,
-                                block.eraseTop,
-                                (block.eraseRight - block.eraseLeft).coerceAtLeast(1f),
-                                (block.eraseBottom - block.eraseTop).coerceAtLeast(1f),
-                            ),
-                        )
-                        g2.color = block.textColor
-                        g2.font = block.font
-                        for (line in block.lines) {
-                            g2.drawString(line.text, block.textX, line.baselineY)
+                val display = scene
+                if (!clip.isEmpty && display != null) {
+                    val paper = g2.create() as Graphics2D
+                    try {
+                        paper.clip(Rectangle2D.Float(0f, clip.topPx, w, clip.heightPx))
+                        val frame = display.anchor.frame
+                        paper.scale(frame.captureToLogicalX.toDouble(), frame.captureToLogicalY.toDouble())
+                        for ((i, patch) in display.patches.withIndex()) {
+                            val dy = offsets[i] ?: continue
+                            paper.drawImage(patch.pixels, patch.box.x, patch.box.y + dy, null)
                         }
-                    }
-
-                    g2.clip = savedClip
+                    } finally { paper.dispose() }
                 }
 
                 // Draw glowing curtain line (in minimalLineOnly mode Window B draws the primary interactive line)
@@ -415,8 +183,6 @@ class DesktopCurtainCanvasWindow(
     }
 
     companion object {
-        private val WHITESPACE_REGEX = Regex("\\s+")
-
         private fun opaqueColor(argb: Int): Color =
             Color((argb ushr 16) and 0xFF, (argb ushr 8) and 0xFF, argb and 0xFF, 255)
     }
