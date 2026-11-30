@@ -205,13 +205,15 @@ internal class ControlBindings {
         val seconds = state.recordingSeconds
         val label = when {
             seconds != null -> "Detener grabación ($seconds s)"
+            state.recordingStarting -> "Preparando grabación…"
             state.recordingFinishing -> "Guardando grabación…"
             else -> "Grabar lo que veo (Alt+Mayús+G)"
         }
         if (recordBtn.text != label) recordBtn.text = label
-        val canToggle = !state.recordingFinishing && state.isActive && !state.snipMode && state.excludeFromCaptureVerified
+        val busy = state.recordingStarting || state.recordingFinishing
+        val canToggle = !busy && state.isActive && !state.snipMode && state.excludeFromCaptureVerified
         if (recordBtn.isEnabled != canToggle) recordBtn.isEnabled = canToggle
-        val canOpen = state.lastRecordingFolder != null && seconds == null && !state.recordingFinishing
+        val canOpen = state.lastRecordingFolder != null && seconds == null && !busy
         if (openRecordingBtn.isVisible != canOpen) openRecordingBtn.isVisible = canOpen
         val message = state.recordingMessage.orEmpty()
         if (recordingStatusLabel.text != message) recordingStatusLabel.text = message

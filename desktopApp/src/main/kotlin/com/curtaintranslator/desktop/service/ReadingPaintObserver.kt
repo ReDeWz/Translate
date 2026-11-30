@@ -1,5 +1,6 @@
 package com.curtaintranslator.desktop.service
 
+import com.curtaintranslator.desktop.capture.Probe
 import com.curtaintranslator.desktop.capture.ReadingScene
 import com.curtaintranslator.desktop.overlay.ReadingPatch
 import com.curtaintranslator.desktop.overlay.DesktopCurtainCanvasWindow
@@ -50,6 +51,15 @@ internal class DisplayUpdate(val scene: ReadingScene, val traces: Map<ReadingPat
             }
         }
     }
+}
+
+/** Both live paint and recording must reject an installed scene overtaken by a probe. */
+internal fun isReadingPaintFresh(update: DisplayUpdate?, state: DesktopCurtainState,
+                                 readerIsCurrent: Boolean, matchesLatest: (Probe) -> Boolean): Boolean {
+    val scene = update?.scene ?: return true
+    return scene.context == state.route().context &&
+        scene.anchor.frame.monitor.sameCaptureAs(state.selectedMonitor) &&
+        (state.snipMode || (readerIsCurrent && matchesLatest(scene.anchor)))
 }
 
 /** Observe a completed Swing draw, not showScene()/repaint() (which only schedules one).

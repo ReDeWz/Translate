@@ -11,9 +11,11 @@ import com.curtaintranslator.desktop.overlay.DesktopCurtainCanvasWindow
 import com.curtaintranslator.desktop.overlay.DesktopHandleWindow
 import com.curtaintranslator.desktop.overlay.DesktopLanguagePopup
 import com.curtaintranslator.desktop.recording.OverlayCompositor
+import com.curtaintranslator.desktop.recording.RecordingComposition
 import com.curtaintranslator.desktop.recording.RecordingMetadata
 import com.curtaintranslator.desktop.recording.RecordingSession
 import com.curtaintranslator.desktop.recording.RecordingSpaceException
+import com.curtaintranslator.desktop.recording.prepareRecordingAsync
 import com.curtaintranslator.desktop.translation.DeepLTranslationProvider
 import com.curtaintranslator.desktop.translation.FastWebTranslationProvider
 import com.curtaintranslator.desktop.translation.OllamaTranslationProvider
@@ -69,9 +71,25 @@ data class DesktopCurtainState(
     val recordingFinishing: Boolean = false,
     val lastRecordingFolder: Path? = null,
     val recordingMessage: String? = null,
+    val recordingStarting: Boolean = false,
 ) {
     val selectedMonitor: MonitorInfo?
         get() = monitors.getOrNull(selectedMonitorIndex) ?: monitors.firstOrNull()
+}
+
+internal fun DesktopCurtainState.canRecordOn(monitor: MonitorInfo): Boolean =
+    isActive && !snipMode && excludeFromCaptureVerified && monitor.sameCaptureAs(selectedMonitor)
+
+internal fun DesktopCurtainState.activatePreparedRecording(
+    monitor: MonitorInfo,
+    prepared: Result<RecordingSession>,
+    publish: (Result<RecordingSession>) -> Unit,
+): Boolean {
+    check(SwingUtilities.isEventDispatchThread())
+    if (!canRecordOn(monitor)) return false
+    val started = prepared.mapCatching { it.apply { startSampling() } }
+    publish(started)
+    return started.isSuccess
 }
 
 internal fun desktopHotkeyHandler(
@@ -122,6 +140,7 @@ class DesktopCurtainController : Closeable {
     private var installedView: ReadingView? = null
     private val closed = AtomicBoolean(false)
     private val recordingLock = Any()
+    private var recordingStart: Any? = null
     private var recordingSession: RecordingSession? = null
     private val recordingTimer = Timer(200) { refreshRecordingStatus() }
 
@@ -233,34 +252,54 @@ class DesktopCurtainController : Closeable {
             return
         }
 
-        try {
-            synchronized(recordingLock) {
-                val snap = _state.value
-                val monitor = snap.selectedMonitor ?: return
-                if (closed.get() || !snap.isActive || snap.snipMode || !snap.excludeFromCaptureVerified) return
-                val localData = System.getenv("LOCALAPPDATA")
-                if (localData.isNullOrBlank()) {
-                    _state.update { it.copy(recordingMessage = "No se encontró la carpeta de datos locales de Windows.") }
-                    return
-                }
-                val capture = DesktopScreenCapture()
-                recordingSession = RecordingSession(
-                    root = Path.of(localData, "CurtainTranslator", "recordings"),
-                    metadata = RecordingMetadata(
-                        monitor.id, Rectangle(monitor.logicalBounds), monitor.scaleX, monitor.scaleY,
-                        snap.config.sourceLang, snap.config.targetLang, snap.engineType.name, snap.config.direction.name,
-                    ),
-                    capture = { capture.captureMonitor(monitor).image },
-                    compose = { image -> composeRecordingFrame(monitor, image) },
-                ).also { it.startSampling() }
+        val snap = _state.value
+        val monitor = snap.selectedMonitor ?: return
+        val localData = System.getenv("LOCALAPPDATA")
+        val request = Any()
+        synchronized(recordingLock) {
+            if (recordingStart != null) {
+                recordingStart = null
+                _state.update { it.copy(recordingStarting = false) }
+                return
             }
-            _state.update { it.copy(recordingMessage = null) }
-            recordingTimer.start()
-            refreshRecordingStatus()
-        } catch (_: RecordingSpaceException) {
-            _state.update { it.copy(recordingMessage = "Se necesita al menos 1 GB libre para grabar.") }
-        } catch (_: Exception) {
-            _state.update { it.copy(recordingMessage = "No se pudo iniciar la grabación.") }
+            if (closed.get() || !_state.value.canRecordOn(monitor)) return
+            if (localData.isNullOrBlank()) {
+                _state.update { it.copy(recordingMessage = "No se encontró la carpeta de datos locales de Windows.") }
+                return
+            }
+            recordingStart = request
+            _state.update { it.copy(recordingStarting = true, recordingMessage = null) }
+        }
+
+        prepareRecordingAsync(scope, prepare = {
+            val capture = DesktopScreenCapture()
+            RecordingSession(
+                root = Path.of(localData, "CurtainTranslator", "recordings"),
+                metadata = RecordingMetadata(
+                    monitor.id, Rectangle(monitor.logicalBounds), monitor.scaleX, monitor.scaleY,
+                    snap.config.sourceLang, snap.config.targetLang, snap.engineType.name, snap.config.direction.name,
+                ),
+                capture = { capture.captureMonitor(monitor).image },
+                compose = { image -> composeRecordingFrame(monitor, image) },
+            )
+        }) { prepared ->
+            synchronized(recordingLock) {
+                if (recordingStart !== request) return@synchronized false
+                recordingStart = null
+                _state.update { it.copy(recordingStarting = false) }
+                if (closed.get()) return@synchronized false
+                _state.value.activatePreparedRecording(monitor, prepared) { started ->
+                    started.onSuccess { recorder ->
+                        recordingSession = recorder
+                        recordingTimer.start()
+                        refreshRecordingStatus()
+                    }.onFailure { error ->
+                        val message = if (error is RecordingSpaceException) "Se necesita al menos 1 GB libre para grabar."
+                            else "No se pudo iniciar la grabación."
+                        _state.update { it.copy(recordingMessage = message) }
+                    }
+                }
+            }
         }
     }
 
@@ -276,7 +315,13 @@ class DesktopCurtainController : Closeable {
     }
 
     private fun stopRecording() {
-        synchronized(recordingLock) { recordingSession?.stop() }
+        synchronized(recordingLock) {
+            if (recordingStart != null) {
+                recordingStart = null
+                _state.update { it.copy(recordingStarting = false) }
+            }
+            recordingSession?.stop()
+        }
     }
 
     private fun refreshRecordingStatus() {
@@ -297,21 +342,23 @@ class DesktopCurtainController : Closeable {
         }
     }
 
-    private fun composeRecordingFrame(monitor: MonitorInfo, image: BufferedImage): BufferedImage? {
+    private fun isInstalledReadingPaintFresh(view: DesktopCurtainState, reader: DesktopReadingSession?): Boolean =
+        isReadingPaintFresh(displayed, view, reader != null && isCurrent(reader)) {
+            reader?.coordinator?.matchesLatest(it) == true
+        }
+
+    private fun composeRecordingFrame(monitor: MonitorInfo, image: BufferedImage): RecordingComposition {
         val compositor = OverlayCompositor(monitor.logicalBounds, image.width, image.height)
-        var layers: List<OverlayCompositor.Layer>? = null
-        SwingUtilities.invokeAndWait {
-            val view = _state.value
-            if (closed.get() || !view.isActive || view.snipMode || !view.excludeFromCaptureVerified ||
-                !monitor.sameCaptureAs(view.selectedMonitor)) return@invokeAndWait
-            val canvas = canvasWindow?.takeIf { it.isShowing && it.bounds == monitor.logicalBounds } ?: return@invokeAndWait
-            val handle = handleWindow?.takeIf { it.isShowing } ?: return@invokeAndWait
-            layers = listOfNotNull(
-                compositor.renderLayer(canvas.bounds, canvas::renderTo),
-                compositor.renderLayer(handle.bounds, handle::renderTo),
+        return compositor.composeOnEdt(image, eligible = { !closed.get() && _state.value.canRecordOn(monitor) },
+            fresh = { isInstalledReadingPaintFresh(_state.value, session) }) {
+            val canvas = canvasWindow?.takeIf { it.isShowing && it.bounds == monitor.logicalBounds }
+                ?: return@composeOnEdt null
+            val handle = handleWindow?.takeIf { it.isShowing } ?: return@composeOnEdt null
+            listOfNotNull(
+                renderLayer(canvas.bounds, canvas::renderTo),
+                renderLayer(handle.bounds, handle::renderTo),
             )
         }
-        return layers?.let { compositor.compose(image, it) }
     }
 
     /** Freeze before exposing the two overlay windows; resume only after BOTH are protected. */
@@ -549,13 +596,8 @@ class DesktopCurtainController : Closeable {
         if (canvasWindow == null) {
             canvasWindow = DesktopCurtainCanvasWindow(monitor).also { window ->
                 observeReadingPaint(window,{ displayed },{ installedView ?: _state.value.readingView() }) {
-                    val update = displayed
                     val reader = session
-                    val state = _state.value
-                    if (update != null && (update.scene.context != state.route().context ||
-                            !update.scene.anchor.frame.monitor.sameCaptureAs(state.selectedMonitor) ||
-                            (!state.snipMode && (reader == null || !isCurrent(reader) ||
-                                !reader.coordinator.matchesLatest(update.scene.anchor))))) {
+                    if (!isInstalledReadingPaintFresh(_state.value, reader)) {
                         reader?.coordinator?.deferDisplay()
                         clearOverlayBlocks()
                     }
@@ -652,7 +694,10 @@ class DesktopCurtainController : Closeable {
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         // The encoder drains independently of the sampler and never calls Swing.
-        val recording = synchronized(recordingLock) { recordingSession }
+        val recording = synchronized(recordingLock) {
+            recordingStart = null
+            recordingSession
+        }
         recording?.close()
         hotkeyManager.close()
         endSession()

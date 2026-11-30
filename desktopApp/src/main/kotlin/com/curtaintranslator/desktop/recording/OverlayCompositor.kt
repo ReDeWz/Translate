@@ -3,8 +3,15 @@ package com.curtaintranslator.desktop.recording
 import java.awt.Graphics2D
 import java.awt.Rectangle
 import java.awt.image.BufferedImage
+import javax.swing.SwingUtilities
 import kotlin.math.ceil
 import kotlin.math.floor
+
+internal sealed interface RecordingComposition {
+    data class Ready(val image: BufferedImage) : RecordingComposition
+    data object Stale : RecordingComposition
+    data object Unavailable : RecordingComposition
+}
 
 /** A layer is rendered in its own ARGB surface because the Swing painters clear their background. */
 internal class OverlayCompositor(
@@ -38,6 +45,32 @@ internal class OverlayCompositor(
             g.dispose()
         }
         return Layer(image, left, top)
+    }
+
+    /** Called by the sampler; no Swing window is repainted or observed as a live paint. */
+    fun composeOnEdt(
+        capture: BufferedImage,
+        eligible: () -> Boolean,
+        fresh: () -> Boolean,
+        render: OverlayCompositor.() -> List<Layer>?,
+    ): RecordingComposition {
+        var stale = false
+        var layers: List<Layer>? = null
+        SwingUtilities.invokeAndWait {
+            if (!eligible()) return@invokeAndWait
+            if (!fresh()) {
+                stale = true
+                return@invokeAndWait
+            }
+            val snapshot = render() ?: return@invokeAndWait
+            if (!eligible()) return@invokeAndWait
+            // The producer can publish a probe while Swing is rasterizing the snapshot.
+            if (!fresh()) stale = true
+            else layers = snapshot
+        }
+        if (stale) return RecordingComposition.Stale
+        val snapshot = layers ?: return RecordingComposition.Unavailable
+        return RecordingComposition.Ready(compose(capture, snapshot))
     }
 
     /** The caller owns the RGB capture; draw into it without a second monitor-sized RGB allocation. */

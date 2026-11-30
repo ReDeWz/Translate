@@ -99,12 +99,13 @@ class RecordingTest {
         assertEquals(2, result.framesWritten)
         assertEquals(1, result.framesDropped)
         val csv = Files.readAllLines(result.folder.resolve("frames.csv"))
-        assertEquals("index,epochMs,captureMs,composeMs,dropped", csv.first())
+        assertEquals("index,epochMs,captureMs,composeMs,dropped,skippedStale", csv.first())
         assertEquals(listOf("1", "2"), csv.drop(1).map { it.substringBefore(',') })
-        assertEquals("2,200,0,0,1", csv.last())
+        assertEquals("2,200,0,0,1,0", csv.last())
         val json = Files.readString(result.folder.resolve("session.json"))
         assertTrue(json.contains("\"framesDropped\": 1"))
         assertTrue(json.contains("\"framesWritten\": 2"))
+        assertTrue(json.contains("\"status\": \"stopped_by_user\""))
         // The metadata and files are ready for consumers after close() returns.
         Files.move(result.folder.resolve("frames.csv"), result.folder.resolve("closed.csv"))
     }
@@ -123,7 +124,8 @@ class RecordingTest {
             assertEquals(1, captured)
         }
         val folder = root.resolve("20261130-123456")
-        assertEquals("1,1999,0,0,0", Files.readAllLines(folder.resolve("frames.csv")).last())
+        assertEquals("1,1999,0,0,0,0", Files.readAllLines(folder.resolve("frames.csv")).last())
+        assertTrue(Files.readString(folder.resolve("session.json")).contains("\"status\": \"auto_stopped\""))
     }
 
     @Test
@@ -142,7 +144,7 @@ class RecordingTest {
             "\"startTime\": \"2026-11-30T12:34:56Z\"", "\"id\": \"display\\\"1\"",
             "\"x\": -40", "\"width\": 80", "\"scaleX\": 1.25", "\"sourceLanguage\": \"es\"",
             "\"targetLanguage\": \"en\"", "\"engine\": \"FAST_WEB\"", "\"direction\": \"ABOVE_TRANSLATED\"",
-            "\"fps\": 5", "\"maxSeconds\": 90",
+            "\"fps\": 5", "\"maxSeconds\": 90", "\"status\": \"completed\"",
         ).forEach { assertTrue(json.contains(it), it) }
     }
 
@@ -199,7 +201,7 @@ class RecordingTest {
         root = root,
         metadata = RecordingMetadata("display\"1", Rectangle(-40, 0, 80, 60), 1.25, 1.25, "es", "en", "FAST_WEB", "ABOVE_TRANSLATED"),
         capture = capture,
-        compose = { it },
+        compose = { RecordingComposition.Ready(it) },
         queueCapacity = capacity,
         maxSeconds = maxSeconds,
         monotonicNanos = clock,

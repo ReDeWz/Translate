@@ -5,9 +5,13 @@ import java.awt.Rectangle
 import java.awt.image.BufferedImage
 import java.io.Closeable
 import java.io.IOException
+import java.io.RandomAccessFile
+import java.nio.channels.FileChannel
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -35,14 +39,30 @@ internal data class RecordingMetadata(
     val direction: String,
 )
 
-internal data class RecordingResult(val folder: Path, val framesWritten: Int, val framesDropped: Int, val failed: Boolean)
+internal enum class RecordingStatus(val value: String) {
+    COMPLETED("completed"),
+    AUTO_STOPPED("auto_stopped"),
+    STOPPED_BY_USER("stopped_by_user"),
+    CAPTURE_FAILED("capture_failed"),
+    WRITE_FAILED("write_failed"),
+}
+
+internal data class RecordingResult(
+    val folder: Path,
+    val framesWritten: Int,
+    val framesDropped: Int,
+    val skippedStale: Int,
+    val status: RecordingStatus,
+) {
+    val failed: Boolean get() = status == RecordingStatus.CAPTURE_FAILED || status == RecordingStatus.WRITE_FAILED
+}
 
 /** One producer and one encoder. stop() only closes admission; close() waits for files to be finalized. */
 internal class RecordingSession(
     root: Path,
     private val metadata: RecordingMetadata,
     private val capture: () -> BufferedImage,
-    private val compose: (BufferedImage) -> BufferedImage?,
+    private val compose: (BufferedImage) -> RecordingComposition,
     private val fps: Int = 5,
     private val maxSeconds: Int = 90,
     queueCapacity: Int = 8,
@@ -52,20 +72,22 @@ internal class RecordingSession(
     freeBytes: (Path) -> Long = { Files.getFileStore(it).usableSpace },
     private val encode: (BufferedImage, Path) -> Unit = ::encodeRecordingJpeg,
     private val logEvent: (String) -> Unit = { ReadingLog.event(it) },
+    private val flushCsv: (FileChannel) -> Unit = { it.force(false) },
+    private val writeSummary: (Path, String) -> Unit = { file, json -> Files.writeString(file, json) },
 ) : Closeable {
     private data class Frame(val image: BufferedImage, val epochMs: Long, val captureMs: Long, val composeMs: Long)
 
     private val gate = Any()
     private val pending = ArrayBlockingQueue<Frame>(queueCapacity)
     private val dropped = AtomicInteger()
+    private val skippedStale = AtomicInteger()
     private val folder: Path
-    private val startedNs: Long
-    private val encoder: Thread
+    @Volatile private var startedNs: Long
+    private var encoder: Thread? = null
     private var sampler: ScheduledThreadPoolExecutor? = null
-    @Volatile private var captureFailed = false
+    @Volatile private var stopStatus: RecordingStatus? = null
 
-    @Volatile var isRecording: Boolean = true
-        private set
+    val isRecording: Boolean get() = stopStatus == null
     @Volatile var result: RecordingResult? = null
         private set
 
@@ -81,16 +103,29 @@ internal class RecordingSession(
         val timestamp = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss", Locale.ROOT).withZone(zone).format(startTime)
         folder = createSessionFolder(root, timestamp)
         startedNs = monotonicNanos()
-        runCatching { logEvent("event=recording phase=start framesWritten=0 framesDropped=0") }
-        encoder = Thread(::encodeFrames, "curtain-recording-encoder").apply {
-            isDaemon = true
-            start()
+    }
+
+    /** Rejected reservations normally have no encoder or files. Also clean up a failed activation. */
+    fun discardRejected() {
+        if (synchronized(gate) { encoder == null }) {
+            runCatching { Files.deleteIfExists(folder) }
+        } else {
+            stopWith(RecordingStatus.WRITE_FAILED)
+            close()
         }
+    }
+
+    private fun startEncoderLocked(): Thread = encoder ?: Thread(::encodeFrames, "curtain-recording-encoder").also {
+        it.isDaemon = true
+        it.start()
+        encoder = it
     }
 
     /** Production sampling; tests can drive the same single-producer path with sample(). */
     fun startSampling() = synchronized<Unit>(gate) {
         if (!isRecording || sampler != null) return@synchronized
+        if (encoder == null) startedNs = monotonicNanos()
+        startEncoderLocked()
         sampler = ScheduledThreadPoolExecutor(1, ThreadFactory { task ->
             Thread(task, "curtain-recording-sampler").apply { isDaemon = true }
         }).apply {
@@ -116,45 +151,53 @@ internal class RecordingSession(
     }
 
     fun sample() {
-        if (!isRecording) return
+        synchronized<Unit>(gate) {
+            if (!isRecording) return
+            startEncoderLocked()
+        }
         val before = monotonicNanos()
         if (expired(before)) {
-            stop()
+            stopWith(RecordingStatus.AUTO_STOPPED)
             return
         }
         try {
             val raw = capture()
             val captured = monotonicNanos()
             if (!isRecording) return
-            val composed = compose(raw) ?: return
+            val composition = compose(raw)
             val finished = monotonicNanos()
             synchronized<Unit>(gate) {
                 if (!isRecording) return
                 if (expired(finished)) {
-                    stop()
-                } else if (!pending.offer(Frame(composed, elapsedMillis(before),
-                        (captured - before) / 1_000_000, (finished - captured) / 1_000_000))) {
-                    dropped.incrementAndGet()
+                    stopWith(RecordingStatus.AUTO_STOPPED)
+                    return
                 }
+                when (composition) {
+                    RecordingComposition.Stale -> { skippedStale.incrementAndGet() }
+                    RecordingComposition.Unavailable -> Unit
+                    is RecordingComposition.Ready -> {
+                        val frame = Frame(composition.image, elapsedMillis(before),
+                            (captured - before) / 1_000_000, (finished - captured) / 1_000_000)
+                        if (!pending.offer(frame)) dropped.incrementAndGet()
+                    }
+                }
+                Unit
             }
         } catch (_: Exception) {
-            synchronized<Unit>(gate) {
-                if (isRecording) {
-                    captureFailed = true
-                    stop()
-                }
-            }
+            stopWith(RecordingStatus.CAPTURE_FAILED)
         }
     }
 
     // The UI can enforce the cutoff even while a native capture is still in flight.
     fun stopIfExpired() {
-        if (isRecording && expired(monotonicNanos())) stop()
+        if (isRecording && expired(monotonicNanos())) stopWith(RecordingStatus.AUTO_STOPPED)
     }
 
-    fun stop() {
+    fun stop() = stopWith(RecordingStatus.STOPPED_BY_USER)
+
+    private fun stopWith(status: RecordingStatus) {
         synchronized<Unit>(gate) {
-            isRecording = false
+            if (isRecording || status == RecordingStatus.WRITE_FAILED) stopStatus = status
             // Do not wait for a capture or its EDT snapshot: stop() is also called on the EDT.
             sampler?.shutdown()
             sampler = null
@@ -162,8 +205,11 @@ internal class RecordingSession(
     }
 
     override fun close() {
-        stop()
-        encoder.join()
+        val worker = synchronized(gate) {
+            stopWith(RecordingStatus.COMPLETED)
+            startEncoderLocked()
+        }
+        worker.join()
     }
 
     private fun elapsedMillis(now: Long): Long = (now - startedNs) / 1_000_000
@@ -171,39 +217,79 @@ internal class RecordingSession(
 
     private fun encodeFrames() {
         var written = 0
-        var failed = false
+        runCatching { logEvent("event=recording phase=start framesWritten=0 framesDropped=0 skippedStale=0") }
         try {
-            Files.newBufferedWriter(folder.resolve("frames.csv")).use { csv ->
-                csv.appendLine("index,epochMs,captureMs,composeMs,dropped")
+            RandomAccessFile(folder.resolve("frames.csv").toFile(), "rw").use { csv ->
+                csv.appendFlushed("index,epochMs,captureMs,composeMs,dropped,skippedStale")
+                var lastReportedStale = 0
                 while (isRecording || pending.isNotEmpty()) {
                     val frame = pending.poll(100, TimeUnit.MILLISECONDS) ?: continue
                     val index = written + 1
                     val file = folder.resolve(String.format(Locale.ROOT, "frame-%06d.jpg", index))
+                    val stale = skippedStale.get()
                     try {
                         encode(frame.image, file)
+                        csv.appendFlushed("$index,${frame.epochMs},${frame.captureMs},${frame.composeMs},${dropped.get()},$stale")
                     } catch (e: Exception) {
                         runCatching { Files.deleteIfExists(file) }
                         throw e
                     }
                     written = index
-                    csv.appendLine("$index,${frame.epochMs},${frame.captureMs},${frame.composeMs},${dropped.get()}")
+                    lastReportedStale = stale
                 }
+                // A trailing skip has no JPEG or timing row. Preserve its total without inventing a frame.
+                val stale = skippedStale.get()
+                if (stale != lastReportedStale) csv.appendFlushed(",,,,${dropped.get()},$stale")
             }
         } catch (_: Exception) {
-            failed = true
+            stopWith(RecordingStatus.WRITE_FAILED)
         } finally {
-            stop()
+            stopWith(RecordingStatus.COMPLETED)
             pending.clear()
             val droppedCount = dropped.get()
-            val summaryWritten = runCatching {
-                Files.writeString(folder.resolve("session.json"), sessionJson(written, droppedCount))
-            }.isSuccess
-            runCatching { logEvent("event=recording phase=stop framesWritten=$written framesDropped=$droppedCount") }
-            result = RecordingResult(folder, written, droppedCount, failed || captureFailed || !summaryWritten)
+            val staleCount = skippedStale.get()
+            var status = checkNotNull(stopStatus)
+            try {
+                publishSummary(sessionJson(written, droppedCount, staleCount, status))
+            } catch (_: Exception) {
+                status = RecordingStatus.WRITE_FAILED
+                // A transient failure may allow a complete error summary; never publish partial JSON.
+                runCatching { publishSummary(sessionJson(written, droppedCount, staleCount, status)) }
+            }
+            runCatching {
+                logEvent("event=recording phase=stop framesWritten=$written framesDropped=$droppedCount skippedStale=$staleCount")
+            }
+            result = RecordingResult(folder, written, droppedCount, staleCount, status)
         }
     }
 
-    private fun sessionJson(written: Int, droppedCount: Int) = with(metadata) {
+    private fun RandomAccessFile.appendFlushed(row: String) {
+        val offset = filePointer
+        try {
+            write((row + "\n").toByteArray(Charsets.UTF_8))
+            flushCsv(channel)
+        } catch (e: Exception) {
+            runCatching { setLength(offset) }
+            throw e
+        }
+    }
+
+    private fun publishSummary(json: String) {
+        val target = folder.resolve("session.json")
+        val temp = Files.createTempFile(folder, "session-", ".tmp")
+        try {
+            writeSummary(temp, json)
+            try {
+                Files.move(temp, target, StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING)
+            }
+        } finally {
+            runCatching { Files.deleteIfExists(temp) }
+        }
+    }
+
+    private fun sessionJson(written: Int, droppedCount: Int, staleCount: Int, status: RecordingStatus) = with(metadata) {
         """
         {
           "startTime": ${jsonString(startTime.toString())},
@@ -220,7 +306,9 @@ internal class RecordingSession(
           "fps": $fps,
           "maxSeconds": $maxSeconds,
           "framesWritten": $written,
-          "framesDropped": $droppedCount
+          "framesDropped": $droppedCount,
+          "skippedStale": $staleCount,
+          "status": ${jsonString(status.value)}
         }
         """.trimIndent() + "\n"
     }
