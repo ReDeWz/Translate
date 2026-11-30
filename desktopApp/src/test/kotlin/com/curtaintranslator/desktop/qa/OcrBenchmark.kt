@@ -1,11 +1,76 @@
 package com.curtaintranslator.desktop.qa
 
 import com.curtaintranslator.desktop.capture.*
+import com.curtaintranslator.desktop.win32.Win32OverlayBridge
+import kotlinx.coroutines.runBlocking
 import java.awt.Color
 import java.awt.Font
+import java.awt.RenderingHints
 import java.awt.image.BufferedImage
 import java.io.File
+import java.util.Locale
 import javax.imageio.ImageIO
+import kotlin.math.ceil
+import kotlin.test.Test
+import kotlin.test.assertEquals
+
+class OcrBenchmarkPercentileTest {
+    @Test
+    fun usesNearestRankForP50AndP95WithUnsortedSamples() {
+        val samples = (20 downTo 1).map(Int::toDouble)
+        assertEquals(10.0, nearestRank(samples, 0.50))
+        assertEquals(19.0, nearestRank(samples, 0.95))
+    }
+}
+
+/** Opt in with CURTAIN_OCR_BENCH=1 and run this test with Gradle --info to see stdout. */
+class OcrBenchmark {
+    @Test
+    fun reportSynthetic1440pStagePercentiles() = runBlocking {
+        if (System.getenv("CURTAIN_OCR_BENCH") != "1" || !Win32OverlayBridge.isWindows()) return@runBlocking
+        val image = BufferedImage(2560, 1440, BufferedImage.TYPE_INT_RGB)
+        val g = image.createGraphics()
+        try {
+            g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON)
+            g.color = Color.WHITE
+            g.fillRect(0, 0, image.width, image.height)
+            g.color = Color(22, 35, 54)
+            g.font = Font("Segoe UI", Font.PLAIN, 24)
+            for (y in 76 until image.height - 40 step 44) {
+                for (x in listOf(64, 896, 1728)) {
+                    g.drawString("The reading curtain follows the text on this page.", x, y)
+                }
+            }
+        } finally { g.dispose() }
+        val frame = ocrFixtureFrame(image)
+        val samples = linkedMapOf<String, MutableList<Double>>()
+        WindowsOcrEngine().use { engine ->
+            repeat(5) { engine.recognizeFrame(frame, "en") }
+            repeat(30) {
+                val start = System.nanoTime()
+                val (result, timing) = engine.recognizeFrameMeasured(frame, "en")
+                val total = (System.nanoTime() - start) / 1_000_000.0
+                check(result.blocks.isNotEmpty()) { "Synthetic OCR frame returned no words" }
+                for ((stage, ms) in listOf(
+                    "pack" to timing.packMs,
+                    "receive" to timing.receiveMs,
+                    "convert" to timing.convertMs,
+                    "scale" to timing.scaleMs,
+                    "recognize" to timing.recognizeMs,
+                    "total" to total,
+                )) samples.getOrPut(stage) { ArrayList() }.add(ms)
+            }
+            println("ocr_bench format=BGRA8 width=2560 height=1440 active=${engine.activeLanguage} network=off")
+        }
+        for ((stage, values) in samples) {
+            println(String.format(Locale.ROOT, "ocr_bench stage=%s n=%d p50Ms=%.3f p95Ms=%.3f",
+                stage, values.size, nearestRank(values, 0.50), nearestRank(values, 0.95)))
+        }
+    }
+}
+
+private fun nearestRank(values: List<Double>, percentile: Double): Double =
+    values.sorted()[ceil(values.size * percentile).toInt() - 1]
 
 /** Reference: same pixels and warm native worker; no network or rendered/recognized text in the log. */
 internal suspend fun benchmarkOcr(lang: String, page: File, other: File) {

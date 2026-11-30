@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using Windows.Foundation;
@@ -18,8 +19,11 @@ using Windows.Storage.Streams;
 /// </summary>
 public static class WinOcrHelper
 {
+    private const int ProtocolVersion = 3;
+    private const int MaxFrameBytes = 134217728;
     private static OcrEngine _engine;
 
+    [MTAThread]
     public static int Main(string[] args)
     {
         Console.InputEncoding = new UTF8Encoding(false);
@@ -36,7 +40,7 @@ public static class WinOcrHelper
 
             // Emit ready handshake with available OCR languages
             var sb = new StringBuilder(256);
-            sb.Append("{\"ready\":true,\"protocol\":2,\"active\":\"");
+            sb.Append("{\"ready\":true,\"protocol\":").Append(ProtocolVersion).Append(",\"active\":\"");
             AppendJsonEscaped(sb, _engine.RecognizerLanguage.LanguageTag);
             sb.Append("\",\"languages\":[");
             var langs = OcrEngine.AvailableRecognizerLanguages;
@@ -60,6 +64,7 @@ public static class WinOcrHelper
 
             // One buffered stream owns both UTF-8 command lines and their exact binary payloads.
             var input = new BufferedStream(Console.OpenStandardInput(), 65536);
+            byte[] payload = new byte[0];
             string line;
             while ((line = ReadCommand(input)) != null)
             {
@@ -76,16 +81,25 @@ public static class WinOcrHelper
 
                 if (cmd.StartsWith("FRAME:", StringComparison.Ordinal))
                 {
-                    int count = int.Parse(cmd.Substring(6), CultureInfo.InvariantCulture);
-                    if (count < 54 || count > 134217728) throw new InvalidDataException("Invalid frame size");
-                    var bytes = new byte[count];
+                    var receive = Stopwatch.StartNew();
+                    // FRAME:<count>:<width>:<height>:<stride>:BGRA8; tightly packed, opaque, top-down.
+                    string[] header = cmd.Split(':');
+                    if (header.Length != 6 || header[5] != "BGRA8") throw new InvalidDataException("Invalid frame header");
+                    int count = int.Parse(header[1], CultureInfo.InvariantCulture);
+                    int width = int.Parse(header[2], CultureInfo.InvariantCulture);
+                    int height = int.Parse(header[3], CultureInfo.InvariantCulture);
+                    int stride = int.Parse(header[4], CultureInfo.InvariantCulture);
+                    if (count < 4 || count > MaxFrameBytes || width <= 0 || height <= 0 ||
+                        stride != width * 4L || count != (long)stride * height)
+                        throw new InvalidDataException("Invalid frame dimensions or size");
+                    if (payload.Length != count) payload = new byte[count];
                     for (int pos = 0; pos < count;)
                     {
-                        int read = input.Read(bytes, pos, count - pos);
+                        int read = input.Read(payload, pos, count - pos);
                         if (read == 0) throw new EndOfStreamException();
                         pos += read;
                     }
-                    WriteLine(ProcessImage(bytes));
+                    WriteLine(ProcessFrame(payload, count, width, height, stride, receive.Elapsed.TotalMilliseconds));
                     continue;
                 }
                 string result = ProcessFile(cmd);
@@ -95,7 +109,7 @@ public static class WinOcrHelper
         }
         catch (Exception ex)
         {
-            WriteLine("{\"ok\":false,\"error\":\"" + EscapeJson(ex.Message) + "\"}");
+            WriteLine(ErrorResponse(ex));
             return 1;
         }
     }
@@ -150,7 +164,7 @@ public static class WinOcrHelper
         }
         catch (Exception ex)
         {
-            return "{\"ok\":false,\"error\":\"" + EscapeJson(ex.Message) + "\"}";
+            return ErrorResponse(ex);
         }
     }
 
@@ -205,6 +219,7 @@ public static class WinOcrHelper
     private static string ProcessImage(byte[] bytes)
     {
         var sw = Stopwatch.StartNew();
+        var timings = new StageTimings();
         try
         {
             using (var stream = new InMemoryRandomAccessStream())
@@ -217,29 +232,20 @@ public static class WinOcrHelper
                 }
                 stream.Seek(0);
                 BitmapDecoder decoder = AwaitWinRt(BitmapDecoder.CreateAsync(stream));
-                uint origW = decoder.PixelWidth;
-                uint origH = decoder.PixelHeight;
-                uint maxDim = OcrEngine.MaxImageDimension;
-
-                // Smart WIC cubic upscaling boosts Windows.Media.Ocr recall dramatically on 10-14px desktop UI fonts
-                double desiredScale = (origW <= 1400) ? 2.0 : 1.5;
-                double maxAllowedScale = Math.Min(
-                    (double)(maxDim > 8 ? maxDim - 8 : maxDim) / Math.Max(1u, origW),
-                    (double)(maxDim > 8 ? maxDim - 8 : maxDim) / Math.Max(1u, origH));
-                double scale = Math.Min(desiredScale, maxAllowedScale);
-
+                int origW = (int)decoder.PixelWidth;
+                int origH = (int)decoder.PixelHeight;
+                int scaledW, scaledH;
+                SelectSize(origW, origH, out scaledW, out scaledH);
+                bool scale = scaledW != origW || scaledH != origH;
                 SoftwareBitmap bitmap;
-                double invScaleX = 1.0;
-                double invScaleY = 1.0;
+                var stage = Stopwatch.StartNew();
 
-                if (scale > 1.08 || scale < 0.999)
+                if (scale)
                 {
-                    uint scaledW = (uint)Math.Max(1, Math.Round(origW * scale));
-                    uint scaledH = (uint)Math.Max(1, Math.Round(origH * scale));
                     var transform = new BitmapTransform
                     {
-                        ScaledWidth = scaledW,
-                        ScaledHeight = scaledH,
+                        ScaledWidth = (uint)scaledW,
+                        ScaledHeight = (uint)scaledH,
                         InterpolationMode = BitmapInterpolationMode.Cubic,
                     };
                     bitmap = AwaitWinRt(decoder.GetSoftwareBitmapAsync(
@@ -248,8 +254,6 @@ public static class WinOcrHelper
                         transform,
                         ExifOrientationMode.IgnoreExifOrientation,
                         ColorManagementMode.DoNotColorManage));
-                    invScaleX = (double)origW / scaledW;
-                    invScaleY = (double)origH / scaledH;
                 }
                 else
                 {
@@ -260,23 +264,181 @@ public static class WinOcrHelper
 
                 using (bitmap)
                 {
-                    OcrResult ocr = AwaitWinRt(_engine.RecognizeAsync(bitmap));
-                    sw.Stop();
-                    return SerializeResult(ocr, (int)origW, (int)origH, sw.ElapsedMilliseconds, invScaleX, invScaleY);
+                    timings.Scale = scale ? stage.Elapsed.TotalMilliseconds : 0;
+                    timings.Convert = sw.Elapsed.TotalMilliseconds - timings.Scale;
+                    return Recognize(bitmap, origW, origH, sw, timings);
                 }
             }
         }
         catch (Exception ex)
         {
-            return "{\"ok\":false,\"error\":\"" + EscapeJson(ex.Message) + "\"}";
+            return ErrorResponse(ex);
         }
     }
 
-    private static string SerializeResult(OcrResult ocr, int width, int height, long elapsedMs, double invScaleX, double invScaleY)
+    private static void SelectSize(int width, int height, out int scaledW, out int scaledH)
+    {
+        uint maxDim = OcrEngine.MaxImageDimension;
+        double limit = maxDim > 8 ? maxDim - 8 : maxDim;
+        double scale = Math.Min(width <= 1400 ? 2.0 : 1.5, Math.Min(limit / width, limit / height));
+        bool resize = scale > 1.08 || scale < 0.999;
+        scaledW = resize ? (int)Math.Max(1, Math.Round(width * scale)) : width;
+        scaledH = resize ? (int)Math.Max(1, Math.Round(height * scale)) : height;
+    }
+
+    private static string ProcessFrame(byte[] pixels, int count, int width, int height, int stride, double receiveMs)
+    {
+        var sw = Stopwatch.StartNew();
+        var timings = new StageTimings { Receive = receiveMs };
+        try
+        {
+            int scaledW, scaledH;
+            SelectSize(width, height, out scaledW, out scaledH);
+            using (var bitmap = new SoftwareBitmap(BitmapPixelFormat.Bgra8, scaledW, scaledH, BitmapAlphaMode.Premultiplied))
+            {
+                if (scaledW == width && scaledH == height)
+                {
+                    CopyPixels(bitmap, pixels);
+                    timings.Convert = sw.Elapsed.TotalMilliseconds;
+                }
+                else
+                {
+                    int scaledStride = checked(scaledW * 4);
+                    int scaledCount = checked(scaledStride * scaledH);
+                    if (_scaledPixels.Length != scaledCount) _scaledPixels = new byte[scaledCount];
+                    var destination = GCHandle.Alloc(_scaledPixels, GCHandleType.Pinned);
+                    try
+                    {
+                        ScaleFrame(pixels, count, width, height, stride, scaledW, scaledH,
+                            destination.AddrOfPinnedObject(), (uint)scaledStride, (uint)scaledCount, sw, ref timings);
+                    }
+                    finally { destination.Free(); }
+                    var copy = Stopwatch.StartNew();
+                    CopyPixels(bitmap, _scaledPixels);
+                    timings.Convert += copy.Elapsed.TotalMilliseconds;
+                }
+                return Recognize(bitmap, width, height, sw, timings);
+            }
+        }
+        catch (Exception ex)
+        {
+            return ErrorResponse(ex);
+        }
+    }
+
+    private static IWicFactory _wic;
+    private static byte[] _scaledPixels = new byte[0];
+
+    private static string ErrorResponse(Exception ex)
+    {
+        return "{\"ok\":false,\"errorType\":\"" + EscapeJson(ex.GetType().Name) +
+            "\",\"error\":\"" + EscapeJson(ex.Message) + "\"}";
+    }
+
+    private static void CopyPixels(SoftwareBitmap bitmap, byte[] pixels)
+    {
+        using (var writer = new DataWriter())
+        {
+            writer.WriteBytes(pixels);
+            bitmap.CopyFromBuffer(writer.DetachBuffer());
+        }
+    }
+
+    // Use the WIC cubic scaler directly, preserving the BMP decoder's kernel without encoding
+    // the frame or building a WinRT stream. CopyFromBuffer fills the OCR bitmap from a reusable buffer.
+    private static void ScaleFrame(byte[] pixels, int count, int width, int height, int stride,
+        int scaledW, int scaledH, IntPtr destination, uint destStride, uint capacity, Stopwatch sw, ref StageTimings timings)
+    {
+        if (_wic == null)
+            _wic = (IWicFactory)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("cacaf262-9370-4615-a13b-9f5539da4c0a")));
+        var format = new Guid("6fddc324-4e03-4bfe-b185-3d77768dc910"); // 32bpp PBGRA (opaque BGRA)
+        var pin = GCHandle.Alloc(pixels, GCHandleType.Pinned);
+        IWicBitmap source = null;
+        IWicScaler scaler = null;
+        try
+        {
+            _wic.CreateBitmapFromMemory((uint)width, (uint)height, ref format, (uint)stride, (uint)count,
+                pin.AddrOfPinnedObject(), out source);
+            timings.Convert = sw.Elapsed.TotalMilliseconds;
+            _wic.CreateBitmapScaler(out scaler);
+            scaler.Initialize((IWicBitmapSource)source, (uint)scaledW, (uint)scaledH, 2); // WICBitmapInterpolationModeCubic
+            scaler.CopyPixels(IntPtr.Zero, destStride, capacity, destination);
+            timings.Scale = sw.Elapsed.TotalMilliseconds - timings.Convert;
+        }
+        finally
+        {
+            if (scaler != null) Marshal.ReleaseComObject(scaler);
+            if (source != null) Marshal.ReleaseComObject(source);
+            pin.Free();
+        }
+    }
+
+    // Unused vtable entries are placeholders. The used entries retain their native signatures.
+    [ComImport, Guid("ec5ec8a9-c395-4314-9c77-54d7a935ff70"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IWicFactory
+    {
+        void CreateDecoderFromFilename();
+        void CreateDecoderFromStream();
+        void CreateDecoderFromFileHandle();
+        void CreateComponentInfo();
+        void CreateDecoder();
+        void CreateEncoder();
+        void CreatePalette();
+        void CreateFormatConverter();
+        void CreateBitmapScaler(out IWicScaler scaler);
+        void CreateBitmapClipper();
+        void CreateBitmapFlipRotator();
+        void CreateStream();
+        void CreateColorContext();
+        void CreateColorTransformer();
+        void CreateBitmap();
+        void CreateBitmapFromSource();
+        void CreateBitmapFromSourceRect();
+        void CreateBitmapFromMemory(uint width, uint height, ref Guid format, uint stride, uint bytes, IntPtr data,
+            out IWicBitmap bitmap);
+    }
+
+    [ComImport, Guid("00000121-a8f2-4877-ba0a-fd2b6645fb94"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IWicBitmap { }
+
+    [ComImport, Guid("00000120-a8f2-4877-ba0a-fd2b6645fb94"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IWicBitmapSource { }
+
+    [ComImport, Guid("00000302-a8f2-4877-ba0a-fd2b6645fb94"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IWicScaler
+    {
+        void GetSize();
+        void GetPixelFormat();
+        void GetResolution();
+        void CopyPalette();
+        void CopyPixels(IntPtr rect, uint stride, uint bytes, IntPtr data);
+        void Initialize(IWicBitmapSource source, uint width, uint height, int interpolation);
+    }
+
+    private struct StageTimings
+    {
+        public double Receive, Convert, Scale, Recognize;
+    }
+
+    private static string Recognize(SoftwareBitmap bitmap, int width, int height, Stopwatch sw, StageTimings timings)
+    {
+        var stage = Stopwatch.StartNew();
+        OcrResult ocr = AwaitWinRt(_engine.RecognizeAsync(bitmap));
+        timings.Recognize = stage.Elapsed.TotalMilliseconds;
+        return SerializeResult(ocr, width, height, sw.ElapsedMilliseconds, timings,
+            (double)width / bitmap.PixelWidth, (double)height / bitmap.PixelHeight);
+    }
+
+    private static string SerializeResult(OcrResult ocr, int width, int height, long elapsedMs, StageTimings timings,
+        double invScaleX, double invScaleY)
     {
         var sb = new StringBuilder(4096);
         sb.Append("{\"ok\":true,\"ms\":");
         sb.Append(elapsedMs);
+        sb.Append(",\"receiveMs\":").Append(timings.Receive.ToString("F3", CultureInfo.InvariantCulture));
+        sb.Append(",\"convertMs\":").Append(timings.Convert.ToString("F3", CultureInfo.InvariantCulture));
+        sb.Append(",\"scaleMs\":").Append(timings.Scale.ToString("F3", CultureInfo.InvariantCulture));
+        sb.Append(",\"recognizeMs\":").Append(timings.Recognize.ToString("F3", CultureInfo.InvariantCulture));
         sb.Append(",\"w\":");
         sb.Append(width);
         sb.Append(",\"h\":");

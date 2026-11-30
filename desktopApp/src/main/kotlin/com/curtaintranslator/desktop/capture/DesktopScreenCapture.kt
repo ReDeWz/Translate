@@ -1,8 +1,6 @@
 package com.curtaintranslator.desktop.capture
 
 import com.curtaintranslator.shared.color.PixelStyleSampler
-import com.curtaintranslator.shared.color.SampledStyle
-import com.curtaintranslator.shared.model.BoundingBox
 import java.awt.Graphics2D
 import java.awt.Image
 import java.awt.Robot
@@ -10,6 +8,7 @@ import java.awt.image.BufferedImage
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.OutputStream
 
 data class CapturedFrame(
     val image: BufferedImage,
@@ -42,29 +41,6 @@ class DesktopScreenCapture {
             captureToLogicalX = sx,
             captureToLogicalY = sy,
         )
-    }
-
-    fun sampleStyle(
-        frame: CapturedFrame,
-        logicalBox: BoundingBox,
-        averageLineHeightLogicalPx: Float,
-    ): SampledStyle {
-        val img = frame.image
-        val invX = if (frame.captureToLogicalX > 0f) 1f / frame.captureToLogicalX else 1f
-        val invY = if (frame.captureToLogicalY > 0f) 1f / frame.captureToLogicalY else 1f
-        val captureBox = BoundingBox(
-            left = logicalBox.left * invX,
-            top = logicalBox.top * invY,
-            right = logicalBox.right * invX,
-            bottom = logicalBox.bottom * invY,
-        )
-        return PixelStyleSampler.sampleStyle(
-            width = img.width,
-            height = img.height,
-            box = captureBox,
-            averageLineHeightPx = averageLineHeightLogicalPx * invY,
-            scaleFactor = invY,
-        ) { x, y -> img.getRGB(x, y) }
     }
 
     fun computeScreenSignature(frame: CapturedFrame): IntArray {
@@ -130,8 +106,8 @@ class DesktopScreenCapture {
             return size.toInt()
         }
 
-        /** Same top-down BMP as file replay, but never close the persistent worker's stdin. */
-        internal fun writeFastBmp(image: BufferedImage, out: java.io.OutputStream) {
+        /** Legacy file replay and geometry reference; the live bridge uses a raw frame. */
+        internal fun writeFastBmp(image: BufferedImage, out: OutputStream) {
             val width = image.width
             val height = image.height
             val rowStride = (width * 3 + 3) and 3.inv()
@@ -180,5 +156,43 @@ class DesktopScreenCapture {
             buf[offset + 2] = ((value ushr 16) and 0xFF).toByte()
             buf[offset + 3] = ((value ushr 24) and 0xFF).toByte()
         }
+    }
+}
+
+/** Owned by one serial OCR worker; only the current frame's bytes are sent. */
+internal class OcrFrameBuffer {
+    private var pixels = ByteArray(0)
+    private var row = IntArray(0)
+    private var count = 0
+
+    fun pack(image: BufferedImage): String {
+        val width = image.width
+        val height = image.height
+        val stride = width * 4L
+        val size = stride * height
+        require(stride <= MAX_BYTES && size in 4..MAX_BYTES) { "Frame is too large for Windows OCR" }
+        count = size.toInt()
+        if (pixels.size < count) pixels = ByteArray(count)
+        val packed = IncrementalOcr.packed(image)
+        if (packed == null && row.size < width) row = IntArray(width)
+        var offset = 0
+        for (y in 0 until height) {
+            val rgb = packed ?: image.getRGB(0, y, width, 1, row, 0, width)
+            val start = if (packed == null) 0 else y * width
+            for (x in start until start + width) {
+                val pixel = rgb[x]
+                pixels[offset++] = pixel.toByte()
+                pixels[offset++] = (pixel ushr 8).toByte()
+                pixels[offset++] = (pixel ushr 16).toByte()
+                pixels[offset++] = -1 // The BMP path also discarded source alpha.
+            }
+        }
+        return "FRAME:$count:$width:$height:$stride:BGRA8"
+    }
+
+    fun writeTo(output: OutputStream) = output.write(pixels, 0, count)
+
+    private companion object {
+        const val MAX_BYTES = 134217728L
     }
 }

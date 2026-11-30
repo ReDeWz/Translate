@@ -2,6 +2,7 @@ package com.curtaintranslator.desktop.win32
 
 import com.curtaintranslator.desktop.capture.DesktopScreenCapture
 import com.curtaintranslator.desktop.capture.WindowsOcrEngine
+import com.curtaintranslator.desktop.capture.ocrFixtureFrame
 import com.curtaintranslator.shared.color.PixelStyleSampler
 import kotlinx.coroutines.runBlocking
 import java.awt.Color
@@ -25,7 +26,8 @@ class DesktopPipelineIntegrationTest {
         WindowsOcrEngine().use { engine ->
             repeat(8) { i ->
                 val word = if (i % 2 == 0) "Morning" else "Evening"
-                val image = BufferedImage(520, 130, BufferedImage.TYPE_INT_RGB)
+                val image = if (i % 2 == 0) BufferedImage(520, 130, BufferedImage.TYPE_INT_RGB)
+                    else BufferedImage(401, 111, BufferedImage.TYPE_INT_RGB)
                 val g = image.createGraphics()
                 try {
                     g.color = Color.WHITE; g.fillRect(0, 0, image.width, image.height)
@@ -33,8 +35,44 @@ class DesktopPipelineIntegrationTest {
                     g.drawString("$word reading", 20, 70)
                 } finally { g.dispose() }
                 val frame = com.curtaintranslator.desktop.capture.CapturedFrame(image, monitor, 1f, 1f)
-                assertTrue(engine.recognizeFrame(frame, "en").blocks.any { word in it.text })
+                val text = engine.recognizeFrame(frame, "en").blocks.joinToString(" ") { it.text }
+                assertTrue(word in text)
+                assertTrue((if (i % 2 == 0) "Evening" else "Morning") !in text)
             }
+        }
+    }
+
+    @Test
+    fun rawFramesMatchBmpWordMultiplicityAndAllCoordinates() = runBlocking {
+        if (!Win32OverlayBridge.isWindows()) return@runBlocking
+        val bmp = File.createTempFile("curtain-ocr-reference-", ".bmp")
+        try {
+            WindowsOcrEngine().use { engine ->
+                for ((width, height) in listOf(2560 to 1440, 519 to 171, 1400 to 270, 1401 to 271, 3200 to 1800, 4088 to 400, 9992 to 120)) {
+                    val image = BufferedImage(width, height, BufferedImage.TYPE_INT_RGB)
+                    val g = image.createGraphics()
+                    try {
+                        g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON)
+                        g.color = Color(240, 244, 252)
+                        g.fillRect(0, 0, width, height)
+                        g.font = Font("Segoe UI", Font.PLAIN, 34)
+                        g.color = Color(23, 32, 53)
+                        g.drawString("Reader Reader", 21, 66)
+                        g.color = Color(20, 73, 160)
+                        g.drawString("Another line", width / 2 - 84, height - 22)
+                    } finally { g.dispose() }
+                    val frame = ocrFixtureFrame(image, scaleX = 0.8f, scaleY = 0.75f)
+                    DesktopScreenCapture.writeFastBmp(image, bmp)
+                    val reference = engine.recognizeFile(bmp, frame.captureToLogicalX, frame.captureToLogicalY, "en")
+                        .blocks.flatMap { it.lines.flatten() }.groupingBy { it }.eachCount()
+                    val actual = engine.recognizeFrame(frame, "en")
+                        .blocks.flatMap { it.lines.flatten() }.groupingBy { it }.eachCount()
+                    assertTrue(reference.keys.count { it.text.equals("Reader", ignoreCase = true) } >= 2, "Empty or weak fixture at ${width}x$height")
+                    assertEquals(reference, actual, "BMP vs raw geometry at ${width}x$height")
+                }
+            }
+        } finally {
+            bmp.delete()
         }
     }
 
