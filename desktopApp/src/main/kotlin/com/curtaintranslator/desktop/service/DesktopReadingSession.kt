@@ -10,6 +10,7 @@ import com.curtaintranslator.desktop.util.ReadingLog
 import com.curtaintranslator.shared.translation.LanguageFilter
 import com.curtaintranslator.shared.translation.TranslationProvider
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.swing.Swing
 
 internal fun DesktopCurtainState.route() = TranslationRoute(config.sourceLang, config.targetLang, engineType,
@@ -21,8 +22,29 @@ internal fun DesktopCurtainState.readingView(): ReadingView {
     return ReadingView(config.curtainFraction*h,h,config.direction,config.bandHeightFraction*h)
 }
 
+internal fun MonitorInfo.sameCaptureAs(other: MonitorInfo?): Boolean =
+    other != null && id == other.id && logicalBounds == other.logicalBounds &&
+        scaleX == other.scaleX && scaleY == other.scaleY
+
 internal fun DesktopCurtainState.canDisplay(epoch: DesktopCurtainState): Boolean =
-    isActive && !snipMode && excludeFromCaptureVerified && selectedMonitor == epoch.selectedMonitor && route() == epoch.route()
+    isActive && !snipMode && excludeFromCaptureVerified &&
+        selectedMonitor?.sameCaptureAs(epoch.selectedMonitor) == true && route() == epoch.route()
+
+/** Re-enumeration can reorder or relabel devices. Preserve the selected physical monitor, and
+ * perform a real capture rebind only after the new geometry is the published state. */
+internal fun MutableStateFlow<DesktopCurtainState>.refreshCaptureMonitors(
+    monitors: List<MonitorInfo>, rebind: (MonitorInfo?) -> Unit,
+) {
+    while (true) {
+        val old = value
+        val selected = monitors.indexOfFirst { it.id == old.selectedMonitor?.id }
+        val index = if (selected >= 0) selected else monitors.indexOfFirst { it.isPrimary }.coerceAtLeast(0)
+        val next = old.copy(monitors = monitors,selectedMonitorIndex = index)
+        if (!compareAndSet(old,next)) continue
+        if (old.isActive && old.selectedMonitor?.sameCaptureAs(next.selectedMonitor) != true) rebind(next.selectedMonitor)
+        return
+    }
+}
 
 /** Windows adapters for one immutable scan epoch. Replacing it never replaces the native OCR mutex. */
 internal class DesktopReadingSession(

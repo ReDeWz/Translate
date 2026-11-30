@@ -1,6 +1,5 @@
 package com.curtaintranslator.desktop.capture
 
-import com.curtaintranslator.shared.color.PixelStyleSampler
 import java.awt.Graphics2D
 import java.awt.Image
 import java.awt.Robot
@@ -42,30 +41,6 @@ class DesktopScreenCapture {
             captureToLogicalY = sy,
         )
     }
-
-    fun computeScreenSignature(frame: CapturedFrame): IntArray {
-        val img = frame.image
-        // Exclude top 32px title/tab clock area and bottom 48px Windows taskbar clock so clock ticks don't trigger rescans
-        val topPx = (32f / frame.captureToLogicalY).toInt().coerceIn(0, (img.height / 4).coerceAtLeast(1))
-        val bottomPx = (img.height - (52f / frame.captureToLogicalY).toInt()).coerceAtLeast(topPx + 64)
-        return PixelStyleSampler.computeRegionSignature(
-            width = img.width,
-            height = img.height,
-            topPx = topPx,
-            bottomPx = bottomPx,
-            pixels = { x, y -> img.getRGB(x, y) },
-            cols = 80,
-            rows = 52,
-        )
-    }
-
-    /** Occasional exact check for tiny edits that fall between signature samples. Capture normalizes both buffers to INT_RGB. */
-    internal fun hasPixelChanges(a: CapturedFrame, b: CapturedFrame): Boolean {
-        return !IncrementalOcr.samePixels(a.image, b.image)
-    }
-
-    fun hasScreenChanged(previous: IntArray?, current: IntArray, threshold: Double = 0.9): Boolean =
-        PixelStyleSampler.hasRegionChanged(previous, current, threshold)
 
     @Synchronized
     private fun robotFor(monitor: MonitorInfo): Robot {

@@ -99,6 +99,218 @@ class MotionReplayTest {
         assertEquals(1,calls)
     }
 
+
+    @Test fun patchLostWhileItsBlockStillVerifiesIsLaidOutAgain() = runTest {
+        val label = Candidate(s.block(200,"label"),"Label")
+        val unrelated = Candidate(s.block(100,"unchanged"),"unchanged")
+        val rejected = Candidate(s.block(300,"art"),"Artwork")
+        val calls = mutableListOf<String>()
+        val displays = mutableListOf<DisplayUpdate>()
+        val coordinator = ScanCoordinator(backgroundScope,route,TranslationQueue(backgroundScope),
+            provider { error("local labels") }, recognize = { Recognition(listOf(label,unrelated,rejected),3,1) },
+            prepare = { _,c,v ->
+                calls += c.block.text
+                if (c == rejected) emptyList() else listOf(s.patch(200,v).copy(
+                    pixels = BufferedImage(40,10,BufferedImage.TYPE_INT_RGB),box = Rectangle(5,200,40,10)))
+            }, view = { view },show = { displays += it })
+        coordinator.offer(s.probe()); runCurrent()
+        val edit = s.probe()
+        edit.frame.image.setRGB(35,205,edit.frame.image.getRGB(35,205) xor 0xffffff)
+        coordinator.offer(edit); runCurrent()
+        assertEquals(2,calls.count { it == "label" })
+        assertEquals(1,calls.count { it == "art" })
+        assertFalse("unchanged" in calls)
+        assertEquals(listOf("Label"),displays.last().scene.patches.single().lines)
+    }
+
+    @Test fun ambiguousLineShiftDoesNotLeavePartOfAVerifiedParagraphMissing() = runTest {
+        val old = s.probe()
+        val next = s.probe(scroll=30,exposed=true)
+        val otherPane = s.probe(scroll=60,exposed=true)
+        val a = old.frame.image
+        val b = next.frame.image
+        for (y in 0 until b.height) for (x in 40 until b.width)
+            b.setRGB(x,y,otherPane.frame.image.getRGB(x,y))
+        // One line occurs at both proposed shifts, but its entire paragraph matches only at -30.
+        for (y in 200 until 210) for (x in 5 until 25) b.setRGB(x,y-60,a.getRGB(x,y))
+        val block = s.block(200,"paragraph").copy(bounds=BoundingBox(5f,200f,25f,230f))
+        val motion = FrameMotion(old,next)
+        assertNull(motion.offset(Rectangle(5,200,20,10)))
+        assertEquals(-30,motion.offset(block.bounds.physical(old.frame)))
+        var calls = 0
+        var display: DisplayUpdate? = null
+        val coordinator = ScanCoordinator(backgroundScope,route,TranslationQueue(backgroundScope),
+            provider { error("local") }, recognize = { Recognition(listOf(Candidate(block,"Paragraph text")),1,1) },
+            prepare = { _,c,_ ->
+                calls++
+                val y = c.block.bounds.top.toInt()
+                listOf(s.patch(y,"first line"),s.patch(y+20,"second line"))
+            }, automatic = { false },view = { view },show = { display = it })
+        coordinator.offer(old); runCurrent()
+        coordinator.offer(next); runCurrent()
+        assertEquals(2,calls)
+        assertEquals(setOf(170,190),display!!.scene.patches.map { it.box.y }.toSet())
+    }
+
+    @Test fun neighbourDisplacedByNewLayoutIsReconsideredWithoutSpinning() = runTest {
+        for (canFit in listOf(true,false)) {
+            val reply = CompletableDeferred<Unit>()
+            val local = Candidate(s.block(200,"first"),"First label")
+            val other = s.block(200,"second").copy(bounds=BoundingBox(30f,200f,50f,210f))
+            var attempts = 0
+            var room = canFit
+            var latest: DisplayUpdate? = null
+            val coordinator = ScanCoordinator(backgroundScope,route,TranslationQueue(backgroundScope),
+                provider { keys -> reply.await(); keys.associateWith { "Second label" } },
+                recognize = { Recognition(listOf(local,Candidate(other)),2,1) },
+                prepare = { _,c,text ->
+                    val rect = if (c == local) {
+                        attempts++
+                        Rectangle(5,200,if (attempts == 1 || !room) 40 else 20,10)
+                    } else Rectangle(30,200,20,10)
+                    listOf(s.patch(200,text).copy(box=rect,pixels=BufferedImage(rect.width,10,BufferedImage.TYPE_INT_RGB)))
+                }, automatic = { false },view = { view },show = { latest = it })
+            coordinator.offer(s.probe()); runCurrent()
+            assertEquals(1,attempts)
+            reply.complete(Unit); runCurrent()
+            assertEquals(2,attempts)
+            assertEquals(if (canFit) setOf("First label","Second label") else setOf("Second label"),
+                latest!!.scene.patches.map { it.lines.single() }.toSet())
+            if (!canFit) {
+                room = true
+                val changed = s.probe()
+                changed.frame.image.setRGB(27,205,0)
+                coordinator.offer(changed); runCurrent()
+                assertEquals(3,attempts)
+                assertEquals(2,latest!!.scene.patches.size)
+            }
+        }
+    }
+
+    @Test fun throwingShowDoesNotTerminateTheFrameLoop() = runTest {
+        var fail = true
+        var shown: DisplayUpdate? = null
+        val coordinator = ScanCoordinator(backgroundScope,route,TranslationQueue(backgroundScope),
+            provider { error("local") }, recognize = { Recognition(listOf(Candidate(s.block(200,"text"),"Result")),1,1) },
+            prepare = { _,c,v -> listOf(s.patch(c.block.bounds.top.toInt(),v)) },
+            view = { view },show = {
+                if (fail && it.scene.patches.isNotEmpty()) { fail = false; error("paint failed") }
+                shown = it
+            })
+        coordinator.offer(s.probe()); runCurrent()
+        coordinator.offer(s.probe(scroll=20)); runCurrent()
+        assertEquals(180,shown!!.scene.patches.single().box.y)
+    }
+
+    @Test fun layoutFailureRetriesOnAStaticFrameWithBackoff() = runTest {
+        var attempts = 0
+        var shown: DisplayUpdate? = null
+        val coordinator = ScanCoordinator(backgroundScope,route,TranslationQueue(backgroundScope),
+            provider { error("local") }, recognize = { Recognition(listOf(Candidate(s.block(200,"text"),"Result")),1,1) },
+            prepare = { _,_,v ->
+                if (++attempts == 1) error("temporary layout failure")
+                listOf(s.patch(200,v))
+            },view = { view },show = { shown = it })
+        coordinator.offer(s.probe()); runCurrent()
+        assertEquals(1,attempts)
+        advanceTimeBy(1_000); runCurrent()
+        assertEquals(2,attempts)
+        assertEquals(listOf("Result"),shown!!.scene.patches.single().lines)
+    }
+
+
+    @Test fun delayedLayoutUsesPhysicalDisplacementAt125And150Percent() = runTest {
+        for ((scale,startY) in listOf(1.25f to 2000,1.5f to 3075)) {
+            val sy = 1f/scale
+            val seed = s.probe().frame
+            val width = 32
+            val height = 3300
+            val random = Random(21)
+            val colors = IntArray(height+4) { random.nextInt(0xffffff) }
+            fun frame(shift: Int): Probe {
+                val image = BufferedImage(width,height,BufferedImage.TYPE_INT_RGB)
+                for (y in 0 until height) for (x in 0 until width) image.setRGB(x,y,colors[y+shift] xor x)
+                return Probe(seed.copy(image=image,captureToLogicalY=sy),System.nanoTime())
+            }
+            val release = CompletableDeferred<Unit>()
+            var prepares = 0
+            var latest: DisplayUpdate? = null
+            val block = s.block(0,"source").let { b ->
+                val bounds = BoundingBox(5f,startY*sy,25f,(startY+10)*sy)
+                b.copy(bounds=bounds,lines=listOf(listOf(OcrWord(bounds,b.text))))
+            }
+            val coordinator = ScanCoordinator(backgroundScope,route,TranslationQueue(backgroundScope),
+                provider { error("local") }, recognize = { Recognition(listOf(Candidate(block,"Result")),1,1) },
+                prepare = { _,_,v -> prepares++; release.await(); listOf(s.patch(startY,v)) },
+                automatic = { false },view = { view.copy(y=3000f,height=3100f) },show = { latest = it })
+            for (shift in 0..3) { coordinator.offer(frame(shift)); runCurrent() }
+            release.complete(Unit); runCurrent()
+            assertEquals(1,prepares,"layout restarted at scale $scale")
+            assertEquals(startY-3,latest!!.scene.patches.single().box.y)
+        }
+    }
+
+    @Test fun animatedEditsAreThrottledButVerifiedScrollGetsImmediateOcr() = runTest {
+        val scans = mutableListOf<Long>()
+        val frames = mutableListOf<Probe>()
+        val coordinator = ScanCoordinator(backgroundScope,route,TranslationQueue(backgroundScope),
+            provider { error("no candidates") },recognize = { frames += it; scans += testScheduler.currentTime; Recognition(emptyList(),1,1) },
+            prepare = { _,_,_ -> emptyList() },view = { view },show = {},
+            nowNs = { testScheduler.currentTime*1_000_000 })
+        fun offer(p: Probe) {
+            coordinator.offer(Probe(p.frame,testScheduler.currentTime*1_000_000))
+            runCurrent()
+        }
+        offer(s.probe())
+        repeat(22) { i ->
+            advanceTimeBy(25)
+            val p = s.probe()
+            if (i%2 == 0) p.frame.image.setRGB(35,205,0)
+            offer(p)
+        }
+        assertTrue(scans.size in 2..3,"unexpected OCR starts: $scans")
+        assertTrue(scans.drop(1).zipWithNext().all { (a,b) -> b-a >= 350 })
+        val before = scans.size
+        val revealed = s.probe(scroll=30,exposed=true)
+        offer(revealed)
+        assertEquals(before+1,scans.size)
+        assertSame(revealed.frame,frames.last().frame)
+    }
+
+    @Test fun blockedOcrPostsOnlyOneBusyTransition() = runTest {
+        val release = CompletableDeferred<Unit>()
+        val statuses = mutableListOf<Boolean>()
+        val coordinator = ScanCoordinator(backgroundScope,route,TranslationQueue(backgroundScope),
+            provider { error("no candidates") },recognize = { release.await(); Recognition(emptyList(),1,1) },
+            prepare = { _,_,_ -> emptyList() },view = { view },show = {},status = { busy,_ -> statuses += busy })
+        repeat(6) { i -> coordinator.offer(s.probe(scroll=i,exposed=true)); runCurrent() }
+        assertEquals(listOf(true),statuses)
+        release.complete(Unit); runCurrent()
+        assertEquals(listOf(true,false),statuses)
+    }
+
+
+    @Test fun delayedRetryDoesNotRestoreLayoutFromThePreviousPage() = runTest {
+        var oldAttempts = 0
+        var pages = 0
+        var shown: DisplayUpdate? = null
+        val coordinator = ScanCoordinator(backgroundScope,route,TranslationQueue(backgroundScope),
+            provider { error("local") },
+            recognize = {
+                val label = if (++pages == 1) "old result" else "new result"
+                Recognition(listOf(Candidate(s.block(200,"text"),label)),1,1)
+            },
+            prepare = { _,_,v ->
+                if (v == "old result") { oldAttempts++; error("obsolete layout") }
+                listOf(s.patch(200,v))
+            },view = { view },show = { shown = it })
+        coordinator.offer(s.probe()); runCurrent()
+        coordinator.offer(s.probe(page=2)); runCurrent()
+        advanceTimeBy(10_000); runCurrent()
+        assertEquals(1,oldAttempts)
+        assertEquals(listOf("new result"),shown!!.scene.patches.single().lines)
+    }
+
     @Test fun metricsStartAtActualInkPaintNotPublicationOrAnUntranslatedClip() {
         val probe = s.probe()
         val patch = s.patch(90,"Translated")

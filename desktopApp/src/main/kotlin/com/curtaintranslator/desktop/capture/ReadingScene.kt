@@ -42,8 +42,9 @@ internal class FrameMotion(val from: Probe, val to: Probe) {
             .filter { it != 0 }.map { -it }
     }
     private val coverage by lazy { classify() }
-    val related get() = compatible && (identical || coverage.first)
-    val fullyCovered get() = compatible && (identical || coverage.second)
+    val related get() = compatible && (identical || coverage.related)
+    val fullyCovered get() = compatible && (identical || coverage.covered)
+    val verifiedScroll get() = compatible && !identical && coverage.moved
 
     fun offset(box: Rectangle): Int? = when {
         !compatible -> null
@@ -52,9 +53,11 @@ internal class FrameMotion(val from: Probe, val to: Probe) {
         else -> shifts.filter { sameRegion(a.image,b.image,box,it) }.singleOrNull()
     }
 
-    private fun classify(): Pair<Boolean,Boolean> {
-        val old = IncrementalOcr.packed(a.image) ?: return false to false
-        val cur = IncrementalOcr.packed(b.image) ?: return false to false
+    private data class Coverage(val related: Boolean = false, val covered: Boolean = false, val moved: Boolean = false)
+
+    private fun classify(): Coverage {
+        val old = IncrementalOcr.packed(a.image) ?: return Coverage()
+        val cur = IncrementalOcr.packed(b.image) ?: return Coverage()
         val w = b.image.width
         val h = b.image.height
         val offsets = shifts
@@ -97,7 +100,7 @@ internal class FrameMotion(val from: Probe, val to: Probe) {
         }
         val related = changed <= maxOf(2,h/16) || movingRows >= 4 ||
             (fixedEvidence > 0 && fixedEvidence*2 >= informative)
-        return related to (covered && related)
+        return Coverage(related,covered && related,movingRows >= 4)
     }
 
     companion object {

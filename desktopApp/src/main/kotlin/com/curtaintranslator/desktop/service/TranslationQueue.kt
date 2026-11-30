@@ -126,6 +126,7 @@ internal class TranslationQueue(
         val start = System.nanoTime()
         var reply = emptyMap<String,String>()
         var completed = false
+        var failedRequest = false
         try {
             currentCoroutineContext().ensureActive()
             reply = provider.translateBatch(keys,route.source,route.target)
@@ -134,13 +135,20 @@ internal class TranslationQueue(
         } catch (e: CancellationException) {
             // A provider-local timeout is unresolved; cancellation of the actual epoch is not.
             completed = currentCoroutineContext().isActive
+            failedRequest = completed
             throw e
         } catch (e: Exception) {
             ReadingLog.error("translation",e)
+            failedRequest = true
             completed = true
         } finally {
             val now = nowMs()
             var missing = 0
+            // T3 handles HTTP 429/Retry-After inside the provider. The returned map does
+            // not expose status: a single omitted entry, including a retry of one bad
+            // key, is not evidence that unrelated requests should stop.
+            val stopWebLane = route.engine == FAST_WEB && (failedRequest ||
+                (keys.size > 1 && keys.all { reply[it].isNullOrBlank() }))
             synchronized(lock) {
                 for (text in keys) {
                     val key = Key(route,text)
@@ -154,8 +162,7 @@ internal class TranslationQueue(
                         missing++
                         val wait = ((retries[key]?.delay ?: 500L) * 2).coerceAtMost(15_000L)
                         retries[key] = Retry(wait,now + wait)
-                        // 429 is an omission at this seam. Cool down the whole web lane, not just this key.
-                        if (route.engine == FAST_WEB) webCooldown = maxOf(webCooldown,now + wait)
+                        if (stopWebLane) webCooldown = maxOf(webCooldown,now + wait)
                     }
                 }
                 while (retries.size > 1200) retries.remove(retries.keys.first())

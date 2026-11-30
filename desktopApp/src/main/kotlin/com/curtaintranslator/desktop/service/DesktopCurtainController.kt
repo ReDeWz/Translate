@@ -69,7 +69,6 @@ class DesktopCurtainController : Closeable {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     @Volatile private var patchCache = PatchReuse()
-    private val screenCapture = DesktopScreenCapture()
     private val ocrEngine = WindowsOcrEngine()
     private val nativeOcr = Mutex()
     private val fastWebProvider = FastWebTranslationProvider()
@@ -104,12 +103,7 @@ class DesktopCurtainController : Closeable {
     }
 
     fun refreshMonitors() {
-        val list = MonitorEnumerator.listMonitors()
-        val primaryIdx = list.indexOfFirst { it.isPrimary }.coerceAtLeast(0)
-        _state.update { cur ->
-            val nextIdx = if (cur.monitors.isEmpty()) primaryIdx else cur.selectedMonitorIndex.coerceIn(0, (list.size - 1).coerceAtLeast(0))
-            cur.copy(monitors = list, selectedMonitorIndex = nextIdx)
-        }
+        _state.refreshCaptureMonitors(MonitorEnumerator.listMonitors(),::rebindMonitor)
         val monitor = _state.value.selectedMonitor ?: return
         curtainYLocal = CurtainGeometry.fractionToY(_state.value.config.curtainFraction, monitor.logicalHeight.toFloat())
     }
@@ -132,21 +126,31 @@ class DesktopCurtainController : Closeable {
     fun selectMonitor(index: Int) {
         val monitors = _state.value.monitors
         if (index !in monitors.indices) return
-        val wasActive = _state.value.isActive
+        val previous = _state.value.selectedMonitor
         _state.update { it.copy(selectedMonitorIndex = index) }
         val monitor = monitors[index]
         curtainYLocal = CurtainGeometry.fractionToY(_state.value.config.curtainFraction, monitor.logicalHeight.toFloat())
 
-        if (wasActive) {
-            scope.launch(Dispatchers.Swing) {
-                languagePopup?.hidePopup()
-                canvasWindow?.attachToMonitor(monitor)
-                handleWindow?.attachToMonitor(monitor)
-                languagePopup?.attachToMonitor(monitor)
-                clearOverlayBlocks()
-                syncOverlayWindowsOnEdt()
-                triggerScan(force = true)
+        if (_state.value.isActive && !monitor.sameCaptureAs(previous)) rebindMonitor(monitor)
+    }
+
+    private fun rebindMonitor(monitor: MonitorInfo?) {
+        scope.launch(Dispatchers.Swing) {
+            val current = _state.value
+            if (!current.isActive) return@launch
+            if (monitor == null) {
+                if (current.selectedMonitor == null) stopCurtain()
+                return@launch
             }
+            if (!monitor.sameCaptureAs(current.selectedMonitor)) return@launch
+            curtainYLocal = CurtainGeometry.fractionToY(current.config.curtainFraction, monitor.logicalHeight.toFloat())
+            languagePopup?.hidePopup()
+            canvasWindow?.attachToMonitor(monitor)
+            handleWindow?.attachToMonitor(monitor)
+            languagePopup?.attachToMonitor(monitor)
+            clearOverlayBlocks()
+            syncOverlayWindowsOnEdt()
+            triggerScan(force = true)
         }
     }
 
@@ -353,7 +357,7 @@ class DesktopCurtainController : Closeable {
         }
         // One native worker across epochs, but no screenshot retained in the controller after stop.
         val epochOcr = IncrementalOcr { frame, source -> nativeOcr.withLock { ocrEngine.recognizeFrame(frame,source) } }
-        val reading = DesktopReadingSession(scope,snap,{ _state.value },screenCapture,epochOcr,
+        val reading = DesktopReadingSession(scope,snap,{ _state.value },DesktopScreenCapture(),epochOcr,
             { ocrEngine.activeLanguage },patchCache,translations,provider,::isCurrent,::showScene,
             status = { scanning, result ->
                 _state.update {
@@ -408,7 +412,7 @@ class DesktopCurtainController : Closeable {
                     val reader = session
                     val state = _state.value
                     if (update != null && (update.scene.context != state.route().context ||
-                            update.scene.anchor.frame.monitor != state.selectedMonitor ||
+                            !update.scene.anchor.frame.monitor.sameCaptureAs(state.selectedMonitor) ||
                             (!state.snipMode && (reader == null || !isCurrent(reader) ||
                                 !reader.coordinator.matchesLatest(update.scene.anchor))))) {
                         reader?.coordinator?.deferDisplay()

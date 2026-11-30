@@ -94,6 +94,41 @@ class TranslationQueueTest {
         invalid.forEach { assertFalse(it.canDisplay(s)) }
     }
 
+
+    @Test fun partialOmissionAndItsSingletonRetriesDoNotBlockNewKeys() = runTest {
+        val queue = TranslationQueue(backgroundScope,nowMs={ testScheduler.currentTime })
+        val calls = mutableListOf<List<String>>()
+        val p = provider { keys ->
+            calls += keys
+            keys.filterNot { it == "bad" }.associateWith { "ok" }
+        }
+        backgroundScope.launch { queue.resolve(route,p,listOf("good","bad")) {} }
+        runCurrent()
+        launch { queue.resolve(route,p,listOf("new")) {} }
+        runCurrent()
+        assertEquals(listOf("new"),calls.last())
+        advanceTimeBy(1000); runCurrent()
+        assertEquals(listOf("bad"),calls.last())
+        launch { queue.resolve(route,p,listOf("later")) {} }
+        runCurrent()
+        assertEquals(listOf("later"),calls.last())
+    }
+
+    @Test fun singletonOmissionDoesNotDelayAnUnrelatedNewKey() = runTest {
+        val queue = TranslationQueue(backgroundScope,nowMs={ testScheduler.currentTime })
+        val calls = mutableListOf<List<String>>()
+        val p = provider { keys ->
+            calls += keys
+            keys.filterNot { it == "bad" }.associateWith { "ok" }
+        }
+        backgroundScope.launch { queue.resolve(route,p,listOf("bad")) {} }
+        runCurrent()
+        launch { queue.resolve(route,p,listOf("new")) {} }
+        runCurrent()
+        assertEquals(listOf(listOf("bad"),listOf("new")),calls)
+        assertEquals(0L,testScheduler.currentTime)
+    }
+
     @Test fun webCooldownAlsoDefersOtherNewMisses() = runTest {
         val queue = TranslationQueue(backgroundScope, nowMs = { testScheduler.currentTime })
         val calls = mutableListOf<List<String>>()
@@ -101,9 +136,27 @@ class TranslationQueueTest {
             calls += keys
             if (calls.size == 1) emptyMap() else keys.associateWith { "ok" }
         }
-        launch { queue.resolve(route,p,listOf("rate limited")) {} }
+        // Simulate a whole-batch outage. A lone absent map entry carries no HTTP status.
+        launch { queue.resolve(route,p,listOf("rate limited","also missing")) {} }
         runCurrent()
         launch { queue.resolve(route,p,listOf("new demand")) {} }
+        runCurrent()
+        assertEquals(1,calls.size)
+        advanceTimeBy(1000); runCurrent()
+        assertEquals(3,calls.size)
+    }
+
+    @Test fun thrownWebFailureDefersTheLaneEvenForOneKey() = runTest {
+        val queue = TranslationQueue(backgroundScope,nowMs={ testScheduler.currentTime })
+        val calls = mutableListOf<List<String>>()
+        val p = provider { keys ->
+            calls += keys
+            if (calls.size == 1) throw java.io.IOException()
+            keys.associateWith { "ok" }
+        }
+        launch { queue.resolve(route,p,listOf("failed")) {} }
+        runCurrent()
+        launch { queue.resolve(route,p,listOf("new")) {} }
         runCurrent()
         assertEquals(1,calls.size)
         advanceTimeBy(1000); runCurrent()
