@@ -12,19 +12,25 @@ internal class PatchReuse(private val pixelBudget: Int = 2_000_000) {
     private var pixels = 0
     val hits = AtomicLong()
 
-    fun key(image: BufferedImage, box: Rectangle, layoutHash: Long, translation: String): Key? {
+    fun key(image: BufferedImage, box: Rectangle, layoutHash: Long, translation: String,
+            slots: List<Rectangle> = listOf(box)): Key? {
         if (box.width.toLong() * box.height > pixelBudget / 4) return null
-        val ring = Rectangle(box).apply { grow(1, 1) }.intersection(Rectangle(0, 0, image.width, image.height))
-        var hash = 31 * (31 * layoutHash + box.x - ring.x) + box.y - ring.y
-        hash = 31 * (31 * hash + ring.width) + ring.height
-        val row = IntArray(ring.width)
-        for (y in ring.y until ring.y + ring.height) {
-            image.getRGB(ring.x, y, ring.width, 1, row, 0, ring.width)
-            for (p in row) hash = (hash xor p.toLong()) * 1099511628211L
+        // Hash every pixel that could influence sampling or ink placement, including gaps within
+        // a line and the LCD/paper rim. Transparent inter-line gutters are not dependencies.
+        val screen = Rectangle(0, 0, image.width, image.height)
+        var hash = 31 * (31 * layoutHash + box.width) + box.height
+        val row = IntArray(minOf(image.width, box.width + 2))
+        for (slot in slots) {
+            val ring = Rectangle(slot).apply { grow(1, 1) }.intersection(screen)
+            hash = 31 * (31 * hash + ring.x - box.x) + ring.y - box.y
+            hash = 31 * (31 * hash + ring.width) + ring.height
+            for (y in ring.y until ring.y + ring.height) {
+                image.getRGB(ring.x, y, ring.width, 1, row, 0, ring.width)
+                for (x in 0 until ring.width) hash = (hash xor row[x].toLong()) * 1099511628211L
+            }
         }
         return Key(translation, hash)
     }
-
     @Synchronized fun get(key: Key, box: Rectangle): ReadingPatch? =
         entries[key]?.also { hits.incrementAndGet() }?.copy(box = box)
 
@@ -39,4 +45,3 @@ internal class PatchReuse(private val pixelBudget: Int = 2_000_000) {
         }
     }
 }
-
