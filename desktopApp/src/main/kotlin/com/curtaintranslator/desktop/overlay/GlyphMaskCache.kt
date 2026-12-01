@@ -23,7 +23,8 @@ internal object GlyphMaskCache {
         private set
 
     private val frc = FontRenderContext(null, true, true)
-    private val candidates = listOf("Segoe UI", "Arial", "Georgia", "Arial Narrow", "Impact", "Times New Roman", "Comic Sans MS", "Consolas")
+    fun isUiFamily(name: String) = name == "Segoe UI" || name.startsWith("Segoe UI Variable")
+    private val candidates = listOf("Segoe UI", "Segoe UI Variable", "Segoe UI Variable Text", "Arial", "Georgia", "Arial Narrow", "Impact", "Times New Roman", "Comic Sans MS", "Consolas")
         .flatMap { family -> (0..3).map { style -> Font(family, style, 32) } }
         .filterNot { it.family == Font.DIALOG }
         .distinctBy { it.family to it.style }
@@ -51,18 +52,36 @@ internal object GlyphMaskCache {
         Mask(b, bytes)
     }
 
-    fun match(pixels: WordPixels, word: SourceWord, style: Pigment): Font {
+    val defaultFamily get() = candidates.first().family
+
+    fun match(pixels: WordPixels, word: SourceWord, style: Pigment, family: String? = null,
+              secondaryInks: List<Int> = emptyList()): Font {
         val r = word.box
         val rw = min(160, r.width); val rh = min(64, r.height)
         val contrast = distance(style.ink, style.paper).coerceAtLeast(1)
-        val delta = IntArray(rw * rh) { k -> distance(style.paper,
-            pixels[r.x + (k % rw)*r.width/rw, r.y + (k / rw)*r.height/rh]) }
+        val endpoints = secondaryInks.map { it to distance(it, style.paper).coerceAtLeast(1) }
+        val delta = IntArray(rw * rh) { k ->
+            val pixel = pixels[r.x + (k % rw)*r.width/rw, r.y + (k / rw)*r.height/rh]
+            val d = distance(style.paper, pixel)
+            // A fully covered blue stem must weigh as much as a white stem.
+            // Choose the closest AA segment before estimating coverage.
+            if (endpoints.isEmpty() || d == 0) d else {
+                var span = contrast
+                var error = segmentError(pixel, style.paper, style.ink, d, contrast)
+                for ((ink, length) in endpoints) {
+                    val residual = segmentError(pixel, style.paper, ink, d, length)
+                    if (residual < error) { error = residual; span = length }
+                }
+                min(contrast, d * contrast / span)
+            }
+        }
         var x0 = rw; var y0 = rh; var x1 = -1; var y1 = -1
         for (k in delta.indices) if (delta[k] > contrast * 0.25) {
             val x = k % rw; val y = k / rw
             x0 = min(x0,x); y0 = min(y0,y); x1 = max(x1,x); y1 = max(y1,y)
         }
-        var best = candidates.first()
+        val faces = if (family == null) candidates else candidates.filter { it.family == family }.ifEmpty { candidates }
+        var best = faces.first()
         if (x1 < x0 || y1 < y0) return best
         val iw = x1-x0+1; val ih = y1-y0+1
         val w = min(iw,80); val h = min(ih,32)
@@ -75,7 +94,9 @@ internal object GlyphMaskCache {
         val chars = word.text.toCharArray()
         val aspect = iw.toDouble() * r.width/rw / (ih.toDouble()*r.height/rh)
         var bestCost = Double.MAX_VALUE
-        for (font in candidates) {
+        var uiCost = Double.MAX_VALUE
+        var uiFace: Font? = null
+        for (font in faces) {
             val glyphs = font.layoutGlyphVector(frc, chars, 0, chars.size, Font.LAYOUT_LEFT_TO_RIGHT)
             val b = glyphs.visualBounds
             if (b.isEmpty) continue
@@ -90,12 +111,22 @@ internal object GlyphMaskCache {
                 error += abs(diff); mass += diff
             }
             val small = ih < 16 || chars.size < 4
-            val prior = (if (font.family == "Segoe UI" || font.family == "Arial") 0.0 else if (small) 0.065 else 0.022) +
+            val prior = (if (isUiFamily(font.family) || font.family == "Arial") 0.0 else if (small) 0.065 else 0.022) +
                 (if (!font.isItalic) 0.0 else if (small) 0.065 else 0.025)
             val cost = (error + 0.55*abs(mass)) / (255.0*actual.size) + prior + 0.12*abs(ln(b.width/b.height/aspect))
             if (cost < bestCost) { bestCost = cost; best = font }
+            if (isUiFamily(font.family) && cost < uiCost) { uiCost = cost; uiFace = font }
         }
-        return best
+        return uiFace?.takeIf { uiCost <= bestCost + 0.012 } ?: best
+    }
+
+    private fun segmentError(pixel: Int, paper: Int, ink: Int, delta: Int, span: Int): Int {
+        fun channel(s: Int): Int {
+            val base = paper ushr s and 255
+            val blend = base + ((ink ushr s and 255) - base) * min(delta, span) / span
+            return abs((pixel ushr s and 255) - blend)
+        }
+        return channel(16) + channel(8) + channel(0)
     }
 
     /** Composite a positioned glyph into the one reusable comparison buffer for this word. */

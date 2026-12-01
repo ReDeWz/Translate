@@ -1,6 +1,9 @@
 package com.curtaintranslator.desktop.service
 
 import com.curtaintranslator.desktop.capture.*
+import com.curtaintranslator.desktop.overlay.FontFamilyVote
+import com.curtaintranslator.desktop.overlay.PageTypography
+import com.curtaintranslator.desktop.overlay.PatchContext
 import com.curtaintranslator.desktop.overlay.PatchReuse
 import com.curtaintranslator.desktop.overlay.ReadingPatchBuilder
 import com.curtaintranslator.desktop.translation.DesktopLanguageHeuristic
@@ -88,21 +91,31 @@ internal class DesktopReadingSession(
         }
     }
     private var first = true
+    private val families = FontFamilyVote()
+    // Candidate.follow preserves token identity across motion. Keep the originating
+    // family there, but never borrow a next-block position from a different frame.
+    private class TypographyToken(val family: Lazy<String>)
+    @Volatile private var pageTypography: Pair<Long, PageTypography>? = null
     private var ticker: Job? = null
     val coordinator: ScanCoordinator = ScanCoordinator(scope,route,queue,provider,
         recognize = { probe ->
             val frame = probe.frame
             val result = ocr.scan(frame,route.source,force = first)
             first = false
+            val page = families.forPage(frame.image, result.blocks, frame.captureToLogicalX, frame.captureToLogicalY)
+            pageTypography = probe.timeNs to page
             val eligible = readingCandidates(result.blocks, route.source, route.target)
+                .map { it.copy(token = TypographyToken(page.family)) }
             ReadingLog.event("event=ocr_filter pair=${route.source}-${route.target} ocrLang=${ocrLanguage()} " +
                 "ocrBlocks=${result.blocks.size} eligible=${eligible.size} localLabels=${eligible.count { it.local != null }}")
             Recognition(eligible,result.blocks.size,result.ocrLatencyMs,result.mode,ocrLanguage(),result.blocks)
         },
         prepare = { probe,c,value ->
             val f = probe.frame
+            val typography = pageTypography?.takeIf { it.first == probe.timeNs }?.second?.contextFor(c.block)
+                ?: PatchContext(family = (c.token as TypographyToken).family.value)
             val patch = ReadingPatchBuilder.build(f.image,c.block,value,f.captureToLogicalX,f.captureToLogicalY,
-                cache,controlLabel = c.local != null) { why -> ReadingLog.event("event=patch_rejected reason=$why") }
+                typography, cache, controlLabel = c.local != null) { rejection -> ReadingLog.event(rejection.logEvent()) }
             // Tracking must also install, move and invalidate the block atomically.
             listOfNotNull(patch)
         },

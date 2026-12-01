@@ -8,6 +8,7 @@ import kotlin.math.*
 
 internal data class SourceWord(val source: OcrWord, val box: Rectangle) {
     val text get() = source.text
+    val isBullet get() = text.length == 1 && text[0] in "•‣▪◦●·"
 }
 
 internal fun OcrTextBlock.pixelRows(image: BufferedImage, sx: Float, sy: Float): List<List<SourceWord>> {
@@ -32,8 +33,9 @@ internal fun differentInks(a: Int, b: Int): Boolean {
     return maxOf(r, g, d) - minOf(r, g, d) > 30 || abs(r) + abs(g) + abs(d) > 90
 }
 
-internal data class Pigment(val paper: Int, val ink: Int, val flatRim: Boolean)
-internal data class Evidence(val pigment: Pigment? = null, val rejection: String = "paper")
+internal data class Pigment(val paper: Int, val ink: Int, val flatRim: Boolean, val anchored: Boolean = flatRim)
+internal data class Evidence(val pigment: Pigment? = null, val rejection: String = "paper",
+                            val rimFlat: Boolean = pigment?.flatRim == true, val secondaryInks: List<Int> = emptyList())
 
 /** One bulk colour conversion serves the vote, font comparison and source-ink mask. */
 internal class WordPixels(image: BufferedImage, val box: Rectangle) {
@@ -44,7 +46,7 @@ internal class WordPixels(image: BufferedImage, val box: Rectangle) {
 
 /** All votes are local to one OCR word, in the same physical pixels used for erasure. */
 internal object StyleSampler {
-    fun sample(pixels: WordPixels, blockPaper: Int? = null): Evidence {
+    fun sample(pixels: WordPixels, blockPaper: Int? = null, bullet: Boolean = false): Evidence {
         val r = pixels.box
         val ring = pixels.ring
         val right = r.x + r.width
@@ -66,18 +68,23 @@ internal object StyleSampler {
         rim.sort(0, n)
         val edge = if (n > 0) rim[n / 2] else 0
         val flat = n >= 4 && (0 until n).count { distance(edge, rim[it]) <= 36 } >= n * 0.90
+        val cleanSides = !flat && corroboratingRim(pixels, edge)
+        val anchored = flat || cleanSides
         val paper = if (blockPaper != null) {
             // A neighbour can contaminate one side of a tight OCR box. Unlike a
             // mottled rim, the remaining sides still give coherent strips of paper.
             if (interior.count { distance(blockPaper, it) <= 36 } <= interior.size / 2 ||
                 !corroboratingRim(pixels, blockPaper)) return Evidence()
             blockPaper
-        } else if (flat) {
+        } else if (anchored) {
             val support = interior.count { distance(edge, it) <= 45 }
-            if (support < interior.size * 0.20) return Evidence()
+            // A tight OCR bullet can be almost entirely ink. Only the known small
+            // list marker gets this exception, and it still needs an independent rim.
+            val marker = bullet && flat && r.width <= r.height * 2 && r.height <= 32
+            if (!marker && support < interior.size * 0.20) return Evidence(rimFlat = flat)
             // A dark outline around white paper is not the paper. Check an independent
             // inner perimeter when the outer rim contradicts the majority inside the word.
-            if (support < interior.size * 0.50) {
+            if (!marker && support < interior.size * 0.50) {
                 var agree = 0
                 for (x in r.x until right) {
                     if (distance(edge, pixels[x, r.y]) <= 45) agree++
@@ -87,7 +94,7 @@ internal object StyleSampler {
                     if (distance(edge, pixels[r.x, y]) <= 45) agree++
                     if (distance(edge, pixels[right-1, y]) <= 45) agree++
                 }
-                if (agree < 2 * (r.width + r.height) * 0.30) return Evidence()
+                if (agree < 2 * (r.width + r.height) * 0.30) return Evidence(rimFlat = flat)
             }
             edge
         } else {
@@ -105,7 +112,7 @@ internal object StyleSampler {
             val d = distance(p, paper)
             if (d > 20) { distances[d]++; interior[count++] = p }
         }
-        if (count == 0) return Evidence(rejection = "ink")
+        if (count == 0) return Evidence(rejection = "ink", rimFlat = flat)
         var endpoint = 765
         var support = distances[endpoint]
         while (support < (count + 99) / 100) support += distances[--endpoint]
@@ -131,10 +138,65 @@ internal object StyleSampler {
             if (distance(p, paper) <= 20 || onColorSegment(p, paper, ink)) continue
             // LCD fringes are allowed only on independently verified flat paper.
             if (flat && onColorSegment(mean(pixels[max(ring.x, x-1), y], p, pixels[min(ring.x+ring.width-1, x+1), y]), paper, ink)) continue
-            if (++outliers > count * 0.18) return Evidence(rejection = "mixedInk")
+            interior[outliers++] = p
         }
-        if (crossesWord(pixels, paper, max(32, distance(paper, ink)/3), interior)) return Evidence(rejection = "mixedInk")
-        return Evidence(Pigment(paper or (255 shl 24), ink or (255 shl 24), flat))
+        // A foreground-colour change is not a background change. Require a small
+        // set of observed colour endpoints on anchored paper, not arbitrary RGB art.
+        val inks = mutableListOf(ink)
+        var winningShare = count - outliers
+        val mixed = outliers > count * 0.18
+        if (mixed && ((!anchored && blockPaper == null) || count > interior.size * 0.76)) return Evidence(rimFlat = flat)
+        while (mixed && outliers > max(2, count / 12)) {
+            if (inks.size == 4) return Evidence(rimFlat = flat)
+            interior.sort(0, outliers)
+            var other = interior[0]
+            var frequency = 0
+            visitGroups(interior, outliers) { color, n ->
+                if (n > frequency) { other = color; frequency = n }
+            }
+            if (frequency < 2) return Evidence(rimFlat = flat)
+            inks += other
+            var left = 0
+            for (i in 0 until outliers) {
+                if (!onColorSegment(interior[i], paper, other)) interior[left++] = interior[i]
+            }
+            if (outliers - left > winningShare) { ink = other; winningShare = outliers - left }
+            outliers = left
+        }
+        if (crossesWord(pixels, paper, max(32, inks.minOf { distance(paper, it) }/3), interior) ||
+            (!bullet && containsNonTextField(pixels, paper))) return Evidence(rimFlat = flat)
+        return Evidence(Pigment(paper, ink, flat, anchored), secondaryInks = inks.filterNot { it == ink })
+    }
+
+    // A filled rectangle behind glyphs (selection, gradient, or art) is not
+    // another ink endpoint, even if its colour happens to lie on the AA segment.
+    private fun containsNonTextField(p: WordPixels, paper: Int): Boolean {
+        val r = p.box
+        val height = max(5, (r.height * 0.48).toInt())
+        val width = max(8, (r.height * 0.85).toInt())
+        if (r.width < width || r.height < height) return false
+        val columns = IntArray(r.width)
+        var checkerTiles = 0
+        for (y in r.y until r.y + r.height) {
+            var span = 0
+            var aboveLeft = false
+            var left = false
+            for (i in columns.indices) {
+                val above = columns[i] > 0
+                val mark = distance(p[r.x + i, y], paper) > 36
+                // A flat margin around a halftone tile is not evidence that the
+                // tile contains text. A glyph can have isolated diagonals, not a field of them.
+                if (i > 0 && y > r.y && aboveLeft == mark && left == above && above != mark) {
+                    if (++checkerTiles > max(4, r.width * r.height / 12)) return true
+                }
+                aboveLeft = above
+                left = mark
+                columns[i] = if (mark) columns[i] + 1 else 0
+                span = if (columns[i] >= height) span + 1 else 0
+                if (span >= width) return true
+            }
+        }
+        return false
     }
 
     private fun corroboratingRim(p: WordPixels, paper: Int): Boolean {
@@ -173,13 +235,23 @@ internal object StyleSampler {
             val x0 = r.x + start % r.width; val y0 = r.y + start / r.width
             if (visited[start] || sides(x0, y0) == 0 || !ink(x0, y0)) continue
             var edges = 0
+            var extended = 0
             var head = 0; var tail = 1
             queue[0] = start; visited[start] = true
             while (head < tail) {
                 val i = queue[head++]
                 val x = r.x + i % r.width; val y = r.y + i / r.width
-                edges = edges or sides(x, y)
-                if (Integer.bitCount(edges) >= 2) return true
+                val contact = sides(x, y)
+                edges = edges or contact
+                // Two samples at one clipped corner are not a crossing. Opposite
+                // sides, or an adjacent contact away from that corner, still are.
+                if (contact != 0) {
+                    if (contact and 3 != 0 && y > r.y + 1) extended = extended or 4
+                    if (contact and 3 != 0 && y < r.y + r.height - 2) extended = extended or 8
+                    if (contact and 12 != 0 && x > r.x + 1) extended = extended or 1
+                    if (contact and 12 != 0 && x < r.x + r.width - 2) extended = extended or 2
+                    if (edges and 3 == 3 || edges and 12 == 12 || edges and extended != 0) return true
+                }
                 for (ny in max(r.y, y-1)..min(r.y+r.height-1, y+1))
                     for (nx in max(r.x, x-1)..min(r.x+r.width-1, x+1)) {
                         val j = (ny-r.y)*r.width + nx-r.x
@@ -219,7 +291,9 @@ internal class PaperVote {
     val candidate: Int? get() = if (balance > 0) color else null
     fun add(pixel: Int) {
         if (balance == 0) color = pixel
-        balance += if (color == pixel) 1 else -1
+        // Nearby observed shades are one paper hypothesis. Do not average or
+        // walk the candidate across a gradient; every line must still support it.
+        balance += if (distance(color, pixel) <= 12) 1 else -1
     }
 }
 
@@ -250,13 +324,30 @@ internal class PaperLine(image: BufferedImage, val slot: Rectangle, val words: L
         }
     }
 
-    data class Background(val matching: Int, val samples: Int)
+    fun paperPixels(paper: Int) = source.count { distance(it, paper) <= 16 }
+
+    /** A single alternate surface extending behind neighbouring OCR words is
+     * indistinguishable from a selection. Two separate chips have paper between them. */
+    fun hasContinuousHighlight(paper: Int): Boolean = words.zipWithNext().any { (a, b) ->
+        val alt = a.evidence.pigment!!.paper
+        val left = a.word.box
+        val right = b.word.box
+        val top = max(left.y, right.y)
+        val bottom = min(left.y + left.height, right.y + right.height)
+        distance(alt, paper) > 16 && distance(alt, b.evidence.pigment!!.paper) <= 12 && top < bottom &&
+            (left.x + left.width until right.x).all { x ->
+                distance(source[((top + bottom) / 2 - slot.y) * slot.width + x - slot.x], alt) <= 16
+            }
+    }
+
+    data class Background(val matching: Int, val samples: Int, val protectedGap: IntArray)
 
     fun flatSupport(paper: Int): Background? {
         val chips = words.filter { distance(it.evidence.pigment!!.paper, paper) > 12 }
-        if (chips.size == words.size || chips.any { !it.evidence.pigment!!.flatRim }) return null
+        if (chips.size == words.size || chips.any { !it.evidence.pigment!!.anchored }) return null
         var background = 0
         var matching = 0
+        val protectedGap = mutableListOf<Int>()
         for (i in source.indices) {
             val p = source[i]
             val word = if (owner[i] == 0) null else words[owner[i]-1]
@@ -282,9 +373,14 @@ internal class PaperLine(image: BufferedImage, val slot: Rectangle, val words: L
                 x >= r.x - pad && x < r.maxX + pad && y >= r.y - pad / 2 && y < r.maxY + pad / 2 &&
                     // Antialiased corners blend only the two observed papers.
                     onColorSegment(p, paper, it.evidence.pigment!!.paper, tolerance = 12)
-            }) return null
+            }) {
+                // Padding in a line slot can catch a bullet, a neighbouring
+                // descender, or a balloon border. Never paint those pixels.
+                if (protectedGap.size >= source.size / 10) return null
+                protectedGap += i
+            }
         }
-        return if (matching > 0) Background(matching, background) else null
+        return if (matching > 0) Background(matching, background, protectedGap.toIntArray()) else null
     }
 
     fun eraseInk(sprite: BufferedImage, box: Rectangle) {

@@ -43,10 +43,10 @@ internal class BlockReflow private constructor(
 
     companion object {
         val frc = FontRenderContext(null, true, true)
-        private const val MIN_WIDTH = 0.80
+        private const val MIN_WIDTH = 0.85
         const val MIN_EM = 10f
 
-        fun fit(tokens: List<StyledToken>, slots: List<Rectangle>, dominant: InkStyle): BlockReflow? {
+        fun fit(tokens: List<StyledToken>, slots: List<Rectangle>, dominant: InkStyle, extra: Rectangle? = null): BlockReflow? {
             val text = tokens.joinToString(" ") { it.text }
             val attributed = AttributedString(text)
             attributed.addAttribute(TextAttribute.FONT, dominant.font)
@@ -70,10 +70,10 @@ internal class BlockReflow private constructor(
                 measurer.getLayout(starts[first], end(last))
             }
 
-            fun wrap(size: Double, width: Double): BlockReflow? {
+            fun wrap(size: Double, width: Double, available: List<Rectangle> = slots): BlockReflow? {
                 val rows = mutableListOf<Line?>()
                 var first = 0
-                for (slot in slots) {
+                for (slot in available) {
                     var last = first - 1
                     // getLineBreakIndex is based on advances. Verify the actual ink bounds
                     // on both sides of that estimate (bearings and italic overhangs differ).
@@ -113,6 +113,13 @@ internal class BlockReflow private constructor(
                 return best
             }
             wrap(1.0, MIN_WIDTH)?.let { return largest(MIN_WIDTH, 1.0, it) { w -> wrap(1.0, w) } }
+            if (extra != null) {
+                val extended = slots + extra
+                wrap(1.0, 1.0, extended)?.let { return it }
+                wrap(1.0, MIN_WIDTH, extended)?.let {
+                    return largest(MIN_WIDTH, 1.0, it) { w -> wrap(1.0, w, extended) }
+                }
+            }
             val floor = min(1.0, max(0.65, MIN_EM.toDouble() / dominant.font.size2D))
             val smallest = wrap(floor, MIN_WIDTH) ?: return null
             val shrunk = largest(floor, 1.0, smallest) { size -> wrap(size, MIN_WIDTH) }

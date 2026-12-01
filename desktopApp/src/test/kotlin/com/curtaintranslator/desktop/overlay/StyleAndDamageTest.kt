@@ -114,7 +114,7 @@ class StyleAndDamageTest {
         val natural = cases().first { (_, p) -> p.lines.all { it.isNotEmpty() } && p.font == base.font }
         assertTrue(natural.second.lines.joinToString(" ").length > b.text.length)
         val shrunk = cases().first { (_, p) -> p.font.size2D < base.font.size2D - 1f }
-        assertEquals(0.8, shrunk.second.minWidthScale, 0.001)
+        assertEquals(0.85, shrunk.second.minWidthScale, 0.001)
         for ((n, p) in listOf(natural, shrunk)) {
             assertTrue(p.runFonts.all { it.size2D == p.font.size2D })
             assertEquals(List(n) { "tall" }.joinToString(" "), p.lines.joinToString(" "))
@@ -154,6 +154,167 @@ class StyleAndDamageTest {
         assertTrue((0 until p.pixels.width).any { x ->
             (0 until p.pixels.height).any { y -> p.pixels.getRGB(x, y) == Color.WHITE.rgb }
         })
+    }
+
+    private fun listItem(dark: Boolean): OcrTextBlock {
+        val paper = if (dark) Color(28, 29, 32) else Color.WHITE
+        val ink = if (dark) Color.WHITE else Color.BLACK
+        fill(paper)
+        val bullet = word("•", 4, 55, color = ink)
+        val label = word("Note:", 30, 55, bold = true, color = ink)
+        val body = word("paragraph", 150, 55, color = ink)
+        // One OCR word straddles the boundary between two foreground colours.
+        val half = body.bounds
+        val g = image.createGraphics()
+        try {
+            g.clip = Rectangle(half.left.toInt(), half.top.toInt(), half.width.toInt() / 2, half.height.toInt())
+            g.color = paper; g.fill(g.clip)
+            g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+            g.color = blue
+            g.fill(TextLayout("paragraph", Font("Georgia", Font.PLAIN, 32), frc)
+                .getOutline(AffineTransform.getTranslateInstance(150.0, 55.0)))
+        } finally { g.dispose() }
+        val regular = word("continues", 340, 55, color = ink)
+        fill(if (dark) Color.DARK_GRAY else Color.LIGHT_GRAY, Rectangle(510, 22, 79, 43))
+        val code = word("153", 517, 55, color = ink)
+        return block(listOf(bullet, label, body, regular, code))
+    }
+
+    @Test fun mixedListItemTranslatesAsOneBlockInBothThemes() {
+        for (dark in listOf(true, false)) {
+            val b = listItem(dark)
+            for (separator in listOf(":", "—")) {
+                val target = "First try$separator it works"
+                val p = assertNotNull(ReadingPatchBuilder.build(image, b, target, 1f, 1f))
+                assertEquals(target, p.lines.joinToString(" "))
+                assertFalse(p.font.isBold)
+                assertEquals(listOf(true, false), p.runFonts.map { it.isBold }.distinct())
+            }
+            val unlabelled = assertNotNull(ReadingPatchBuilder.build(image, b, "Note the result", 1f, 1f))
+            assertTrue(unlabelled.runFonts.none { it.isBold })
+        }
+    }
+
+    @Test fun oneContaminatedSideOnEveryWordStillHasIndependentPaperEvidence() {
+        fill(Color.DARK_GRAY)
+        val row = listOf(word("Note:", 10, 52, bold = true, color = Color.WHITE),
+            word("paragraph", 150, 52, color = Color.WHITE))
+        for (w in row) {
+            val r = w.bounds
+            fill(blue, Rectangle(r.left.toInt(), r.top.toInt() - 1, r.width.toInt(), 1))
+        }
+        assertNotNull(ReadingPatchBuilder.build(image, block(row), "Try: this", 1f, 1f))
+    }
+
+    @Test fun colouredLabelKeepsItsInkOnlyUpToTheTranslatedDelimiter() {
+        fill(Color.WHITE)
+        val b = block(listOf(word("Nota—", 12, 52, color = blue), word("paragraph", 160, 52)))
+        val p = assertNotNull(ReadingPatchBuilder.build(image, b, "First try:ok", 1f, 1f))
+        assertEquals(listOf(blue.rgb, Color.BLACK.rgb), p.lineInks)
+        val plain = assertNotNull(ReadingPatchBuilder.build(image, b, "No label", 1f, 1f))
+        assertEquals(listOf(Color.BLACK.rgb), plain.lineInks)
+    }
+
+    @Test fun bodyWeightCountsCharactersAcrossInkColours() {
+        fill(Color.WHITE)
+        val b = block(listOf(word("Heading:", 10, 52, bold = true), word("ink", 210, 52),
+            word("pages", 290, 52, color = blue), word("more", 420, 52, color = Color.RED)))
+        val p = assertNotNull(ReadingPatchBuilder.build(image, b, "Title: body", 1f, 1f))
+        assertFalse(p.font.isBold)
+        assertEquals(listOf(true, false), p.runFonts.map { it.isBold }.distinct())
+        assertEquals(listOf(Color.BLACK.rgb), p.lineInks)
+    }
+
+    @Test fun ditheringAndGradientInsideACleanRimAreStillUnsafe() {
+        for (gradient in listOf(false, true)) {
+            fill(Color.WHITE)
+            val w = word("Panel", 24, 55)
+            val r = w.bounds
+            for (x in r.left.toInt() until r.right.toInt()) for (y in r.top.toInt() until r.bottom.toInt()) {
+                val color = if (gradient) Color((x - r.left.toInt()) * 255 / r.width.toInt(), 30, 80)
+                    else if ((x + y) % 2 == 0) blue else Color.WHITE
+                image.setRGB(x, y, color.rgb)
+            }
+            assertNull(ReadingPatchBuilder.build(image, block(listOf(w)), "Text", 1f, 1f))
+        }
+    }
+
+    @Test fun selectionUnderOneWordIsNotFlattenedIntoThePage() {
+        fill(Color.WHITE)
+        val first = word("Reading", 8, 52)
+        fill(blue, Rectangle(162, 20, 82, 40))
+        val selected = word("this", 168, 52, color = Color.WHITE)
+        val last = word("paragraph", 265, 52)
+        assertNull(ReadingPatchBuilder.build(image, block(listOf(first, selected, last)), "Read", 1f, 1f))
+    }
+
+    @Test fun aContinuousNeutralSelectionIsNotTwoIndependentCodeChips() {
+        fill(Color.WHITE)
+        val first = word("Reading", 8, 52)
+        fill(Color.LIGHT_GRAY, Rectangle(162, 20, 183, 40))
+        val selected = listOf(word("this", 168, 52), word("word", 250, 52))
+        val last = word("paragraph", 460, 52)
+        assertNull(ReadingPatchBuilder.build(image, block(listOf(first) + selected + last), "Read", 1f, 1f))
+    }
+
+    @Test fun anExtraLineRequiresBothClearPixelsAndClearOcrGeometry() {
+        fill(Color.WHITE)
+        val b = block(listOf(word("Reading", 8, 52)))
+        val free = PatchContext(bottomLimit = image.height)
+        val cache = PatchReuse()
+        fun render(n: Int, context: PatchContext) = ReadingPatchBuilder.build(image, b,
+            List(n) { "tall" }.joinToString(" "), 1f, 1f, context, cache)
+        val base = assertNotNull(render(1, free))
+        val close = PatchContext(bottomLimit = base.box.maxY.toInt() + 2)
+        val (n, expanded) = (2..12).firstNotNullOf { n ->
+            render(n, free)?.takeIf { it.lines.size == 2 && render(n, close) != null }?.let { n to it }
+        }
+        assertEquals(base.font.size2D, expanded.font.size2D)
+        assertTrue(expanded.runFonts.all { it.size2D == base.font.size2D })
+        val heights = (0 until expanded.pixels.height).filter { y ->
+            (0 until expanded.pixels.width).any { x -> expanded.pixels.getRGB(x, y) == Color.BLACK.rgb }
+        }.partition { it < base.box.height }
+        assertTrue(heights.second.isNotEmpty())
+        assertTrue(kotlin.math.abs(heights.first.size - heights.second.size) <= 2)
+        val small = assertNotNull(render(n, close))
+        assertTrue(small.font.size2D < base.font.size2D && small.minWidthScale >= 0.85)
+        assertEquals(base.box, small.box)
+        fill(blue, Rectangle(base.box.x, base.box.maxY.toInt() + 2, 1, 1))
+        assertEquals(small.box, assertNotNull(render(n, free)).box, "cached overflow covered a new mark")
+    }
+
+    @Test fun allBlocksUseThePageVoteIncludingVerbatimRuns() {
+        fill(Color.WHITE)
+        val body = block(listOf(word("Reading", 10, 55)))
+        val second = block(listOf(word("pages", 12, 100)))
+        val g = image.createGraphics()
+        val shape = TextLayout("123", Font("Consolas", Font.PLAIN, 32), frc)
+            .getOutline(AffineTransform.getTranslateInstance(400.0, 100.0))
+        try { g.color = Color.BLACK; g.fill(shape) } finally { g.dispose() }
+        val r = shape.bounds
+        val code = block(listOf(OcrWord(BoundingBox(r.x.toFloat(), r.y.toFloat(), r.maxX.toFloat(), r.maxY.toFloat()), "123")))
+        val blocks = listOf(code, body, second)
+        val voter = FontFamilyVote()
+        val page = voter.forPage(image, blocks, 1f, 1f)
+        val rendered = blocks.map { b -> assertNotNull(ReadingPatchBuilder.build(image, b, b.text, 1f, 1f, page.contextFor(b))) }
+        assertEquals(1, rendered.flatMap { it.runFonts }.map { it.family }.distinct().size)
+        assertEquals(Font("Georgia", Font.PLAIN, 32).family, rendered.last().font.family)
+        assertEquals(second.bounds.top.toInt(), page.contextFor(body).bottomLimit)
+        assertSame(page.family, voter.forPage(image, blocks.reversed(), 1f, 1f).family)
+        assertNotSame(page.family, voter.forPage(image, listOf(code), 1f, 1f).family)
+    }
+
+    @Test fun rejectionEventContainsOnlyTheReasonCodeAndAggregateMeasurements() {
+        fill(Color.WHITE)
+        val b = block(listOf(word("Secret", 10, 52)))
+        val r = b.bounds
+        for (y in r.top.toInt()-1..r.bottom.toInt()) for (x in r.left.toInt()-1..r.right.toInt())
+            image.setRGB(x, y, if ((x + y) % 2 == 0) blue.rgb else Color.WHITE.rgb)
+        var event = ""
+        assertNull(ReadingPatchBuilder.build(image, b, "Private", 1f, 1f, PatchContext(),
+            onDiagnostic = { event = it.logEvent() }))
+        assertTrue(Regex("""event=patch_rejected reason=paper lines=1 chars=6 inks=\d+ paperShare=[0-9.]+ rimFlat=(true|false)""")
+            .matches(event), event)
     }
 
     @Test fun moderateExpansionCondensesWidthBeforeSacrificingCapHeight() {
@@ -235,6 +396,14 @@ class StyleAndDamageTest {
         val x = ((w.bounds.left + w.bounds.right) / 2f).toInt()
         fill(Color.BLACK, Rectangle(x, 0, 2, image.height))
         assertNull(ReadingPatchBuilder.build(image, block(listOf(w)), "Lecture", 1f, 1f))
+    }
+
+    @Test fun aSingleClippedGlyphCornerIsNotAStrokeAcrossTheWord() {
+        fill(Color.WHITE)
+        val w = word("Reading", 30, 55)
+        val r = w.bounds
+        fill(Color.BLACK, Rectangle(r.left.toInt() - 1, r.top.toInt() - 1, 2, 2))
+        assertNotNull(ReadingPatchBuilder.build(image, block(listOf(w)), "Read", 1f, 1f))
     }
 
     @Test fun aBlackRimOutsideAWhiteWordIsNotEvidenceForBlackPaper() {
