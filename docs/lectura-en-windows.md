@@ -28,6 +28,14 @@ Los fotogramas contienen toda la pantalla del monitor seleccionado y **solo se g
 - Un sondeo breve compara la página con el fotograma del OCR. Cada bloque debe coincidir en su posición fija o desplazada antes de pintarse. Si no hay coincidencia, se oculta hasta el siguiente resultado, también cuando hay una respuesta tardía. Con el escaneo automático desactivado hay que volver a escanear manualmente.
 - Una traducción ya conocida se puede mostrar antes de que termine el resto del lote. La caché de dibujo está limitada a 2 millones de píxeles y 180 entradas. Solo reutiliza una máscara si coincide el texto traducido, la geometría relativa y la huella del papel y las letras. Un nombre que el motor devuelve idéntico no se considera un fallo. Una respuesta ausente sí: se reintenta con espera creciente (1–15 s si la página no cambia).
 
+## Cambios del 01-12-2026
+
+- **Listas y párrafos con estilos mezclados se traducen.** Un bloque con viñeta, etiqueta en negrita, enlace o código sobre fondo liso ya no se queda en el original. El estilo base es el que ocupa más texto; una etiqueta inicial como «Primer intento:» conserva su negrita en la etiqueta traducida.
+- **Misma letra en toda la página.** Se elige una sola familia por página (con preferencia por Segoe UI si encaja casi igual) y todas las líneas de un bloque tienen el mismo tamaño. Una línea extra solo se usa, al mismo tamaño, si debajo hay fondo libre; si no, el bloque entero se reduce por igual.
+- **Iconos y puntos de estado se respetan.** Un punto de color dentro de una línea no se borra como si fuera texto.
+- **Scroll más ligero.** Las franjas que detectan el scroll se capturan con GDI, sin esperar a las capturas completas. Con la página quieta, la captura completa baja a una comprobación cada ~0,9 s; un scroll o un cambio sobre el texto traducido la despierta al momento. El OCR corre con prioridad «por encima de lo normal».
+- **Registro:** `patch_rejected` añade `reason`, `lines`, `chars`, `inks`, `paperShare` y `rimFlat` (sin texto). `tracking` añade `stripCaptureMs` y la cadencia real de las franjas.
+
 ## Cambios del 30-11-2026 (realtime v2)
 
 - **Scroll sin esperar al traductor.** Un bloque ya traducido sigue al texto en cuanto se verifica el desplazamiento, sin repetir el OCR ni la traducción. El texto que aparece al hacer scroll se reconoce enseguida, aunque el traductor siga respondiendo a un lote anterior. Una respuesta tardía de otra página, otro par de idiomas, otro motor o modelo, u otro monitor nunca se pinta.
