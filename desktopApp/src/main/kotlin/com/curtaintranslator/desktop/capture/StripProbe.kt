@@ -108,8 +108,8 @@ internal class StripConflicts {
  * the rows of each patch decide whether its fixed or shifted placement fits. */
 internal class StripRegistration(frame: CapturedFrame, samples: List<StripRows>, full: Probe? = null,
                                 stripArrivedLast: Boolean = true, conflicts: StripConflicts = StripConflicts()) {
-    private class Lane(old: StripRows, now: StripRows, overlapEnd: Long?, newerFull: Boolean,
-                       conflicts: StripConflicts) {
+    private class Lane(private val source: BufferedImage, old: StripRows, now: StripRows, overlapEnd: Long?,
+                       newerFull: Boolean, conflicts: StripConflicts) {
         val column = now.column
         private val a = old.hashes
         private val b = now.hashes
@@ -119,6 +119,34 @@ internal class StripRegistration(frame: CapturedFrame, samples: List<StripRows>,
         val shift by lazy { if (overlapEnd == null) proposedShift else null }
         val disputed = conflicts.observe(column,now.startNs,overlapEnd,changes?.runs.orEmpty())
         fun conflictAt(box: Rectangle) = disputed?.nextSetBit(maxOf(0,box.y))?.let { it >= 0 && it < box.y+box.height } == true
+
+        /** Called only after all row fingerprints matched at dy. Inspect the part of the
+         * verified source inside the patch: texture elsewhere in the column is not evidence. */
+        private fun hasMoveEvidence(box: Rectangle, dy: Int): Boolean {
+            val left = maxOf(column.x,box.x)
+            val right = minOf(column.x+column.width,box.x+box.width)
+            if (left >= right) return false
+            val y = box.y
+            val end = y+box.height
+            if (left == column.x && right == column.x+column.width && (y+1 until end).any { a[it] != a[y] }) return true
+
+            val packed = IncrementalOcr.packed(source)
+            fun rgb(x: Int, row: Int) = (packed?.get(row*source.width+x) ?: source.getRGB(x,row)) and 0xffffff
+            val first = rgb(left,y)
+            for (row in y until end) for (x in left until right) if (rgb(x,row) != first) return true
+
+            // A one-scanline rule has no interior vertical contrast. Require BOTH ink
+            // edges to travel with it, and not simply land on paper already of that colour.
+            val target = y+dy
+            if (box.height != 1 || left != column.x || right != column.x+column.width) return false
+            if (y <= 0 || y+1 >= a.size || target <= 0 || target+1 >= b.size) return false
+            if (a[y-1] != b[target-1] || a[y+1] != b[target+1]) return false
+            if (a.indices.any { it != y && a[it] == a[y] } || b.indices.any { it != target && b[it] == b[target] }) return false
+            return (left until right).any { x ->
+                val paper = rgb(x,y-1)
+                paper != first && paper == rgb(x,y+1) && rgb(x,target) != first
+            }
+        }
 
         fun offset(box: Rectangle, sampled: Boolean): Int? {
             if (conflictAt(box)) return null
@@ -130,8 +158,8 @@ internal class StripRegistration(frame: CapturedFrame, samples: List<StripRows>,
             val moved = y+dy >= 0 && end+dy <= b.size && (y until end).all { a[it] == b[it+dy] }
             return when {
                 fixed && !moved -> 0
-                moved && !fixed && sampled -> shift
-                else -> null // Both or neither: only a full frame can resolve the off-strip ink.
+                moved && !fixed && sampled && shift != null && hasMoveEvidence(box,dy) -> dy
+                else -> null // Ambiguous or uninformative: wait for full-frame verification.
             }
         }
     }
@@ -139,7 +167,7 @@ internal class StripRegistration(frame: CapturedFrame, samples: List<StripRows>,
         val after = full == null || s.startNs >= full.endNs
         val before = full != null && s.endNs <= full.timeNs
         val overlapEnd = if (!before && !after && full != null) maxOf(full.endNs,s.endNs) else null
-        Lane(s.column.rows(frame.image),s,overlapEnd,before && !(after && stripArrivedLast),conflicts)
+        Lane(frame.image,s.column.rows(frame.image),s,overlapEnd,before && !(after && stripArrivedLast),conflicts)
     }
     val hasConflict = lanes.any { it.disputed != null }
     val changed = hasConflict || lanes.any { (it.changes?.count ?: 0) > 0 }

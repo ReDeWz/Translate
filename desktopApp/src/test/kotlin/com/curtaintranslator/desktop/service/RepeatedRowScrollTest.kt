@@ -53,15 +53,16 @@ class RepeatedRowScrollTest {
         return frame
     }
 
-    private inner class Replay(val test: TestScope, val anchor: CapturedFrame = table(0)) {
+    private inner class Replay(val test: TestScope, val anchor: CapturedFrame = table(0), val scrollOnRescan: Int? = null) {
         var live = anchor
         var probes = 0
         val draws = mutableListOf<Map<String,Int>>()
         val rows = mapOf("Header" to 30,"Repeated" to REPEATED,"Adjacent" to REPEATED+ROW,"Landmark" to LANDMARK)
         val reader = ScanCoordinator(test.backgroundScope,TranslationRoute("es","en",FAST_WEB),
             TranslationQueue(test.backgroundScope),provider { error("local translations only") },
-            recognize = { Recognition(rows.map { (label,y) ->
-                val block = ScriptedScreen.block(y,"source $y")
+            recognize = { probe -> Recognition(rows.map { (label,originalY) ->
+                val dy = if (label == "Header" || probe.frame === anchor) 0 else -(scrollOnRescan ?: 0)
+                val block = ScriptedScreen.block(originalY+dy,"source $originalY")
                 val box = block.bounds.copy(left=0f,right=anchor.image.width.toFloat())
                 Candidate(block.copy(bounds=box,lines=listOf(listOf(OcrWord(box,block.text)))),label)
             },rows.size,1) },
@@ -73,7 +74,7 @@ class RepeatedRowScrollTest {
             },
             view = { ReadingView(490f,500f,ABOVE_TRANSLATED,80f) },
             show = { u -> draws += u.scene.patches.associate { it.lines.single() to it.box.y } },
-            automatic = { false },nowNs = { test.testScheduler.currentTime*1_000_000L })
+            automatic = { scrollOnRescan != null },nowNs = { test.testScheduler.currentTime*1_000_000L })
 
         init {
             anchor.readStrips = { _,columns ->
@@ -159,6 +160,67 @@ class RepeatedRowScrollTest {
         assertEquals(0,motion.offset(header),"only the fixed position matches")
         assertEquals(-ROW,motion.offset(Rectangle(0,LANDMARK,header.width,1)),"only the shifted position matches")
         assertNull(motion.offset(Rectangle(0,260,header.width,ROW+1)),"the hover spoils both positions")
+    }
+
+    private fun toolbarTable(scroll: Int, hovered: Boolean): CapturedFrame {
+        val frame = table(scroll)
+        val label = Rectangle(0,30,frame.image.width,10)
+        val strip = StripColumn.plan(frame,listOf(label)).single()
+        val sampled = strip.x until strip.x+strip.width
+        for (y in 0 until 80) for (x in 0 until frame.image.width) {
+            val ink = when {
+                hovered && y in 32..35 && x in sampled -> 0x555555
+                x !in sampled && y in 32..37 && x%5 < 3 -> 0xeeeeee // Fixed words on either side of the gap.
+                x !in sampled && y in 12..14 && x%3 == 0 -> 0xaaaaaa // Unrelated ink at the proposed target.
+                else -> 0x141414
+            }
+            frame.image.setRGB(x,y,ink)
+        }
+        // Vertical strokes: every sampled scanline has the same hash, but contains real ink transitions.
+        for (y in LANDMARK-scroll until LANDMARK-scroll+10) for (x in sampled)
+            frame.image.setRGB(x,y,if (x%5 < 2) 0xf0f0f0 else 0x141414)
+        return frame
+    }
+
+    @Test fun hoverOnToolbarWhitespaceCannotMoveFixedWordsWithTheBody() = runTest {
+        val r = Replay(this,toolbarTable(0,false),scrollOnRescan=ROW)
+        r.live = toolbarTable(ROW,true)
+        val label = Rectangle(0,30,r.anchor.image.width,10)
+        val col = StripColumn.plan(r.anchor,listOf(label)).single()
+        val gap = Rectangle(col.x,label.y,col.width,label.height)
+        assertFalse(FrameMotion.sameRegion(r.anchor.image,r.live.image,gap,0))
+        assertTrue(FrameMotion.sameRegion(r.anchor.image,r.live.image,gap,-ROW))
+        assertFalse(FrameMotion.sameRegion(r.anchor.image,r.live.image,label,-ROW))
+
+        val probes = r.probes
+        val before = r.draws.size
+        r.tick(10)
+        assertEquals(probes+1,r.probes)
+        assertTrue(r.draws.size > before)
+        assertNull(r.draws.last()["Header"],"blank paper must not authorize a move")
+        r.tick(40)
+        assertTrue(r.draws.drop(before).all { "Header" !in it })
+        // The hover persists. Authoritative full-frame recognition can lay out the fixed words anew.
+        r.reader.offer(Probe(r.live,testScheduler.currentTime*1_000_000L)); runCurrent()
+        assertEquals(label.y,r.draws.last()["Header"])
+        assertTrue(r.draws.none { it["Header"] == label.y-ROW })
+    }
+
+    @Test fun matchingBodyInkMovesEvenWhenEveryScanlineHasTheSamePattern() = runTest {
+        val r = Replay(this,toolbarTable(0,false))
+        r.live = toolbarTable(ROW,true)
+        r.tick(10) // No new full frame.
+        assertEquals(LANDMARK-ROW,r.draws.last()["Landmark"])
+    }
+
+    @Test fun aOneScanlineMatchNeedsAnInkTransitionNotJustMatchingPaper() {
+        val anchor = toolbarTable(0,false)
+        val live = toolbarTable(ROW,true)
+        val labelRow = Rectangle(0,33,anchor.image.width,1)
+        val col = StripColumn.plan(anchor,listOf(labelRow)).single()
+        val motion = StripRegistration(anchor,listOf(col.rows(live.image)))
+        assertEquals(listOf(-ROW),motion.shifts())
+        assertNull(motion.offset(labelRow))
     }
 
     @Test fun staticTableKeepsAllRepeatedRowPatchesInPlaceAcrossProbes() = runTest {
