@@ -1,0 +1,120 @@
+package com.curtaintranslator.desktop.service
+
+import com.curtaintranslator.desktop.capture.*
+import com.curtaintranslator.desktop.translation.TranslationEngineType.FAST_WEB
+import com.curtaintranslator.shared.model.CurtainDirection.ABOVE_TRANSLATED
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.*
+import java.awt.Rectangle
+import java.awt.image.BufferedImage
+import kotlin.test.*
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class RepeatedRowScrollTest {
+    private companion object {
+        const val ROW = 20
+        const val REPEATED = 200
+        const val LANDMARK = 320
+    }
+
+    /** One wide table column. The middle of each repeated cell has the same ink pattern;
+     * its little ID glyph at the left edge (outside the camera strip) changes every row. */
+    private fun table(scroll: Int): CapturedFrame {
+        val frame = ScriptedScreen.probe(scroll).frame
+        for (y in 0 until frame.image.height) {
+            val source = y+scroll
+            if (source !in 140 until 280) continue
+            val line = source % ROW
+            for (x in 0 until frame.image.width) {
+                val ink = if (x < 12) line in 2..8 && (((source/ROW) shr (x/3)) and 1) != 0
+                          else line in 2..8 && (x+line)%7 < 2
+                frame.image.setRGB(x,y,if (ink) 0xf0f0f0 else 0x141414)
+            }
+        }
+        return frame
+    }
+
+    private inner class Replay(val test: TestScope) {
+        val anchor = table(0)
+        var live = anchor
+        var probes = 0
+        val draws = mutableListOf<Map<String,Int>>()
+        val rows = mapOf("Repeated" to REPEATED,"Adjacent" to REPEATED+ROW,"Landmark" to LANDMARK)
+        val reader = ScanCoordinator(test.backgroundScope,TranslationRoute("es","en",FAST_WEB),
+            TranslationQueue(test.backgroundScope),provider { error("local translations only") },
+            recognize = { Recognition(rows.map { (label,y) ->
+                val block = ScriptedScreen.block(y,"source $y")
+                val box = block.bounds.copy(left=0f,right=anchor.image.width.toFloat())
+                Candidate(block.copy(bounds=box,lines=listOf(listOf(OcrWord(box,block.text)))),label)
+            },rows.size,1) },
+            prepare = { _,c,label ->
+                val y = c.block.bounds.top.toInt()
+                val w = anchor.image.width
+                listOf(ScriptedScreen.patch(y,label).copy(box=Rectangle(0,y,w,10),
+                    pixels=BufferedImage(w,10,BufferedImage.TYPE_INT_RGB)))
+            },
+            view = { ReadingView(490f,500f,ABOVE_TRANSLATED,80f) },
+            show = { u -> draws += u.scene.patches.associate { it.lines.single() to it.box.y } },
+            automatic = { false },nowNs = { test.testScheduler.currentTime*1_000_000L })
+
+        init {
+            anchor.readStrips = { _,columns ->
+                probes++
+                val col = columns.single()
+                check(col.x >= 12)
+                listOf(col.rows(live.image))
+            }
+            reader.offer(Probe(anchor,0)); test.runCurrent()
+            assertEquals(rows,draws.last())
+        }
+
+        fun tick(ms: Long) { test.advanceTimeBy(ms); test.runCurrent() }
+    }
+
+    @Test fun oneRowScrollCannotKeepThePredecessorOverAnIdenticalSampledCell() = runTest {
+        val r = Replay(this)
+        r.live = table(ROW)
+        val cell = Rectangle(0,REPEATED,r.anchor.image.width,10)
+        val sampled = StripColumn.plan(r.anchor,listOf(cell)).single()
+        val stripCell = Rectangle(sampled.x,cell.y,sampled.width,cell.height)
+        assertTrue(FrameMotion.sameRegion(r.anchor.image,r.live.image,stripCell,0))
+        assertFalse(FrameMotion.sameRegion(r.anchor.image,r.live.image,cell,0))
+        assertTrue(FrameMotion.sameRegion(r.anchor.image,r.live.image,cell,-ROW))
+
+        val before = r.draws.size
+        r.tick(12) // Only the strip camera gets the new pixels.
+        assertEquals(LANDMARK-ROW,r.draws.last()["Landmark"],"the same lane detected the scroll")
+        assertTrue(r.draws.drop(before).all { draw ->
+            draw["Repeated"] == null || draw["Repeated"] == REPEATED-ROW
+        },"an identical sampled cell is not evidence that the whole row stayed put")
+
+        r.reader.offer(Probe(r.live,testScheduler.currentTime*1_000_000L)); runCurrent()
+        assertEquals(REPEATED-ROW,r.draws.last()["Repeated"],"the full-width pixels confirm the correct row")
+    }
+
+    @Test fun sparseLandmarksStillEstablishScrollBetweenRepeatedCells() {
+        val frame = table(0)
+        val box = Rectangle(0,REPEATED,frame.image.width,10)
+        val col = StripColumn.plan(frame,listOf(box)).single()
+        val moved = table(ROW)
+        fun marker(y: Int) = when (y) { 140 -> 0xabcdef; 320 -> 0x998877; else -> 0x141414 }
+        // Only four sampled scanlines differ, but each of the two distinctive moving
+        // landmarks supplies three independent row triples to the lane's shift vote.
+        for (y in 0 until frame.image.height) for (x in col.x until col.x+col.width) {
+            frame.image.setRGB(x,y,marker(y))
+            moved.image.setRGB(x,y,marker(y+ROW))
+        }
+        val registration = StripRegistration(frame,listOf(col.rows(moved.image)))
+        assertEquals(listOf(-ROW),registration.shifts())
+        assertNull(registration.offset(box),"identical paper at both positions cannot verify a row ID")
+    }
+
+    @Test fun staticTableKeepsAllRepeatedRowPatchesInPlaceAcrossProbes() = runTest {
+        val r = Replay(this)
+        val before = r.draws.lastIndex
+        val captures = r.probes
+        r.tick(1200)
+        assertTrue(r.probes > captures)
+        assertTrue(r.draws.drop(before).all { it == r.rows })
+    }
+}

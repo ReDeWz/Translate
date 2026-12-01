@@ -55,12 +55,15 @@ object ScrollEstimator {
         if (anchor.size != current.size) return null
         fun landmark(rows: IntArray, y: Int) =
             (rows[y].toLong()*1_000_003 + rows[y+1])*1_000_003 + rows[y+2]
+        // A stationary repeated motif is not evidence that a blinking control scrolled.
+        // Count displaced landmark triples, not individual differing scanlines.
         return vote(anchor.size, { y -> anchor[y] == anchor[y+1] && anchor[y] == anchor[y+2] },
-            { y -> landmark(anchor,y) }, { y -> landmark(current,y) })
+            { y -> landmark(anchor,y) }, { y -> landmark(current,y) },
+            { y -> (0..2).any { anchor[y+it] != current[y+it] } })
     }
 
     private inline fun vote(h: Int, flat: (Int) -> Boolean, anchorKey: (Int) -> Long,
-                            currentKey: (Int) -> Long): Int? {
+                            currentKey: (Int) -> Long, eligible: (Int) -> Boolean = { true }): Int? {
         val index = HashMap<Long,MutableList<Int>>()
         for (y in 0 until h - 2) {
             if (flat(y)) continue
@@ -69,6 +72,7 @@ object ScrollEstimator {
         }
         val votes = IntArray(2*h + 1)
         for (y in 0 until h - 2) {
+            if (!eligible(y)) continue
             val matches = index[currentKey(y)] ?: continue
             if (matches.size <= 8) for (old in matches) if (old != y) votes[h + old - y]++
         }

@@ -56,6 +56,8 @@ internal class StripRows(val column: StripColumn, val hashes: IntArray,
     fun during(start: Long, end: Long) = StripRows(column,hashes,start,end)
 }
 
+private class LaneScroll(val dy: Int, val band: IntRange)
+
 /** A caret above a paragraph and a spinner below it do not change the intervening rows. */
 private class RowChanges(a: IntArray, b: IntArray) {
     val runs = mutableListOf<IntRange>()
@@ -71,16 +73,30 @@ private class RowChanges(a: IntArray, b: IntArray) {
             count += y-first
         }
     }
-    fun isLocal(a: IntArray, b: IntArray): Boolean {
-        if (count == 0) return true
-        if (count > maxOf(12,a.size/20) || runs.zipWithNext().count { (x,y) -> y.first-x.last > 12 } > 3) return false
-        val shift = ScrollEstimator.stripShift(a,b) ?: return true
-        // Repeated stationary lines elsewhere can vote for a spurious nonzero shift. Only
-        // corresponding rows inside the actual damage distinguish motion from local animation.
-        var matches = 0
-        for (r in runs) for (y in r) if (y+shift in a.indices && b[y] == a[y+shift] && ++matches >= 6) return false
-        return true
+    fun scroll(a: IntArray, b: IntArray): LaneScroll? {
+        if (count == 0) return null
+        val shift = ScrollEstimator.stripShift(a,b) ?: return null
+        // Bound the motion using correspondences, not unrelated damage elsewhere in the lane.
+        var top = a.size
+        var bottom = -1
+        for (r in runs) for (y in r) {
+            val source = y+shift
+            if (source !in a.indices || b[y] != a[source]) continue
+            top = minOf(top,y,source)
+            bottom = maxOf(bottom,y,source)
+        }
+        if (bottom < top) return null
+        // Repeated cells may continue beyond the last distinctive landmark. Stop at
+        // the first row inconsistent with this displacement (e.g. a fixed header).
+        fun follows(y: Int) = y-shift in b.indices && a[y] == b[y-shift]
+        while (top > 0 && follows(top-1)) top--
+        while (bottom < a.lastIndex && follows(bottom+1)) bottom++
+        return LaneScroll(-shift,top..bottom)
     }
+
+    fun isLocal(a: IntArray, b: IntArray): Boolean =
+        count <= maxOf(12,a.size/20) && runs.zipWithNext().count { (x,y) -> y.first-x.last > 12 } <= 3 &&
+            scroll(a,b) == null
 
     fun touches(box: Rectangle) = runs.any { it.first < box.y+box.height && box.y <= it.last }
 }
@@ -114,15 +130,23 @@ internal class StripRegistration(frame: CapturedFrame, samples: List<StripRows>,
         private val a = old.hashes
         private val b = now.hashes
         val changes = if (newerFull) null else RowChanges(a,b)
-        val disputed = conflicts.observe(column,now.startNs,overlapEnd,changes?.runs.orEmpty())
+        private val scroll by lazy { changes?.scroll(a,b) }
+        // An overlapping exposure can dispute the band but cannot authorize a placement.
+        val disputed = conflicts.observe(column,now.startNs,overlapEnd,
+            if (overlapEnd == null) emptyList() else changes?.runs.orEmpty() + listOfNotNull(scroll?.band))
         fun conflictAt(box: Rectangle) = disputed?.nextSetBit(maxOf(0,box.y))?.let { it >= 0 && it < box.y+box.height } == true
-        val shift by lazy { if (overlapEnd != null) null else ScrollEstimator.stripShift(a,b)?.let { -it } }
+        val shift by lazy { if (overlapEnd != null) null else scroll?.dy }
 
         fun offset(box: Rectangle, sampled: Boolean): Int? {
             val y = box.y
             val end = y+box.height
             if (conflictAt(box)) return null
-            if (changes?.touches(box) != true) return 0
+            if (changes?.touches(box) != true) {
+                // In a moving band identical sampled ink cannot identify which row owns
+                // the off-strip words. Leave them original until a full frame verifies.
+                val band = scroll?.band
+                return if (band != null && y <= band.last && end > band.first) null else 0
+            }
             if (!sampled || y < 0 || end > a.size) return null
             val rows = y until end
             // Inside a changed band, blank rows alone cannot locate a sprite.
