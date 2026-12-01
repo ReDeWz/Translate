@@ -153,7 +153,9 @@ internal class DesktopReadingSession(
                 }
                 // Manual mode still verifies displayed pixels; only automatic mode schedules
                 // recognition of newly exposed text. Snipping/stop cancels the entire session.
-                delay(45)
+                // Full exposures are paced by strip activity: quiet strips wait for the exact
+                // check, strip motion wakes verification promptly.
+                coordinator.awaitNextFullProbe()
             } while (isActive)
         }
     }
