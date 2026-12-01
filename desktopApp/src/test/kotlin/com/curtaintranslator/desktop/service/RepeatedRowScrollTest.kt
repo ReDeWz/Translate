@@ -34,12 +34,30 @@ class RepeatedRowScrollTest {
         return frame
     }
 
-    private inner class Replay(val test: TestScope) {
-        val anchor = table(0)
+    /** Exactly two moving landmarks in this strip. The hover interrupts any contiguous
+     * shifted match between the lower landmarks and the repeated row at y=200. */
+    private fun interruptedTable(scroll: Int): CapturedFrame {
+        val frame = table(scroll)
+        val box = Rectangle(0,REPEATED,frame.image.width,10)
+        val col = StripColumn.plan(frame,listOf(box)).single()
+        for (y in 0 until frame.image.height) {
+            val ink = when {
+                y < 90 -> 0x100000+y // Fixed, distinctive header.
+                scroll != 0 && y == 260 -> 0x663344
+                y+scroll == LANDMARK -> 0xabcdef
+                y+scroll == 380 -> 0x998877
+                else -> 0x141414
+            }
+            for (x in col.x until col.x+col.width) frame.image.setRGB(x,y,ink)
+        }
+        return frame
+    }
+
+    private inner class Replay(val test: TestScope, val anchor: CapturedFrame = table(0)) {
         var live = anchor
         var probes = 0
         val draws = mutableListOf<Map<String,Int>>()
-        val rows = mapOf("Repeated" to REPEATED,"Adjacent" to REPEATED+ROW,"Landmark" to LANDMARK)
+        val rows = mapOf("Header" to 30,"Repeated" to REPEATED,"Adjacent" to REPEATED+ROW,"Landmark" to LANDMARK)
         val reader = ScanCoordinator(test.backgroundScope,TranslationRoute("es","en",FAST_WEB),
             TranslationQueue(test.backgroundScope),provider { error("local translations only") },
             recognize = { Recognition(rows.map { (label,y) ->
@@ -107,6 +125,40 @@ class RepeatedRowScrollTest {
         val registration = StripRegistration(frame,listOf(col.rows(moved.image)))
         assertEquals(listOf(-ROW),registration.shifts())
         assertNull(registration.offset(box),"identical paper at both positions cannot verify a row ID")
+    }
+
+    @Test fun independentHoverCannotShieldAnAmbiguousRowFromTheFirstScrollUpdate() = runTest {
+        val r = Replay(this,interruptedTable(0))
+        r.live = interruptedTable(ROW)
+        val cell = Rectangle(0,REPEATED,r.anchor.image.width,10)
+        val col = StripColumn.plan(r.anchor,listOf(cell)).single()
+        val sampled = Rectangle(col.x,cell.y,col.width,cell.height)
+        for (dy in listOf(0,-ROW)) assertTrue(FrameMotion.sameRegion(r.anchor.image,r.live.image,sampled,dy))
+        assertFalse(FrameMotion.sameRegion(r.anchor.image,r.live.image,cell,0))
+        assertTrue(FrameMotion.sameRegion(r.anchor.image,r.live.image,cell,-ROW))
+
+        val probes = r.probes
+        val before = r.draws.size
+        r.tick(10) // No full capture has returned.
+        assertEquals(probes+1,r.probes)
+        assertEquals(LANDMARK-ROW,r.draws.last()["Landmark"])
+        assertTrue(r.draws.drop(before).all { "Repeated" !in it },"both hypotheses match the strip at y=200")
+        assertTrue(r.draws.drop(before).all { it["Header"] == 30 },"the fixed header must stay visible")
+
+        r.reader.offer(Probe(r.live,testScheduler.currentTime*1_000_000L)); runCurrent()
+        assertEquals(REPEATED-ROW,r.draws.last()["Repeated"])
+    }
+
+    @Test fun patchHypothesesPreserveTheFixedHeaderInTheScrollingLane() {
+        val anchor = interruptedTable(0)
+        val live = interruptedTable(ROW)
+        val header = Rectangle(0,30,anchor.image.width,10)
+        val col = StripColumn.plan(anchor,listOf(header)).single()
+        val motion = StripRegistration(anchor,listOf(col.rows(live.image)))
+        assertEquals(listOf(-ROW),motion.shifts())
+        assertEquals(0,motion.offset(header),"only the fixed position matches")
+        assertEquals(-ROW,motion.offset(Rectangle(0,LANDMARK,header.width,1)),"only the shifted position matches")
+        assertNull(motion.offset(Rectangle(0,260,header.width,ROW+1)),"the hover spoils both positions")
     }
 
     @Test fun staticTableKeepsAllRepeatedRowPatchesInPlaceAcrossProbes() = runTest {
