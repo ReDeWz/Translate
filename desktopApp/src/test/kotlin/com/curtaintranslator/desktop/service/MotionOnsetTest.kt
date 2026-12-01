@@ -193,6 +193,75 @@ class MotionOnsetTest {
         assertEquals(173, r.positions()["Body"])
     }
 
+    @Test fun readablePageOneMillisecondAfterPatchlessCaptureGetsPromptOcr() = runTest {
+        val blank = ScriptedScreen.probe().frame
+        blank.image.createGraphics().let { g ->
+            try { g.clearRect(0,0,blank.image.width,blank.image.height) } finally { g.dispose() }
+        }
+        var live = blank
+        var view = ReadingView(490f,500f,CurtainDirection.ABOVE_TRANSLATED,80f)
+        val scans = mutableListOf<Long>()
+        val captures = mutableListOf<Long>()
+        val reader = ScanCoordinator(backgroundScope,TranslationRoute("es","en",TranslationEngineType.FAST_WEB),
+            TranslationQueue(backgroundScope),provider { error("local") }, recognize = {
+                if (it.frame === blank) Recognition(emptyList(),0,1) else {
+                    scans += currentTime
+                    Recognition(listOf(Candidate(ScriptedScreen.block(200,"texto"),"Text")),1,1)
+                }
+            }, prepare = { _,_,v -> listOf(ScriptedScreen.patch(200,v)) },
+            view = { view },show = {},
+            nowNs = { currentTime * 1_000_000L })
+        backgroundScope.launch {
+            while (true) {
+                val frame = live
+                captures += currentTime
+                frame.readStrips = { _,cols -> cols.map { it.rows(live.image) } }
+                reader.offer(Probe(frame,currentTime * 1_000_000L))
+                reader.awaitNextFullProbe()
+            }
+        }
+        advanceTimeBy(1)
+        live = ScriptedScreen.probe().frame
+        advanceTimeBy(60); runCurrent()
+        assertTrue(scans.size == 1 && scans.single() in 1L..60L, "Readable OCR starts: $scans")
+        val lastCapture = captures.last()
+        view = view.copy(y=40f)
+        reader.viewportChanged(); runCurrent()
+        advanceTimeBy(45); runCurrent()
+        assertEquals(lastCapture+45,captures.last(), "Losing strip coverage must interrupt the exact-check wait")
+    }
+
+    @Test fun offPatchSpinnerDoesNotChainSlowFullGrabsButScrollStillWakesOne() = runTest {
+        val r = Replay(this)
+        val still = r.live
+        val blink = r.screen.probe().frame
+        for (y in 318..323) for (x in 5..10) blink.image.setRGB(x,y,0)
+        val spinner = backgroundScope.launch {
+            while (true) {
+                delay(80)
+                r.live = if (r.live === still) blink else still
+            }
+        }
+        val starts = mutableListOf<Long>()
+        backgroundScope.launch {
+            while (true) {
+                val start = currentTime
+                val exposure = r.live
+                starts += start
+                delay(100)
+                r.offerFull(exposure,start)
+                r.reader.awaitNextFullProbe()
+            }
+        }
+        r.tick(2_250)
+        assertTrue(starts.size in 3..4, "Full grabs during local animation: $starts")
+        val count = starts.size
+        spinner.cancel()
+        r.scroll(30); r.tick(90)
+        assertEquals(count+1,starts.size)
+        assertEquals(170,r.positions()["Body"])
+    }
+
     @Test fun delayedLayoutCannotRepublishOldPositionsBetweenStripAndVerifier() = runTest {
         val gate = CompletableDeferred<Unit>()
         val r = Replay(this,gate)

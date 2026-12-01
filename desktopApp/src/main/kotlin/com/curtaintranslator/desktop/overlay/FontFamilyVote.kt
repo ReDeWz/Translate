@@ -42,7 +42,9 @@ internal class FontFamilyVote {
             hash to word
         }
         val keys = samples.mapTo(mutableSetOf()) { it.first }
-        if (previous.isEmpty() || keys.count { it in previous } * 2 < maxOf(previous.size, keys.size)) {
+        val overlap = keys.count { it in previous }
+        if (previous.isEmpty() || overlap * 2 < maxOf(previous.size, keys.size)) {
+            val retainingStyle = overlap > 0 && family.isInitialized()
             // Let recognition return and provider requests start immediately. Local
             // labels and remote batches share one thread-safe first layout vote.
             family = lazy {
@@ -55,6 +57,9 @@ internal class FontFamilyVote {
                 votes.keys.maxWithOrNull(compareBy<String> { votes.getValue(it) }
                     .thenBy { GlyphMaskCache.isUiFamily(it) }.thenBy { it }) ?: GlyphMaskCache.defaultFamily
             }
+            // A rendered survivor may need restyling. Resolve this replacement on
+            // the OCR worker so the scene can compare actual names without blocking tracking.
+            if (retainingStyle) family.value
         }
         previous = keys
         return PageTypography(family, blocks, sy, image.height)

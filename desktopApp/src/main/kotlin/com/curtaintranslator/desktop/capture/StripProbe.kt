@@ -263,8 +263,10 @@ private class StripEvidence {
 internal class StripWatcher(private val scope: CoroutineScope, private val nowNs: () -> Long) {
     val changes = Channel<StripSample>(Channel.CONFLATED)
     // Independent of the paint mailbox: verifying never consumes paint evidence or waits for the EDT.
-    val verificationRequests = Channel<Long>(Channel.CONFLATED)
-    @Volatile var captureUnavailable = false
+    val pacingChanges = Channel<Unit>(Channel.CONFLATED)
+    @Volatile var verifyAfterNs = Long.MIN_VALUE
+        private set
+    @Volatile var sampledCoverage = false
         private set
     private data class Target(val anchor: Probe, val columns: List<StripColumn>)
     @Volatile private var target: Target? = null
@@ -278,14 +280,30 @@ internal class StripWatcher(private val scope: CoroutineScope, private val nowNs
 
     fun recheckAfterVerification() { recheck.incrementAndGet() }
 
+    @Synchronized fun requestVerification(observed: Long) {
+        if (observed <= verifyAfterNs) return
+        verifyAfterNs = observed
+        pacingChanges.trySend(Unit)
+    }
+
+    private fun coverage(available: Boolean) {
+        if (sampledCoverage == available) return
+        sampledCoverage = available
+        pacingChanges.trySend(Unit)
+    }
+
+    @Volatile private var displayedBoxes = emptyList<Rectangle>()
+    fun displaying(boxes: List<Rectangle>) { displayedBoxes = boxes }
+
     @Synchronized fun watch(anchor: Probe, visible: List<Rectangle>) {
+        val previous = target
         target = if (visible.isEmpty() || anchor.frame.readStrips == null) null
             else Target(anchor,StripColumn.plan(anchor.frame,visible))
+        if (target?.columns != previous?.columns) coverage(false)
         if (target == null) {
             if (camera != null) cameraId++
             camera?.cancel()
             camera = null
-            captureUnavailable = false
         } else if (camera?.isActive != true) {
             val id = ++cameraId
             camera = scope.launch { sample(id) }
@@ -311,10 +329,7 @@ internal class StripWatcher(private val scope: CoroutineScope, private val nowNs
                 ReadingLog.error("strip_capture",e)
                 synchronized(this) {
                     if (cameraId != id) return
-                    if (!captureUnavailable) {
-                        captureUnavailable = true
-                        verificationRequests.trySend(nowNs())
-                    }
+                    coverage(false)
                 }
                 lastStart = null
                 wasFast = false
@@ -341,12 +356,20 @@ internal class StripWatcher(private val scope: CoroutineScope, private val nowNs
             val local = damage && !reset && rows.indices.all { i -> diff[i].isLocal(reference[i].hashes,rows[i].hashes) }
             synchronized(this) {
                 if (cameraId != id) return // Cancellation may race the return from a native grab.
-                captureUnavailable = false
+                if (plan.columns == target?.columns) coverage(rows.isNotEmpty() && rows.size == plan.columns.size)
                 if (damage) {
                     if (evidence.record(local,rows,diff) && changed) lastChange = observed
                 } else if (resync) evidence.confirm()
                 if (changed || resync) changes.trySend(StripSample(basis,start,observed,rows,evidence.version))
-                if (changed || damage) verificationRequests.trySend(rows.maxOfOrNull { it.endNs } ?: observed)
+                // Preserve all paint evidence. Only wake the expensive full camera for
+                // global damage or a local change over ink that is actually on screen.
+                if (damage && (!local || displayedBoxes.any { box ->
+                        val lanes = rows.indices.filter { i ->
+                            val col = rows[i].column
+                            box.x < col.x+col.width && box.maxX > col.x
+                        }
+                        lanes.ifEmpty { rows.indices.toList() }.any { diff[it].touches(box) }
+                    })) requestVerification(rows.maxOfOrNull { it.endNs } ?: observed)
             }
             previous = rows
             previousTarget = plan

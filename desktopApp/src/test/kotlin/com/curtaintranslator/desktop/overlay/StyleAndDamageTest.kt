@@ -189,6 +189,9 @@ class StyleAndDamageTest {
                 assertEquals(target, p.lines.joinToString(" "))
                 assertFalse(p.font.isBold)
                 assertEquals(listOf(true, false), p.runFonts.map { it.isBold }.distinct())
+                // Translating the paragraph must also erase the original blue letter strokes.
+                for (y in p.box.y until p.box.y+p.box.height) for (x in p.box.x until p.box.x+p.box.width)
+                    if (image.getRGB(x,y) == blue.rgb) assertEquals(255,pixel(p,x,y) ushr 24)
             }
             val unlabelled = assertNotNull(ReadingPatchBuilder.build(image, b, "Note the result", 1f, 1f))
             assertTrue(unlabelled.runFonts.none { it.isBold })
@@ -396,6 +399,27 @@ class StyleAndDamageTest {
         val x = ((w.bounds.left + w.bounds.right) / 2f).toInt()
         fill(Color.BLACK, Rectangle(x, 0, 2, image.height))
         assertNull(ReadingPatchBuilder.build(image, block(listOf(w)), "Lecture", 1f, 1f))
+    }
+
+    @Test fun isolatedStatusDotInsideWordSurvivesActualCompositing() {
+        fill(Color.WHITE)
+        val ink = word("Reading", 30, 55)
+        val right = ink.bounds.right.toInt()
+        val w = ink.copy(bounds = ink.bounds.copy(right = right + 12f))
+        val dot = Rectangle(right + 4, w.bounds.top.toInt() + 4, 4, 4)
+        val block = block(listOf(w))
+        assertNotNull(ReadingPatchBuilder.build(image, block, "Read", 1f, 1f))
+        val fringe = Color(255,249,249)
+        fill(fringe,Rectangle(dot).apply { grow(1,1) })
+        fill(Color.RED, dot)
+        val patch = assertNotNull(ReadingPatchBuilder.build(image, block, "Reading list", 1f, 1f))
+        assertEquals(listOf("Reading list"),patch.lines)
+        val g = image.createGraphics()
+        try { g.drawImage(patch.pixels, patch.box.x, patch.box.y, null) } finally { g.dispose() }
+        for (y in dot.y-1..dot.y+dot.height) for (x in dot.x-1..dot.x+dot.width)
+            assertEquals(if (dot.contains(x,y)) Color.RED.rgb else fringe.rgb, image.getRGB(x,y), "Status dot at ($x,$y)")
+        for (y in patch.box.y until patch.box.y+patch.box.height) if (y !in dot.y-1..dot.y+dot.height)
+            assertEquals(Color.WHITE.rgb,image.getRGB(dot.x,y),"Translated lettering crossed the icon column")
     }
 
     @Test fun aSingleClippedGlyphCornerIsNotAStrokeAcrossTheWord() {

@@ -2,6 +2,7 @@ package com.curtaintranslator.desktop.service
 
 import com.curtaintranslator.desktop.capture.*
 import com.curtaintranslator.desktop.overlay.ReadingPatch
+import com.curtaintranslator.desktop.overlay.PageTypography
 import com.curtaintranslator.desktop.util.ReadingLog
 import com.curtaintranslator.shared.model.BoundingBox
 import com.curtaintranslator.shared.translation.TranslationProvider
@@ -13,7 +14,8 @@ import java.awt.Rectangle
 import java.util.concurrent.atomic.AtomicLong
 
 internal data class Candidate(val block: OcrTextBlock, val local: String? = null, val token: Any = Any(),
-                             val physicalShift: Int = 0, private val origin: OcrTextBlock = block) {
+                             val physicalShift: Int = 0, private val origin: OcrTextBlock = block,
+                             val inventory: PageTypography? = null, val family: Lazy<String>? = null) {
     fun follow(motion: FrameMotion): Candidate? {
         val frame = motion.from.frame
         val source = origin.bounds.physical(frame).apply { translate(0,physicalShift) }
@@ -41,7 +43,8 @@ internal data class Candidate(val block: OcrTextBlock, val local: String? = null
 
 internal data class Recognition(val candidates: List<Candidate>, val ocrBlocks: Int, val ocrMs: Long,
                                 val mode: String = "full", val language: String = "",
-                                val sourceBlocks: List<OcrTextBlock> = candidates.map { it.block })
+                                val sourceBlocks: List<OcrTextBlock> = candidates.map { it.block },
+                                val typography: PageTypography? = null)
 
 private fun OcrTextBlock.wordBoxes(frame: CapturedFrame) =
     lines.flatten().map { it.bounds.physical(frame) }.ifEmpty { listOf(bounds.physical(frame)) }
@@ -61,7 +64,8 @@ internal class ScanCoordinator(
     private val queue: TranslationQueue,
     private val provider: TranslationProvider,
     private val recognize: suspend (Probe) -> Recognition,
-    private val prepare: suspend (Probe, Candidate, String) -> List<ReadingPatch>,
+    // null awaits same-frame inventory; an empty list is a definitive no-sprite result.
+    private val prepare: suspend (Probe, Candidate, String) -> List<ReadingPatch>?,
     private val view: () -> ReadingView,
     private val show: suspend (DisplayUpdate) -> Unit,
     private val status: (Boolean, Recognition?) -> Unit = { _, _ -> },
@@ -69,9 +73,10 @@ internal class ScanCoordinator(
     private val nowNs: () -> Long = System::nanoTime,
 ) {
     private data class Ticket(val revision: Long, val pageId: Long, val frame: Probe, val paint: ScanPaint, val immediate: Boolean)
+    private data class Prepared(val translation: String, val sprites: List<ReadingPatch>?)
     private sealed interface Result {
         data class Ocr(val ticket: Ticket, val page: Recognition?) : Result
-        data class Layout(val generation: Long, val source: Probe, val items: Map<Candidate,List<ReadingPatch>>,
+        data class Layout(val generation: Long, val source: Probe, val items: Map<Candidate,Prepared>,
                           val scan: ScanPaint?, val elapsedMs: Long) : Result
         data class LayoutFailure(val generation: Long) : Result
         data class RetryLayout(val generation: Long) : Result
@@ -105,6 +110,9 @@ internal class ScanCoordinator(
     private var publicationStartNs = 0L
     private var candidates = emptyList<Candidate>()
     private var finished = emptySet<Any>()
+    private val translations = mutableMapOf<Any,String>()
+    private var inventory: PageTypography? = null
+    private var pageFamily: Lazy<String>? = null
     // On the same frame the layout which evicted a neighbour wins a persistent collision.
     // Try the neighbour again once (its new layout may fit), never ping-pong over one box.
     private val repairAfterOverlap = mutableSetOf<Any>()
@@ -189,21 +197,17 @@ internal class ScanCoordinator(
      * timestamps never include the idle wait. The exact check also covers unsampled panes. */
     suspend fun awaitNextFullProbe() {
         val full = latest ?: return
-        var verify = false
         while (true) {
             val deadline = when {
-                strips.captureUnavailable -> full.endNs + FULL_VERIFY_INTERVAL_NS
-                verify -> full.timeNs + FULL_VERIFY_INTERVAL_NS
+                !strips.sampledCoverage -> full.endNs + FULL_VERIFY_INTERVAL_NS
+                strips.verifyAfterNs > full.timeNs -> full.timeNs + FULL_VERIFY_INTERVAL_NS
                 else -> full.timeNs + FULL_EXACT_INTERVAL_NS
             }
             val remaining = deadline - nowNs()
             if (remaining <= 0) return
-            val observed = withTimeoutOrNull((remaining + 999_999L) / 1_000_000L) {
-                strips.verificationRequests.receive()
+            withTimeoutOrNull((remaining + 999_999L) / 1_000_000L) {
+                strips.pacingChanges.receive()
             } ?: return
-            // A strip that finished after this full exposure began may overlap it. Even if
-            // that full arrived later, it cannot consume the request for independent proof.
-            if (observed > full.timeNs) verify = true
         }
     }
 
@@ -220,16 +224,31 @@ internal class ScanCoordinator(
 
     fun deferDisplay() { missedDisplay = true }
 
-    private fun watchVisible(value: ReadingScene) {
+    private fun visibleBoxes(value: ReadingScene): List<Rectangle> {
         val clip = view().clip
         val sy = value.anchor.frame.captureToLogicalY
-        strips.watch(value.anchor,value.patches.map { it.box }.filter {
+        return value.patches.map { it.box }.filter {
             it.y*sy < clip.bottomPx && it.maxY*sy > clip.topPx
-        })
+        }
+    }
+
+    private fun watchVisible(value: ReadingScene) {
+        strips.watch(value.anchor,visibleBoxes(value))
+        displayed?.let { strips.displaying(visibleBoxes(it.scene)) }
     }
 
     private fun register(s: StripSample, full: Probe, stripLast: Boolean) =
         if (full.frame.sameGeometry(s.basis)) StripRegistration(full.frame,s.strips,full,stripLast,stripConflicts) else null
+
+    private fun recheckDisputes(s: StripSample, full: Probe) {
+        val motion = registration ?: return
+        if (!motion.hasConflict) return
+        strips.recheckAfterVerification()
+        // A contradictory full grab may arrive after its strip; it didn't exist yet
+        // when the camera classified the damage. Seek independent proof for affected ink.
+        if (scene?.let(::visibleBoxes)?.any(motion::conflictAt) == true)
+            strips.requestVerification(maxOf(full.endNs,s.strips.maxOf { it.endNs }))
+    }
 
     private fun installStrip(s: StripSample): Boolean {
         consumedEvidence = s.generation
@@ -239,7 +258,7 @@ internal class ScanCoordinator(
             return missedDisplay || displayed?.motionIsCurrent() == false
         }
         registration = register(s,full,true) ?: return missedDisplay
-        if (registration?.hasConflict == true) strips.recheckAfterVerification()
+        recheckDisputes(s,full)
         sample = s
         stripPaint = MotionPaint(s.startedNs)
         return registration?.changed == true || unverified.isNotEmpty() || missedDisplay || displayed?.motionIsCurrent() == false
@@ -279,7 +298,7 @@ internal class ScanCoordinator(
         } else {
             if (leaseStart?.let { frame.timeNs >= it } == true) clearLease()
             registration = register(pending,frame,false)
-            if (registration?.hasConflict == true) strips.recheckAfterVerification()
+            recheckDisputes(pending,frame)
         }
         if (motion?.identical == true) {
             exactPair = motion.from to frame
@@ -289,6 +308,8 @@ internal class ScanCoordinator(
         }
         revision++
         val related = motion?.related == true
+        inventory = null // Positions of other OCR blocks are not evidence on the new frame.
+        if (!related) pageFamily = null
         val next = mutableListOf<ReadingPatch>()
         val movedTraces = mutableMapOf<ReadingPatch,PaintTrace>()
         val movement = MotionPaint(frame.timeNs)
@@ -313,6 +334,7 @@ internal class ScanCoordinator(
         val carried = if (motion != null && related) candidates.mapNotNull { it.follow(motion) }
             else emptyList()
         val carriedTokens = carried.mapTo(mutableSetOf()) { it.token }
+        translations.keys.retainAll(carriedTokens)
         finished = finished.intersect(carriedTokens)
         candidates = carried
         if (!related) { scan = null; pageId++; retryMs = 1000L }
@@ -378,6 +400,7 @@ internal class ScanCoordinator(
                     val overlap = page?.candidates.orEmpty().mapNotNull { it.follow(motion) }
                     if (overlap.isNotEmpty()) {
                         scan = result.ticket.paint
+                        if (pageFamily == null) pageFamily = page?.typography?.family
                         candidates += overlap.filterNot { it.block in oldByBlock }
                         arrange()
                     }
@@ -398,13 +421,36 @@ internal class ScanCoordinator(
                 retryMs = 1000L
                 scan = result.ticket.paint
                 val authoritative = checkNotNull(page)
+                val gainedInventory = inventory == null && authoritative.typography != null
+                inventory = authoritative.typography
+                val family = inventory?.family
+                val oldFamily = pageFamily
+                // A new, unevaluated vote is not proof of the old family. Do not block
+                // tracking on glyph rasterization to decide whether to reuse a sprite.
+                val restyle = oldFamily != null && family != null && oldFamily !== family &&
+                    !(oldFamily.isInitialized() && family.isInitialized() && oldFamily.value == family.value)
+                pageFamily = family
                 candidates = authoritative.candidates.map { c -> oldByBlock[c.block]?.takeIf { it.local == c.local } ?: c }
                 retireRegroupedWords(authoritative.sourceBlocks)
-                finished = finished.intersect(candidates.map { it.token }.toSet())
+                // A verified neighbour omitted by OCR may still own a sprite. Retain its
+                // source and translation for restyling, but never resurrect regrouped words.
+                val owned = traces.values.mapTo(mutableSetOf()) { it.blockId }
+                owned.removeAll(candidates.map { it.token }.toSet())
+                candidates += oldByBlock.values.filter { it.token in owned }
+                if (restyle) {
+                    scene = scene?.let { ReadingScene(it.anchor,emptyList(),it.context) }
+                    traces = emptyMap()
+                    finished = emptySet()
+                    repairAfterOverlap.clear()
+                    occluded.clear()
+                }
+                val liveTokens = candidates.mapTo(mutableSetOf()) { it.token }
+                translations.keys.retainAll(liveTokens)
+                finished = finished.intersect(liveTokens)
                 // Some scans contain only verified/cached lines. Count their next actual
                 // visible paint too; don't substitute the time at which we installed them.
                 traces = traces.mapValues { (_,previous) -> previous.copy(scan = stamp) }
-                arrange()
+                arrange(force = gainedInventory || restyle)
                 publish()
             }
             is Result.Layout -> {
@@ -413,8 +459,10 @@ internal class ScanCoordinator(
                 val live = candidates.associateBy { it.token }
                 val additions = linkedMapOf<ReadingPatch,PaintTrace>()
                 val replaced = mutableSetOf<Any>()
-                for ((c,sprites) in result.items) {
+                for ((c,prepared) in result.items) {
                     val current = live[c.token] ?: continue
+                    translations[c.token] = prepared.translation
+                    val sprites = prepared.sprites ?: continue
                     val dy = current.physicalShift - c.physicalShift
                     // A form/control sprite can extend outside the source word rectangle.
                     // Verify that extra space too before accepting layout that crossed motion.
@@ -482,7 +530,8 @@ internal class ScanCoordinator(
         if (!force && plan == layoutPlan) return
         layoutPlan = plan
         val gen = ++generation
-        val remote = wanted.filter { it.local == null }
+        val known = wanted.mapNotNull { c -> (c.local ?: translations[c.token])?.let { c to it } }
+        val remote = wanted.filter { it.local == null && it.token !in translations }
         val demand = queue.replaceViewport(viewportDemand,route,provider,remote.map { it.block.text },scope)
         viewportDemand = demand
         layout?.cancel()
@@ -490,21 +539,25 @@ internal class ScanCoordinator(
         if (!retry) layoutRetryMs = INITIAL_LAYOUT_RETRY_MS
         if (wanted.isEmpty()) return
         val origin = scan
+        val page = inventory
+        val family = pageFamily
         layout = scope.launch {
             suspend fun build(values: List<Pair<Candidate,String>>) {
                 var start = System.nanoTime()
                 var preview = true
-                val patches = linkedMapOf<Candidate,List<ReadingPatch>>()
+                val patches = linkedMapOf<Candidate,Prepared>()
                 for ((i,item) in values.withIndex()) {
                     currentCoroutineContext().ensureActive()
                     val (c,value) = item
-                    val sprites = if (value.trim() == c.block.text.trim()) emptyList() else prepare(frame,c,value)
-                    patches[c] = sprites
+                    val sprites = if (value.trim() == c.block.text.trim()) emptyList() else
+                        prepare(frame,c.copy(inventory=page,family=family),value)
+                    patches[c] = Prepared(value,sprites)
+                    val visible = !sprites.isNullOrEmpty()
                     val elapsed = (System.nanoTime()-start)/1_000_000
                     // Do not hold the first usable pixel behind the rest of a costly cache-hit layout.
-                    if ((preview && sprites.isNotEmpty()) || elapsed >= 16 || i == values.lastIndex) {
+                    if ((preview && visible) || elapsed >= 16 || i == values.lastIndex) {
                         results.send(Result.Layout(gen,frame,patches.toMap(),origin,elapsed))
-                        if (sprites.isNotEmpty()) preview = false
+                        if (visible) preview = false
                         patches.clear()
                         start = System.nanoTime()
                     }
@@ -517,7 +570,7 @@ internal class ScanCoordinator(
                             build(remote.mapNotNull { c -> values[c.block.text]?.let { c to it } })
                         }
                     }
-                    build(wanted.mapNotNull { c -> c.local?.let { c to it } })
+                    build(known)
                 }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
@@ -577,6 +630,7 @@ internal class ScanCoordinator(
             if (!missedDisplay) {
                 publication = null
                 displayed = update
+                strips.displaying(visibleBoxes(update.scene))
                 if (detected != null && changed) ReadingLog.event("event=motion_onset motionOnsetMs=${(nowNs()-detected)/1_000_000}")
             }
         }

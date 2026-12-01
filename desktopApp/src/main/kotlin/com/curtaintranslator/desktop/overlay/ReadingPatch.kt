@@ -114,9 +114,17 @@ internal object ReadingPatchBuilder {
         if (flatPaper == null && papers.any { distance(it, background) > 36 }) return reject("paper")
         val gapMasks = if (flatPaper != null) support.map { it.protectedGap }
             else surfaces.map { it.verifiedGapMask() ?: return reject("paper") }
+        val marks = mutableListOf<WordMark>()
         val styles = words.map { w ->
             val pigment = w.evidence.pigment!!
-            InkStyle(GlyphMaskCache.match(w.pixels, w.word, pigment, context.family, w.evidence.secondaryInks), pigment.ink)
+            val face = GlyphMaskCache.match(w.pixels, w.word, pigment, context.family, w.evidence.secondaryInks)
+            if (w.evidence.hasColourOutliers) {
+                // Page typography constrains the translation, not the source lettering.
+                val sourceFace = if (context.family == null) face else
+                    GlyphMaskCache.match(w.pixels,w.word,pigment,secondaryInks=w.evidence.secondaryInks)
+                marks += StyleSampler.nonTextMarks(w,sourceFace)
+            }
+            InkStyle(face,pigment.ink)
         }
         val letters = block.text.filter(Char::isLetter)
         val target = if (letters.count(Char::isUpperCase) >= 4 && letters.none(Char::isLowerCase))
@@ -126,10 +134,17 @@ internal object ReadingPatchBuilder {
         // Expanded controls borrow only independently verified blank space, not another line.
         val originalSlots = if (controlPaper != null) listOf(baseBox) else slots
         val extra = overflow?.takeIf { flatPaper != null && distance(it.second, flatPaper) <= 6 }?.first
-        val reflow = BlockReflow.fit(tokens, originalSlots, dominant, extra) ?: return reject("fit")
-        val lines = reflow.lines
-        val usedExtra = extra?.takeIf { lines.size > originalSlots.size }
-        val drawSlots = if (usedExtra == null) originalSlots else originalSlots + usedExtra
+        val spans = if (marks.isEmpty()) emptyList() else originalSlots.map { slot -> freeSpans(slot,marks) }
+        val available = if (marks.isEmpty()) originalSlots else spans.flatten()
+        val reflow = BlockReflow.fit(tokens, available, dominant, extra) ?: return reject("fit")
+        val fragments = reflow.lines
+        val usedExtra = extra?.takeIf { fragments.size > available.size }
+        val drawSlots = if (usedExtra == null) available else available + usedExtra
+        // Two fragments on either side of an icon still share a baseline and are one line.
+        var index = 0
+        val lines = if (marks.isEmpty()) fragments else spans.map { row ->
+            row.map { fragments[index++] }.filter(String::isNotEmpty).joinToString(" ")
+        } + fragments.drop(available.size)
         val box = usedExtra?.let(baseBox::union) ?: baseBox
         val sprite = BufferedImage(box.width, box.height, BufferedImage.TYPE_INT_ARGB)
         val g = sprite.createGraphics()
@@ -149,6 +164,7 @@ internal object ReadingPatchBuilder {
                 slots.maxOf { it.centerX } - slots.minOf { it.centerX } < slots.first().height)
             reflow.draw(g, drawSlots, centered)
             gapMasks.forEachIndexed { i, gaps -> surfaces[i].protectArt(sprite, box, gaps) }
+            marks.forEach { it.reveal(sprite,box) }
         } finally { g.dispose() }
 
         fun drawnFont(font: Font) = font.deriveFont((font.size2D * reflow.sizeScale).toFloat())
@@ -166,6 +182,20 @@ internal object ReadingPatchBuilder {
     }
 
     private fun <T> List<T>.consecutiveDistinct() = filterIndexed { i, value -> i == 0 || value != this[i - 1] }
+
+    /** Reserve the mark before shaping text, rather than punching a hole in a translated glyph. */
+    private fun freeSpans(slot: Rectangle, marks: List<WordMark>): List<Rectangle> {
+        val end = slot.x+slot.width
+        var start = slot.x
+        return buildList {
+            for (box in marks.map { it.bounds }.filter(slot::intersects).sortedBy { it.x }) {
+                val left = (box.x-1).coerceIn(slot.x,end)
+                if (left > start) add(Rectangle(start,slot.y,left-start,slot.height))
+                start = max(start,(box.x+box.width+1).coerceAtMost(end))
+            }
+            if (start < end) add(Rectangle(start,slot.y,end-start,slot.height))
+        }
+    }
 
     private fun dominantStyle(words: List<SampledWord>, styles: List<InkStyle>,
                               rows: List<List<SourceWord>>, slots: List<Rectangle>): InkStyle {

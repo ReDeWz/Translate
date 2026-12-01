@@ -2,8 +2,13 @@ package com.curtaintranslator.desktop.overlay
 
 import com.curtaintranslator.desktop.capture.OcrTextBlock
 import com.curtaintranslator.desktop.capture.OcrWord
+import java.awt.Color
+import java.awt.Font
 import java.awt.Rectangle
+import java.awt.RenderingHints
+import java.awt.font.TextLayout
 import java.awt.image.BufferedImage
+import java.awt.image.DataBufferByte
 import kotlin.math.*
 
 internal data class SourceWord(val source: OcrWord, val box: Rectangle) {
@@ -35,7 +40,8 @@ internal fun differentInks(a: Int, b: Int): Boolean {
 
 internal data class Pigment(val paper: Int, val ink: Int, val flatRim: Boolean, val anchored: Boolean = flatRim)
 internal data class Evidence(val pigment: Pigment? = null, val rejection: String = "paper",
-                            val rimFlat: Boolean = pigment?.flatRim == true, val secondaryInks: List<Int> = emptyList())
+                            val rimFlat: Boolean = pigment?.flatRim == true, val secondaryInks: List<Int> = emptyList(),
+                            val hasColourOutliers: Boolean = false)
 
 /** One bulk colour conversion serves the vote, font comparison and source-ink mask. */
 internal class WordPixels(image: BufferedImage, val box: Rectangle) {
@@ -44,8 +50,28 @@ internal class WordPixels(image: BufferedImage, val box: Rectangle) {
     operator fun get(x: Int, y: Int) = data[(y - ring.y) * ring.width + x - ring.x]
 }
 
+internal class WordMark(val bounds: Rectangle, private val pixels: WordPixels, private val paper: Int,
+                        private val indices: IntArray) {
+    fun reveal(sprite: BufferedImage, origin: Rectangle) {
+        val word = pixels.box
+        for (i in indices) {
+            val x = word.x+i%word.width
+            val y = word.y+i/word.width
+            sprite.setRGB(x-origin.x,y-origin.y,0)
+            // Keep the faint antialiased edge too, without revealing neighbouring source letters.
+            for (ny in max(word.y,y-1)..min(word.y+word.height-1,y+1))
+                for (nx in max(word.x,x-1)..min(word.x+word.width-1,x+1))
+                    if (distance(pixels[nx,ny],paper) in 1..20) sprite.setRGB(nx-origin.x,ny-origin.y,0)
+        }
+    }
+}
+
 /** All votes are local to one OCR word, in the same physical pixels used for erasure. */
 internal object StyleSampler {
+    private const val PRIMARY = 1
+    private const val COLOURED = 2
+    private const val EDGE = 4
+    private const val SOLID_COLOUR = 8
     fun sample(pixels: WordPixels, blockPaper: Int? = null, bullet: Boolean = false): Evidence {
         val r = pixels.box
         val ring = pixels.ring
@@ -143,6 +169,7 @@ internal object StyleSampler {
         // A foreground-colour change is not a background change. Require a small
         // set of observed colour endpoints on anchored paper, not arbitrary RGB art.
         val inks = mutableListOf(ink)
+        val hasColourOutliers = outliers != 0
         var winningShare = count - outliers
         val mixed = outliers > count * 0.18
         if (mixed && ((!anchored && blockPaper == null) || count > interior.size * 0.76)) return Evidence(rimFlat = flat)
@@ -165,7 +192,128 @@ internal object StyleSampler {
         }
         if (crossesWord(pixels, paper, max(32, inks.minOf { distance(paper, it) }/3), interior) ||
             (!bullet && containsNonTextField(pixels, paper))) return Evidence(rimFlat = flat)
-        return Evidence(Pigment(paper, ink, flat, anchored), secondaryInks = inks.filterNot { it == ink })
+        return Evidence(Pigment(paper, ink, flat, anchored), secondaryInks = inks.filterNot { it == ink },
+            hasColourOutliers = hasColourOutliers)
+    }
+
+    /** A coloured letter can join or split at antialiased edges. Compare its actual
+     * pixels to the whole shaped word, not its bounding box to one model component. */
+    fun nonTextMarks(word: SampledWord, face: Font): List<WordMark> {
+        if (!word.evidence.hasColourOutliers) return emptyList()
+        val p = word.pixels
+        val r = p.box
+        val style = checkNotNull(word.evidence.pigment)
+        val mask = ByteArray(r.width*r.height)
+        val strong = max(45,distance(style.paper,style.ink)/3)
+        for (i in mask.indices) {
+            val x = i % r.width
+            val y = i / r.width
+            val color = p[r.x+x,r.y+y]
+            if (distance(color,style.paper) <= 20) continue
+            // A subpixel fringe attached to a normal glyph is not an isolated icon.
+            mask[i] = when {
+                !onColorSegment(color,style.paper,style.ink) -> {
+                    // A solid coloured interior is not an LCD fringe, even when
+                    // the icon also has an outline in the primary text colour.
+                    if (x > 0 && x+1 < r.width && distance(color,p[r.x+x-1,r.y+y]) <= 20 &&
+                        distance(color,p[r.x+x+1,r.y+y]) <= 20) SOLID_COLOUR else COLOURED
+                }
+                distance(color,style.paper) > strong -> PRIMARY
+                else -> EDGE
+            }.toByte()
+        }
+        val boxes = mutableListOf<Rectangle>()
+        val suspect = mutableMapOf<Rectangle,IntArray>()
+        val queue = IntArray(mask.size)
+        components(mask.copyOf(),r.width,queue) { box,count,kinds ->
+            boxes += box
+            if (kinds and SOLID_COLOUR != 0 || (kinds and COLOURED != 0 && kinds and PRIMARY == 0))
+                suspect[box] = queue.copyOf(count)
+        }
+        if (suspect.isEmpty()) return emptyList()
+
+        val bounds = boxes.reduce(Rectangle::union)
+        val trials = mutableSetOf(bounds)
+        // A trailing icon inside the OCR box must not stretch the last recognised
+        // letter onto itself. Only a sole extremum can change the fitted bounds.
+        fun withoutEdge(edge: (Rectangle) -> Boolean) {
+            val mark = boxes.singleOrNull(edge) ?: return
+            if (mark in suspect) boxes.filterNot { it === mark }.reduceOrNull(Rectangle::union)?.let(trials::add)
+        }
+        withoutEdge { it.x == bounds.x }; withoutEdge { it.maxX == bounds.maxX }
+        withoutEdge { it.y == bounds.y }; withoutEdge { it.maxY == bounds.maxY }
+        val outline = TextLayout(word.word.text,face,BlockReflow.frc).getOutline(null)
+        val b = outline.bounds2D
+        val observed = mask.count { it.toInt() != 0 }
+        var best = ByteArray(mask.size)
+        var bestScore = -1.0
+        if (!b.isEmpty) for (trial in trials) {
+            val model = BufferedImage(r.width,r.height,BufferedImage.TYPE_BYTE_GRAY)
+            val g = model.createGraphics()
+            try {
+                g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                g.translate(trial.x,trial.y)
+                g.scale(trial.width/b.width,trial.height/b.height)
+                g.translate(-b.x,-b.y)
+                g.color = Color.WHITE
+                g.fill(outline)
+            } finally { g.dispose() }
+            val ink = (model.raster.dataBuffer as DataBufferByte).data
+            var matches = 0
+            var total = observed
+            for (i in mask.indices) if ((ink[i].toInt() and 255) > 20) {
+                total++
+                if (mask[i].toInt() != 0) matches++
+            }
+            val score = matches.toDouble()/total
+            if (score > bestScore) { bestScore = score; best = ink }
+        }
+        return suspect.mapNotNull { (box,indices) ->
+            // Strokes from a different rasterizer can shift a pixel or two. Do not
+            // give that allowance to a compact solid dot in the gap beside a letter.
+            val compact = max(box.width,box.height) <= max(4,r.height/3) &&
+                indices.size * 3L >= box.width.toLong()*box.height*2
+            val slack = if (compact) 0 else (r.height/16).coerceIn(1,2)
+            val overlap = indices.count { i ->
+                val x = i%r.width
+                val y = i/r.width
+                (max(0,y-slack)..min(r.height-1,y+slack)).any { row ->
+                    (max(0,x-slack)..min(r.width-1,x+slack)).any { col -> (best[row*r.width+col].toInt() and 255) > 20 }
+                }
+            }
+            val explained = if (compact) overlap * 2L >= indices.size else overlap * 4L >= indices.size
+            if (explained) null else
+                WordMark(Rectangle(box).apply { translate(r.x,r.y) },p,style.paper,indices)
+        }
+    }
+
+    /** Consume each eight-connected component, retaining its extent and pixel flags. */
+    private inline fun components(mask: ByteArray, width: Int, queue: IntArray, visit: (Rectangle,Int,Int) -> Unit) {
+        val height = mask.size/width
+        for (start in mask.indices) {
+            if (mask[start].toInt() == 0) continue
+            var head = 0
+            var tail = 1
+            var kinds = mask[start].toInt()
+            mask[start] = 0
+            queue[0] = start
+            val box = Rectangle(start%width,start/width,1,1)
+            while (head < tail) {
+                val i = queue[head++]
+                val x = i%width
+                val y = i/width
+                box.add(x,y)
+                box.add(x+1,y+1)
+                for (ny in max(0,y-1)..min(height-1,y+1)) for (nx in max(0,x-1)..min(width-1,x+1)) {
+                    val j = ny*width+nx
+                    if (mask[j].toInt() == 0) continue
+                    kinds = kinds or mask[j].toInt()
+                    mask[j] = 0
+                    queue[tail++] = j
+                }
+            }
+            visit(box,tail,kinds)
+        }
     }
 
     // A filled rectangle behind glyphs (selection, gradient, or art) is not
