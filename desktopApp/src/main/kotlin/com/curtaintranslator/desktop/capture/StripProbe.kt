@@ -10,16 +10,29 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-/** Robot requests logical desktop coordinates; registration always uses monitor-local physical pixels. */
+/** The fallback Robot uses logical bounds; registration uses monitor-local physical pixels. */
 internal data class StripColumn(val bounds: Rectangle, val x: Int, val width: Int) {
+    // Windows Robot uses the monitor's unscaled desktop origin plus scaled local offsets.
+    // Using the full frame's pixel offsets avoids rounding the same offset a second time.
+    fun physicalBounds(frame: CapturedFrame) = Rectangle(
+        frame.monitor.logicalBounds.x + x, frame.monitor.logicalBounds.y, width, frame.image.height,
+    )
+
     fun rows(image: BufferedImage, left: Int = x): StripRows {
         val pixels = IncrementalOcr.packed(image)
-        val rows = IntArray(image.height) { y ->
+        return hashRows(image.height) { i, y ->
+            pixels?.get(y * image.width + left + i) ?: image.getRGB(left + i, y)
+        }
+    }
+
+    fun rows(pixels: IntArray, stride: Int, height: Int): StripRows =
+        hashRows(height) { i, y -> pixels[y * stride + i] }
+
+    private inline fun hashRows(height: Int, crossinline pixel: (Int, Int) -> Int): StripRows {
+        val rows = IntArray(height) { y ->
             var hash = 1
-            val start = y * image.width + left
             for (i in 0 until width) {
-                val p = pixels?.get(start+i) ?: image.getRGB(left+i,y)
-                hash = 31*hash + (p and 0xffffff)
+                hash = 31*hash + (pixel(i, y) and 0xffffff)
             }
             hash
         }
@@ -31,7 +44,7 @@ internal data class StripColumn(val bounds: Rectangle, val x: Int, val width: In
             val monitor = frame.monitor.logicalBounds
             val sx = frame.captureToLogicalX
             val w = frame.image.width
-            // Robot rounds each logical offset at device DPI. The ratio measured across the
+            // Round each logical offset at device DPI. The ratio measured across the
             // entire monitor can differ slightly when its logical width was itself rounded.
             val scale = frame.monitor.scaleX.takeIf { abs(monitor.width*it-w) <= 1 } ?: (1.0/sx)
             val logicalWidth = (48/scale).roundToInt().coerceIn(1,monitor.width)
@@ -249,17 +262,19 @@ private class StripEvidence {
  * With no visible layout there is no camera or polling timer. */
 internal class StripWatcher(private val scope: CoroutineScope, private val nowNs: () -> Long) {
     val changes = Channel<StripSample>(Channel.CONFLATED)
+    // Independent of the paint mailbox: verifying never consumes paint evidence or waits for the EDT.
+    val verificationRequests = Channel<Long>(Channel.CONFLATED)
+    @Volatile var captureUnavailable = false
+        private set
     private data class Target(val anchor: Probe, val columns: List<StripColumn>)
     @Volatile private var target: Target? = null
     private var camera: Job? = null
-    private val samples = AtomicLong()
+    private val timings = StripTimings()
     private val recheck = AtomicLong()
     private val evidence = StripEvidence()
     private var cameraId = 0L
     fun stamp(generation: Long) = evidence.stamp(generation)
-    @Volatile private var cadenceMs = 0L
-
-    fun metrics() = "stripProbes=${samples.getAndSet(0)} probeCadenceMs=$cadenceMs"
+    fun metrics() = timings.drain()
 
     fun recheckAfterVerification() { recheck.incrementAndGet() }
 
@@ -270,6 +285,7 @@ internal class StripWatcher(private val scope: CoroutineScope, private val nowNs
             if (camera != null) cameraId++
             camera?.cancel()
             camera = null
+            captureUnavailable = false
         } else if (camera?.isActive != true) {
             val id = ++cameraId
             camera = scope.launch { sample(id) }
@@ -282,18 +298,26 @@ internal class StripWatcher(private val scope: CoroutineScope, private val nowNs
         var previousCheck = -1L
         var lastChange = nowNs()
         var lastStart: Long? = null
+        var wasFast = false
         while (currentCoroutineContext().isActive) {
             val plan = target ?: break
             val basis = plan.anchor.frame
             val read = basis.readStrips ?: break
             val check = recheck.get()
             val start = nowNs()
-            lastStart?.let { cadenceMs = (start-it)/1_000_000 }
-            lastStart = start
             val captured = try { read(basis,plan.columns) }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 ReadingLog.error("strip_capture",e)
+                synchronized(this) {
+                    if (cameraId != id) return
+                    if (!captureUnavailable) {
+                        captureUnavailable = true
+                        verificationRequests.trySend(nowNs())
+                    }
+                }
+                lastStart = null
+                wasFast = false
                 delay(1_000)
                 continue
             }
@@ -317,17 +341,49 @@ internal class StripWatcher(private val scope: CoroutineScope, private val nowNs
             val local = damage && !reset && rows.indices.all { i -> diff[i].isLocal(reference[i].hashes,rows[i].hashes) }
             synchronized(this) {
                 if (cameraId != id) return // Cancellation may race the return from a native grab.
+                captureUnavailable = false
                 if (damage) {
                     if (evidence.record(local,rows,diff) && changed) lastChange = observed
                 } else if (resync) evidence.confirm()
                 if (changed || resync) changes.trySend(StripSample(basis,start,observed,rows,evidence.version))
+                if (changed || damage) verificationRequests.trySend(rows.maxOfOrNull { it.endNs } ?: observed)
             }
             previous = rows
             previousTarget = plan
             previousCheck = check
-            samples.incrementAndGet()
-            val interval = if (observed-lastChange > 1_000_000_000L) 80L else 10L
+            timings.record(observed - start, lastStart?.let { start - it }, wasFast)
+            lastStart = start
+            wasFast = observed - lastChange <= 1_000_000_000L
+            val interval = if (wasFast) 10L else 80L
             delay((interval-(nowNs()-start)/1_000_000).coerceAtLeast(1L))
         }
+    }
+}
+
+/** Successful batch duration (including dispatch and hashing) and actual start-to-start gaps. */
+private class StripTimings {
+    private data class Timing(val capture: Long, val gap: Long?, val fast: Boolean)
+    private val window = ArrayDeque<Timing>()
+    private var count = 0L
+
+    @Synchronized fun record(captureNs: Long, gapNs: Long?, fast: Boolean) {
+        count++
+        if (window.size == 1024) window.removeFirst()
+        window.addLast(Timing(captureNs, gapNs, fast))
+    }
+
+    fun drain(): String {
+        val (samples, reads) = synchronized(this) {
+            (count to window.toList()).also { count = 0; window.clear() }
+        }
+        return "stripProbes=$samples stripCaptureMs=${medianMs(reads.map { it.capture })} " +
+            "probeCadenceMs=${medianMs(reads.mapNotNull { it.gap })} " +
+            "fastProbeCadenceMs=${medianMs(reads.filter { it.fast }.mapNotNull { it.gap })}"
+    }
+
+    private fun medianMs(values: List<Long>): Double {
+        if (values.isEmpty()) return 0.0
+        val sorted = values.sorted()
+        return (sorted[(sorted.size - 1) / 2] / 2.0 + sorted[sorted.size / 2] / 2.0) / 1_000_000
     }
 }

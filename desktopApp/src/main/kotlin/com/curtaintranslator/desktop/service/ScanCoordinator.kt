@@ -122,7 +122,7 @@ internal class ScanCoordinator(
     private var layoutPlan = emptyList<Any>()
     private var readingView: ReadingView? = null
     @Volatile private var missedDisplay = false
-    private var reportAt = System.nanoTime()
+    private var reportAt = nowNs()
     private var probes = 0
     private var moved = 0
     private var hidden = 0
@@ -183,6 +183,28 @@ internal class ScanCoordinator(
         if (latest?.let { it.timeNs > frame.timeNs } == true) return
         latest = frame
         frames.trySend(frame)
+    }
+
+    /** Replaces the capture ticker's fixed delay. Wait before taking the next exposure so its
+     * timestamps never include the idle wait. The exact check also covers unsampled panes. */
+    suspend fun awaitNextFullProbe() {
+        val full = latest ?: return
+        var verify = false
+        while (true) {
+            val deadline = when {
+                strips.captureUnavailable -> full.endNs + FULL_VERIFY_INTERVAL_NS
+                verify -> full.timeNs + FULL_VERIFY_INTERVAL_NS
+                else -> full.timeNs + FULL_EXACT_INTERVAL_NS
+            }
+            val remaining = deadline - nowNs()
+            if (remaining <= 0) return
+            val observed = withTimeoutOrNull((remaining + 999_999L) / 1_000_000L) {
+                strips.verificationRequests.receive()
+            } ?: return
+            // A strip that finished after this full exposure began may overlap it. Even if
+            // that full arrived later, it cannot consume the request for independent proof.
+            if (observed > full.timeNs) verify = true
+        }
     }
 
     fun viewportChanged() { viewport.trySend(Unit) }
@@ -565,6 +587,8 @@ internal class ScanCoordinator(
         private const val INITIAL_LAYOUT_RETRY_MS = 250L
         private const val UNEXPLAINED_INTERVAL_NS = 350_000_000L
         private const val PREDICTION_NS = 150_000_000L
+        private const val FULL_VERIFY_INTERVAL_NS = 45_000_000L
+        private const val FULL_EXACT_INTERVAL_NS = 900_000_000L
     }
 }
 

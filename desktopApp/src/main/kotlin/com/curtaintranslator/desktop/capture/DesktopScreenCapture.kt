@@ -1,5 +1,7 @@
 package com.curtaintranslator.desktop.capture
 
+import com.curtaintranslator.desktop.win32.StripGrabber
+import com.sun.jna.Platform
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.awt.Graphics2D
@@ -27,19 +29,18 @@ data class CapturedFrame(
 }
 
 /**
- * Captures a specific monitor via Java AWT Robot.
+ * Full captures use a monitor-scoped Robot; Windows strips bypass the shared AWT toolkit.
  * Because all overlay windows set Windows 11 `WDA_EXCLUDEFROMCAPTURE`, the captured frame
  * ALWAYS shows the clean underlying applications with ZERO flicker and ZERO feedback loop.
  */
-class DesktopScreenCapture {
-
-    // Robot synchronizes capture on the instance. Don't queue onset behind a full-monitor grab.
-    private val fullRobot = MonitorRobot()
-    private val stripRobot = MonitorRobot()
+class DesktopScreenCapture internal constructor(
+    private val fullCapture: (MonitorInfo) -> BufferedImage,
+    private val stripCapture: (CapturedFrame, List<StripColumn>) -> List<StripRows>,
+) {
+    constructor() : this(MonitorRobot()::captureMonitor, liveStripCapture())
 
     fun captureMonitor(monitor: MonitorInfo): CapturedFrame {
-        val bounds = monitor.logicalBounds
-        val buffered = capture(fullRobot.forMonitor(monitor),bounds)
+        val buffered = fullCapture(monitor)
         val sx = monitor.logicalWidth.toFloat() / buffered.width.coerceAtLeast(1).toFloat()
         val sy = monitor.logicalHeight.toFloat() / buffered.height.coerceAtLeast(1).toFloat()
         return CapturedFrame(
@@ -50,13 +51,26 @@ class DesktopScreenCapture {
         ).also { it.readStrips = ::captureStrips }
     }
 
-    /** Same excluded-window capture path as verification, but no full-monitor bitmap. */
+    /** A separate backend; the full capture's Robot and the recorder never enter this path. */
     internal suspend fun captureStrips(frame: CapturedFrame, columns: List<StripColumn>): List<StripRows> =
-        withContext(Dispatchers.IO) {
-            val robot = stripRobot.forMonitor(frame.monitor)
-            columns.map { column ->
+        withContext(Dispatchers.IO) { stripCapture(frame, columns) }
+
+    private class MonitorRobot {
+        private var id: String? = null
+        private var cached: Robot? = null
+
+        @Synchronized private fun forMonitor(monitor: MonitorInfo): Robot {
+            cached?.let { if (id == monitor.id) return it }
+            return Robot(monitor.device).also { cached = it; id = monitor.id }
+        }
+
+        fun captureMonitor(monitor: MonitorInfo) = capture(forMonitor(monitor), monitor.logicalBounds)
+
+        fun captureStrips(frame: CapturedFrame, columns: List<StripColumn>): List<StripRows> {
+            val robot = forMonitor(frame.monitor)
+            return columns.map { column ->
                 val start = System.nanoTime()
-                val image = capture(robot,column.bounds)
+                val image = capture(robot, column.bounds)
                 val end = System.nanoTime()
                 // At fractional DPI, round(origin+width)-round(origin) can differ from
                 // round(width) by one. Use the common prefix; never resample source ink.
@@ -67,37 +81,40 @@ class DesktopScreenCapture {
             }
         }
 
-    private fun capture(robot: Robot, bounds: Rectangle): BufferedImage {
-        val variants = robot.createMultiResolutionScreenCapture(bounds).resolutionVariants
-        val best = variants.maxByOrNull { it.getWidth(null) * it.getHeight(null) }
-        return toBufferedImage(best ?: robot.createScreenCapture(bounds))
-    }
-
-    private class MonitorRobot {
-        private var id: String? = null
-        private var cached: Robot? = null
-
-        @Synchronized fun forMonitor(monitor: MonitorInfo): Robot {
-            cached?.let { if (id == monitor.id) return it }
-            return Robot(monitor.device).also { cached = it; id = monitor.id }
+        private fun capture(robot: Robot, bounds: Rectangle): BufferedImage {
+            val variants = robot.createMultiResolutionScreenCapture(bounds).resolutionVariants
+            val best = variants.maxByOrNull { it.getWidth(null) * it.getHeight(null) }
+            return toBufferedImage(best ?: robot.createScreenCapture(bounds))
         }
-    }
 
-    private fun toBufferedImage(img: Image): BufferedImage {
-        if (img is BufferedImage && img.type == BufferedImage.TYPE_INT_RGB) return img
-        val w = img.getWidth(null).coerceAtLeast(1)
-        val h = img.getHeight(null).coerceAtLeast(1)
-        val out = BufferedImage(w, h, BufferedImage.TYPE_INT_RGB)
-        val g: Graphics2D = out.createGraphics()
-        try {
-            g.drawImage(img, 0, 0, null)
-        } finally {
-            g.dispose()
+        private fun toBufferedImage(img: Image): BufferedImage {
+            if (img is BufferedImage && img.type == BufferedImage.TYPE_INT_RGB) return img
+            val w = img.getWidth(null).coerceAtLeast(1)
+            val h = img.getHeight(null).coerceAtLeast(1)
+            val out = BufferedImage(w, h, BufferedImage.TYPE_INT_RGB)
+            val g: Graphics2D = out.createGraphics()
+            try {
+                g.drawImage(img, 0, 0, null)
+            } finally {
+                g.dispose()
+            }
+            return out
         }
-        return out
     }
 
     companion object {
+        private fun liveStripCapture(): (CapturedFrame, List<StripColumn>) -> List<StripRows> =
+            if (Platform.isWindows()) {
+                { frame, columns ->
+                    try {
+                        StripGrabber.read(frame, columns)
+                    } catch (e: LinkageError) {
+                        // Keep full-frame verification available if the native strip path is unavailable.
+                        throw IllegalStateException("Windows strip capture is unavailable", e)
+                    }
+                }
+            } else MonitorRobot()::captureStrips
+
         /**
          * Fast uncompressed 24-bit BMP writer (~8ms for 2560x1440 vs ~150ms for PNG deflate),
          * readable directly by Windows.Graphics.Imaging.BitmapDecoder in ~3ms.

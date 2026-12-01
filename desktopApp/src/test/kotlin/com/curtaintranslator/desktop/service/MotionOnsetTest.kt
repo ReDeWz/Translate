@@ -5,6 +5,8 @@ import com.curtaintranslator.desktop.translation.TranslationEngineType
 import com.curtaintranslator.shared.model.CurtainDirection
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.*
 import kotlin.test.*
 
@@ -35,13 +37,18 @@ class MotionOnsetTest {
             view = { ReadingView(490f,500f,CurtainDirection.ABOVE_TRANSLATED,80f) },
             automatic = { false }, show = { updates += it }, nowNs = ::clock)
 
-        fun full(frame: CapturedFrame = live, startedMs: Long = test.testScheduler.currentTime) {
+        fun offerFull(frame: CapturedFrame = live, startedMs: Long = test.testScheduler.currentTime,
+                      endedMs: Long = test.testScheduler.currentTime) {
             frame.readStrips = { _, columns ->
                 stall?.await()
                 samples += test.testScheduler.currentTime
                 columns.map { it.rows(live.image) }
             }
-            reader.offer(Probe(frame,startedMs * 1_000_000L))
+            reader.offer(Probe(frame,startedMs * 1_000_000L,endedMs * 1_000_000L))
+        }
+        fun full(frame: CapturedFrame = live, startedMs: Long = test.testScheduler.currentTime) {
+            // These replay frames are point exposures, even when delivered late.
+            offerFull(frame,startedMs,startedMs)
             test.runCurrent()
         }
         fun tick(ms: Long = 12) { test.advanceTimeBy(ms); test.runCurrent() }
@@ -131,6 +138,59 @@ class MotionOnsetTest {
         r.scroll(32); r.tick(105)
         assertEquals(168,r.positions()["Body"])
         assertTrue(r.samples.takeLast(2).let { it.last()-it.first() } in 8L..12L)
+    }
+
+    @Test fun quietStripsOnlyTakeExactChecksAndMotionWakesTheFullCamera() = runTest {
+        val r = Replay(this)
+        val captures = mutableListOf<Long>()
+        backgroundScope.launch {
+            while (true) {
+                captures += currentTime
+                r.offerFull()
+                r.reader.awaitNextFullProbe()
+            }
+        }
+        r.tick(2_000)
+        assertEquals(listOf(0L, 900L, 1_800L), captures)
+
+        r.scroll(32)
+        r.tick(80)
+        assertEquals(4, captures.size)
+        assertTrue(captures.last() in 2_000L..2_080L)
+        assertEquals(168, r.positions()["Body"])
+        val verified = captures.last()
+        val verifiedFrame = r.updates.last().scene.anchor
+        r.scroll(32)
+        // A single changed pixel outside the sampled column still needs the exact check.
+        val image = r.live.image
+        image.setRGB(70, 180, image.getRGB(70, 180) xor 0xffffff)
+        r.tick(verified + 899 - currentTime)
+        assertEquals(4, captures.size, "Unchanged resync samples cannot cause redundant captures")
+        assertTrue(r.reader.matchesLatest(verifiedFrame))
+        r.tick(1)
+        assertEquals(verified + 900, captures.last())
+        assertFalse(r.reader.matchesLatest(verifiedFrame))
+    }
+
+    @Test fun motionDuringFullCaptureRequestsFollowUpInsteadOfGettingConsumedByIt() = runTest {
+        val r = Replay(this)
+        val captures = mutableListOf<Long>()
+        backgroundScope.launch {
+            while (true) {
+                val start = currentTime
+                captures += start
+                val frame = r.live
+                if (captures.size == 2) delay(100)
+                r.offerFull(frame, start)
+                r.reader.awaitNextFullProbe()
+            }
+        }
+        r.tick(930)
+        assertEquals(listOf(0L, 900L), captures)
+        r.scroll(27)
+        r.tick(70)
+        assertEquals(listOf(0L, 900L, 1_000L), captures)
+        assertEquals(173, r.positions()["Body"])
     }
 
     @Test fun delayedLayoutCannotRepublishOldPositionsBetweenStripAndVerifier() = runTest {

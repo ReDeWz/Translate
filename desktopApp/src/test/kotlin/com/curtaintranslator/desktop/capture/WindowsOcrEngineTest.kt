@@ -14,15 +14,58 @@ import java.net.SocketTimeoutException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class WindowsOcrEngineTest {
+    @Test
+    fun requestsAboveNormalOncePerHelperBeforeSendingCommands() = runBlocking {
+        val applied = AtomicBoolean()
+        val requests = mutableListOf<Pair<Process, Int>>()
+        val fake = FakeOcrProcess { input, output ->
+            repeat(2) {
+                assertTrue(input.command().endsWith("test.bmp"))
+                assertTrue(applied.get())
+                output.reply(EMPTY_OCR_RESPONSE)
+            }
+        }
+        WindowsOcrEngine(null, 3000, setPriority = { process, priority ->
+            requests += process to priority
+            applied.set(true)
+            true
+        }, startProcess = { fake }).use { engine ->
+            repeat(2) { assertEquals(7L, engine.recognizeFile(File("test.bmp")).ocrLatencyMs) }
+        }
+        assertSame(fake, requests.single().first)
+        assertEquals(0x00008000, requests.single().second)
+    }
+
+    @Test
+    fun deniedOrUnavailablePriorityDoesNotPreventOcr() = runBlocking {
+        for (throwOnSet in listOf(false, true)) {
+            val fake = FakeOcrProcess { input, output ->
+                assertTrue(input.command().endsWith("test.bmp"))
+                output.reply(EMPTY_OCR_RESPONSE)
+            }
+            val requests = AtomicInteger()
+            WindowsOcrEngine(null, 3000, setPriority = { _, _ ->
+                requests.incrementAndGet()
+                if (throwOnSet) throw SecurityException("Priority denied")
+                false
+            }, startProcess = { fake }).use { engine ->
+                assertEquals(7L, engine.recognizeFile(File("test.bmp")).ocrLatencyMs)
+                assertEquals(1, requests.get())
+            }
+        }
+    }
+
     @Test
     fun rejectsOldProtocolBeforeSendingCommands() = runBlocking {
         val starts = AtomicInteger()

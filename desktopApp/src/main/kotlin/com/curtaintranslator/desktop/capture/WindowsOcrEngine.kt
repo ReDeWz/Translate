@@ -3,6 +3,10 @@ package com.curtaintranslator.desktop.capture
 import com.curtaintranslator.desktop.util.ReadingLog
 import com.curtaintranslator.desktop.util.SimpleJson
 import com.curtaintranslator.shared.model.BoundingBox
+import com.sun.jna.Native
+import com.sun.jna.Platform
+import com.sun.jna.Pointer
+import com.sun.jna.win32.StdCallLibrary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.BufferedReader
@@ -43,9 +47,14 @@ internal data class OcrStageTimings(
 class WindowsOcrEngine internal constructor(
     private val helperOverride: File?,
     private val requestTimeoutMs: Long,
+    private val setPriority: (Process, Int) -> Boolean,
     private val startProcess: (() -> Process)?,
 ) : Closeable {
-    constructor(helperOverride: File? = null) : this(helperOverride, 5000, null)
+    constructor(helperOverride: File? = null) : this(helperOverride, 5000, ::setWindowsOcrPriority, null)
+
+    internal constructor(helperOverride: File?, requestTimeoutMs: Long, startProcess: (() -> Process)?) :
+        this(helperOverride, requestTimeoutMs, if (startProcess == null) ::setWindowsOcrPriority else { _, _ -> true },
+            startProcess)
 
     private val requestLock = ReentrantLock()
     private val stateLock = Any()
@@ -166,6 +175,8 @@ class WindowsOcrEngine internal constructor(
                 kill(proc)
                 error("Windows OCR request is no longer active")
             }
+            // Attach first so close/timeout can retire the helper even during a priority request.
+            requestPriority(proc)
             writer = BufferedOutputStream(proc.outputStream, 65536)
             reader = BufferedReader(InputStreamReader(proc.inputStream, StandardCharsets.UTF_8))
 
@@ -201,6 +212,17 @@ class WindowsOcrEngine internal constructor(
             writer.flush()
             return reader.readLine() ?: throw IOException("Windows OCR helper exited unexpectedly")
         }
+    }
+
+    private fun requestPriority(process: Process) {
+        val applied = try {
+            setPriority(process, ABOVE_NORMAL_PRIORITY_CLASS)
+        } catch (_: RuntimeException) {
+            false
+        } catch (_: LinkageError) {
+            false
+        }
+        if (!applied) ReadingLog.event("event=ocr_priority requested=above_normal applied=false")
     }
 
     private fun launchHelper(): Process {
@@ -305,9 +327,35 @@ class WindowsOcrEngine internal constructor(
     }
 
     private companion object {
+        const val ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000
         const val PROTOCOL_VERSION = 3
         val io = Executors.newCachedThreadPool { task ->
             Thread(task, "windows-ocr-io").apply { isDaemon = true }
         }
+    }
+}
+
+private const val PROCESS_SET_INFORMATION = 0x0200
+
+private fun setWindowsOcrPriority(process: Process, priority: Int): Boolean {
+    if (!Platform.isWindows()) return true
+    val pid = process.pid()
+    if (pid !in 1L..0xffffffffL) return false
+    val kernel = OcrKernel32.instance
+    val handle = kernel.OpenProcess(PROCESS_SET_INFORMATION, false, pid.toInt()) ?: return false
+    return try {
+        kernel.SetPriorityClass(handle, priority)
+    } finally {
+        kernel.CloseHandle(handle)
+    }
+}
+
+internal interface OcrKernel32 : StdCallLibrary {
+    fun OpenProcess(access: Int, inheritHandle: Boolean, pid: Int): Pointer?
+    fun SetPriorityClass(process: Pointer, priority: Int): Boolean
+    fun CloseHandle(handle: Pointer): Boolean
+
+    companion object {
+        val instance by lazy { Native.load("kernel32", OcrKernel32::class.java) }
     }
 }
