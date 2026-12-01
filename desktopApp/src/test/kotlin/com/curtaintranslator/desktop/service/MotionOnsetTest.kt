@@ -235,7 +235,11 @@ class MotionOnsetTest {
         val r = Replay(this)
         val still = r.live
         val blink = r.screen.probe().frame
-        for (y in 318..323) for (x in 5..10) blink.image.setRGB(x,y,0)
+        // 32/500 rows exceeds the former "local" damage budget. It is still not scroll.
+        for (y in 318 until 350) for (x in 5..10) {
+            still.image.setRGB(x,y,0x3377aa)
+            blink.image.setRGB(x,y,0xdd8844)
+        }
         val spinner = backgroundScope.launch {
             while (true) {
                 delay(80)
@@ -260,6 +264,14 @@ class MotionOnsetTest {
         r.scroll(30); r.tick(90)
         assertEquals(count+1,starts.size)
         assertEquals(170,r.positions()["Body"])
+        r.tick(150) // Finish the scroll verification before introducing unrelated damage.
+        val verified = starts.size
+        val onPatch = r.screen.probe(scroll=30).frame
+        for (y in 170..173) for (x in 5..10) onPatch.image.setRGB(x,y,0)
+        r.live = onPatch; r.tick(25)
+        assertNull(r.positions()["Body"],"Changed displayed ink must hide before the full grab returns")
+        assertEquals(10,r.positions()["Header"])
+        assertEquals(verified+1,starts.size,"On-patch damage must wake verification")
     }
 
     @Test fun delayedLayoutCannotRepublishOldPositionsBetweenStripAndVerifier() = runTest {

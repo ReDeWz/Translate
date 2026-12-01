@@ -44,10 +44,22 @@ internal data class Evidence(val pigment: Pigment? = null, val rejection: String
                             val hasColourOutliers: Boolean = false)
 
 /** One bulk colour conversion serves the vote, font comparison and source-ink mask. */
-internal class WordPixels(image: BufferedImage, val box: Rectangle) {
-    val ring = Rectangle(box).apply { grow(1, 1) }.intersection(Rectangle(0, 0, image.width, image.height))
-    private val data = image.getRGB(ring.x, ring.y, ring.width, ring.height, null, 0, ring.width)
+internal class WordPixels private constructor(val box: Rectangle, val ring: Rectangle, private val data: IntArray) {
+    constructor(image: BufferedImage, box: Rectangle) : this(image,box,
+        Rectangle(box).apply { grow(1, 1) }.intersection(Rectangle(0, 0, image.width, image.height)))
+    private constructor(image: BufferedImage, box: Rectangle, ring: Rectangle) :
+        this(box,ring,image.getRGB(ring.x, ring.y, ring.width, ring.height, null, 0, ring.width))
     operator fun get(x: Int, y: Int) = data[(y - ring.y) * ring.width + x - ring.x]
+
+    fun without(components: List<IntArray>, paper: Int): WordPixels {
+        val clean = data.copyOf()
+        for (indices in components) for (i in indices) {
+            val x = box.x+i%box.width
+            val y = box.y+i/box.width
+            clean[(y-ring.y)*ring.width+x-ring.x] = paper
+        }
+        return WordPixels(box,ring,clean)
+    }
 }
 
 internal class WordMark(val bounds: Rectangle, private val pixels: WordPixels, private val paper: Int,
@@ -66,12 +78,10 @@ internal class WordMark(val bounds: Rectangle, private val pixels: WordPixels, p
     }
 }
 
+internal data class WordForeground(val ink: Int, val marks: List<WordMark>)
+
 /** All votes are local to one OCR word, in the same physical pixels used for erasure. */
 internal object StyleSampler {
-    private const val PRIMARY = 1
-    private const val COLOURED = 2
-    private const val EDGE = 4
-    private const val SOLID_COLOUR = 8
     fun sample(pixels: WordPixels, blockPaper: Int? = null, bullet: Boolean = false): Evidence {
         val r = pixels.box
         val ring = pixels.ring
@@ -198,53 +208,36 @@ internal object StyleSampler {
 
     /** A coloured letter can join or split at antialiased edges. Compare its actual
      * pixels to the whole shaped word, not its bounding box to one model component. */
-    fun nonTextMarks(word: SampledWord, face: Font): List<WordMark> {
-        if (!word.evidence.hasColourOutliers) return emptyList()
+    fun classifyForeground(word: SampledWord, face: Font): WordForeground {
         val p = word.pixels
         val r = p.box
         val style = checkNotNull(word.evidence.pigment)
-        val mask = ByteArray(r.width*r.height)
-        val strong = max(45,distance(style.paper,style.ink)/3)
-        for (i in mask.indices) {
-            val x = i % r.width
-            val y = i / r.width
-            val color = p[r.x+x,r.y+y]
-            if (distance(color,style.paper) <= 20) continue
-            // A subpixel fringe attached to a normal glyph is not an isolated icon.
-            mask[i] = when {
-                !onColorSegment(color,style.paper,style.ink) -> {
-                    // A solid coloured interior is not an LCD fringe, even when
-                    // the icon also has an outline in the primary text colour.
-                    if (x > 0 && x+1 < r.width && distance(color,p[r.x+x-1,r.y+y]) <= 20 &&
-                        distance(color,p[r.x+x+1,r.y+y]) <= 20) SOLID_COLOUR else COLOURED
-                }
-                distance(color,style.paper) > strong -> PRIMARY
-                else -> EDGE
-            }.toByte()
+        val mask = ByteArray(r.width*r.height) { i ->
+            if (distance(p[r.x+i%r.width,r.y+i/r.width],style.paper) > 20) 1 else 0
         }
-        val boxes = mutableListOf<Rectangle>()
-        val suspect = mutableMapOf<Rectangle,IntArray>()
+        // Connectivity depends on paper, not the provisional ink winner. A larger
+        // status mark can win that vote over a narrow stem of the actual word.
+        val islands = mutableListOf<Pair<Rectangle,IntArray>>()
         val queue = IntArray(mask.size)
-        components(mask.copyOf(),r.width,queue) { box,count,kinds ->
-            boxes += box
-            if (kinds and SOLID_COLOUR != 0 || (kinds and COLOURED != 0 && kinds and PRIMARY == 0))
-                suspect[box] = queue.copyOf(count)
+        components(mask.copyOf(),r.width,queue) { box,count ->
+            islands += box to queue.copyOf(count)
         }
-        if (suspect.isEmpty()) return emptyList()
+        val unchanged = WordForeground(style.ink,emptyList())
+        if (islands.isEmpty()) return unchanged
 
+        val boxes = islands.map { it.first }
         val bounds = boxes.reduce(Rectangle::union)
         val trials = mutableSetOf(bounds)
         // A trailing icon inside the OCR box must not stretch the last recognised
         // letter onto itself. Only a sole extremum can change the fitted bounds.
         fun withoutEdge(edge: (Rectangle) -> Boolean) {
             val mark = boxes.singleOrNull(edge) ?: return
-            if (mark in suspect) boxes.filterNot { it === mark }.reduceOrNull(Rectangle::union)?.let(trials::add)
+            boxes.filterNot { it === mark }.reduceOrNull(Rectangle::union)?.let(trials::add)
         }
         withoutEdge { it.x == bounds.x }; withoutEdge { it.maxX == bounds.maxX }
         withoutEdge { it.y == bounds.y }; withoutEdge { it.maxY == bounds.maxY }
         val outline = TextLayout(word.word.text,face,BlockReflow.frc).getOutline(null)
         val b = outline.bounds2D
-        val observed = mask.count { it.toInt() != 0 }
         var best = ByteArray(mask.size)
         var bestScore = -1.0
         if (!b.isEmpty) for (trial in trials) {
@@ -260,15 +253,24 @@ internal object StyleSampler {
             } finally { g.dispose() }
             val ink = (model.raster.dataBuffer as DataBufferByte).data
             var matches = 0
-            var total = observed
-            for (i in mask.indices) if ((ink[i].toInt() and 255) > 20) {
-                total++
-                if (mask[i].toInt() != 0) matches++
+            var total = 0
+            for (y in trial.y until trial.y+trial.height) for (x in trial.x until trial.x+trial.width) {
+                val i = y*r.width+x
+                val observed = mask[i].toInt() != 0
+                val expected = (ink[i].toInt() and 255) > 20
+                if (observed) total++
+                if (expected) total++
+                if (observed && expected) matches++
             }
-            val score = matches.toDouble()/total
+            // Compare silhouette agreement at a plausible text height and aspect ratio.
+            // A rectangle can cover a dot perfectly if we squash a thin "I" into a square.
+            val sx = trial.width/b.width
+            val sy = trial.height/b.height
+            val aspect = min(sx,sy)/max(sx,sy)
+            val score = matches.toDouble()/total.coerceAtLeast(1) * trial.height/bounds.height * (1+aspect)
             if (score > bestScore) { bestScore = score; best = ink }
         }
-        return suspect.mapNotNull { (box,indices) ->
+        val artwork = islands.filterNot { (box,indices) ->
             // Strokes from a different rasterizer can shift a pixel or two. Do not
             // give that allowance to a compact solid dot in the gap beside a letter.
             val compact = max(box.width,box.height) <= max(4,r.height/3) &&
@@ -281,20 +283,25 @@ internal object StyleSampler {
                     (max(0,x-slack)..min(r.width-1,x+slack)).any { col -> (best[row*r.width+col].toInt() and 255) > 20 }
                 }
             }
-            val explained = if (compact) overlap * 2L >= indices.size else overlap * 4L >= indices.size
-            if (explained) null else
-                WordMark(Rectangle(box).apply { translate(r.x,r.y) },p,style.paper,indices)
+            if (compact) overlap * 2L >= indices.size else overlap * 4L >= indices.size
         }
+        if (artwork.isEmpty()) return unchanged
+        // Preserve the established AA/endpoint vote, but count only glyph components.
+        val glyphs = p.without(artwork.map { it.second },style.paper)
+        val ink = (sample(glyphs,bullet=word.word.isBullet).pigment
+            ?: sample(glyphs,style.paper,word.word.isBullet).pigment)?.ink ?: style.ink
+        return WordForeground(ink,artwork.map { (box,indices) ->
+            WordMark(Rectangle(box).apply { translate(r.x,r.y) },p,style.paper,indices)
+        })
     }
 
-    /** Consume each eight-connected component, retaining its extent and pixel flags. */
-    private inline fun components(mask: ByteArray, width: Int, queue: IntArray, visit: (Rectangle,Int,Int) -> Unit) {
+    /** Consume each eight-connected component, retaining its extent and pixels. */
+    private inline fun components(mask: ByteArray, width: Int, queue: IntArray, visit: (Rectangle,Int) -> Unit) {
         val height = mask.size/width
         for (start in mask.indices) {
             if (mask[start].toInt() == 0) continue
             var head = 0
             var tail = 1
-            var kinds = mask[start].toInt()
             mask[start] = 0
             queue[0] = start
             val box = Rectangle(start%width,start/width,1,1)
@@ -307,12 +314,11 @@ internal object StyleSampler {
                 for (ny in max(0,y-1)..min(height-1,y+1)) for (nx in max(0,x-1)..min(width-1,x+1)) {
                     val j = ny*width+nx
                     if (mask[j].toInt() == 0) continue
-                    kinds = kinds or mask[j].toInt()
                     mask[j] = 0
                     queue[tail++] = j
                 }
             }
-            visit(box,tail,kinds)
+            visit(box,tail)
         }
     }
 

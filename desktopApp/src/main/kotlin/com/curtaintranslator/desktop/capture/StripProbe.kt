@@ -91,11 +91,11 @@ private class RowChanges(a: IntArray, b: IntArray) {
         return null
     }
 
-    fun isLocal(a: IntArray, b: IntArray): Boolean =
-        count <= maxOf(12,a.size/20) && runs.zipWithNext().count { (x,y) -> y.first-x.last > 12 } <= 3 &&
-            scroll(a,b) == null
-
     fun touches(box: Rectangle) = runs.any { it.first < box.y+box.height && box.y <= it.last }
+
+    // Broad damage still fences an uninstalled layout conservatively. It is not a scroll vote.
+    fun sparse(height: Int) = count <= maxOf(12,height/20) &&
+        runs.zipWithNext().count { (x,y) -> y.first-x.last > 12 } <= 3
 }
 
 /** Contradictory overlapping exposures establish no ordering. A later overlapping exposure
@@ -235,10 +235,10 @@ private class StripEvidence {
     }
 
     /** Return true when the change should wake the fast cadence. */
-    fun record(local: Boolean, rows: List<StripRows>, diff: List<RowChanges>): Boolean {
+    fun record(resetOrScroll: Boolean, rows: List<StripRows>, diff: List<RowChanges>): Boolean {
         val old = latest
         val next = old.version+1
-        if (!local) {
+        if (resetOrScroll) {
             latest = Snapshot(next,next,emptyMap())
             return true
         }
@@ -253,7 +253,8 @@ private class StripEvidence {
                 }
             }
         }
-        latest = Snapshot(next,old.global,touched)
+        val fence = if (rows.indices.all { diff[it].sparse(rows[it].hashes.size) }) old.global else next
+        latest = Snapshot(next,fence,touched)
         return novel
     }
 }
@@ -353,17 +354,17 @@ internal class StripWatcher(private val scope: CoroutineScope, private val nowNs
             val reference = if (resync && !changed && comparable) rows.map { it.column.rows(basis.image) } else base
             val diff = if (reference === base) delta else rows.indices.map { RowChanges(reference[it].hashes,rows[it].hashes) }
             val damage = reset || diff.any { it.count > 0 }
-            val local = damage && !reset && rows.indices.all { i -> diff[i].isLocal(reference[i].hashes,rows[i].hashes) }
+            val scrolling = rows.indices.any { i -> diff[i].scroll(reference[i].hashes,rows[i].hashes) != null }
             synchronized(this) {
                 if (cameraId != id) return // Cancellation may race the return from a native grab.
                 if (plan.columns == target?.columns) coverage(rows.isNotEmpty() && rows.size == plan.columns.size)
                 if (damage) {
-                    if (evidence.record(local,rows,diff) && changed) lastChange = observed
+                    if (evidence.record(reset || scrolling,rows,diff) && changed) lastChange = observed
                 } else if (resync) evidence.confirm()
                 if (changed || resync) changes.trySend(StripSample(basis,start,observed,rows,evidence.version))
-                // Preserve all paint evidence. Only wake the expensive full camera for
-                // global damage or a local change over ink that is actually on screen.
-                if (damage && (!local || displayedBoxes.any { box ->
+                // A reset fences pending paints, but neither a reset nor the number of
+                // dirty rows proves movement. The coordinator separately wakes on disputes.
+                if (damage && (scrolling || displayedBoxes.any { box ->
                         val lanes = rows.indices.filter { i ->
                             val col = rows[i].column
                             box.x < col.x+col.width && box.maxX > col.x

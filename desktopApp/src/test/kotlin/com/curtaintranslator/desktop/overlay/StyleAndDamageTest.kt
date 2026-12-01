@@ -422,6 +422,23 @@ class StyleAndDamageTest {
             assertEquals(Color.WHITE.rgb,image.getRGB(dot.x,y),"Translated lettering crossed the icon column")
     }
 
+    @Test fun thinLetterKeepsItsInkWhenAnAdjacentStatusDotWinsTheColourVote() {
+        val w = OcrWord(BoundingBox(30f,32f,80f,48f),"I")
+        for (dotX in listOf(44,63)) {
+            fill(Color.WHITE)
+            fill(Color.BLACK,Rectangle(55,32,1,16))
+            val dot = Rectangle(dotX,37,5,5)
+            fill(Color.RED,dot) // 25 red pixels vs only 16 black glyph pixels.
+            val patch = assertNotNull(ReadingPatchBuilder.build(image,block(listOf(w)),"It",1f,1f))
+            assertEquals(listOf("It"),patch.lines)
+            assertEquals(listOf(Color.BLACK.rgb),patch.lineInks,"Only the letter owns the translated ink")
+            val g = image.createGraphics()
+            try { g.drawImage(patch.pixels,patch.box.x,patch.box.y,null) } finally { g.dispose() }
+            for (y in dot.y until dot.y+dot.height) for (x in dot.x until dot.x+dot.width)
+                assertEquals(Color.RED.rgb,image.getRGB(x,y),"Status dot at ($x,$y)")
+        }
+    }
+
     @Test fun aSingleClippedGlyphCornerIsNotAStrokeAcrossTheWord() {
         fill(Color.WHITE)
         val w = word("Reading", 30, 55)

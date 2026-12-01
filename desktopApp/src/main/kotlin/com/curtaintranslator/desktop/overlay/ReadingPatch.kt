@@ -118,13 +118,15 @@ internal object ReadingPatchBuilder {
         val styles = words.map { w ->
             val pigment = w.evidence.pigment!!
             val face = GlyphMaskCache.match(w.pixels, w.word, pigment, context.family, w.evidence.secondaryInks)
-            if (w.evidence.hasColourOutliers) {
+            val ink = if (w.evidence.hasColourOutliers) {
                 // Page typography constrains the translation, not the source lettering.
                 val sourceFace = if (context.family == null) face else
                     GlyphMaskCache.match(w.pixels,w.word,pigment,secondaryInks=w.evidence.secondaryInks)
-                marks += StyleSampler.nonTextMarks(w,sourceFace)
-            }
-            InkStyle(face,pigment.ink)
+                val foreground = StyleSampler.classifyForeground(w,sourceFace)
+                marks += foreground.marks
+                foreground.ink
+            } else pigment.ink
+            InkStyle(face,ink)
         }
         val letters = block.text.filter(Char::isLetter)
         val target = if (letters.count(Char::isUpperCase) >= 4 && letters.none(Char::isLowerCase))
