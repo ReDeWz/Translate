@@ -76,7 +76,7 @@ internal class OcrScaleHistory {
 
 /**
  * Persistent stdio bridge to the native `win-ocr-helper.exe` (Windows.Media.Ocr.OcrEngine).
- * Requests share one deadline across queueing, startup, language selection and pipe I/O.
+ * Helper startup has its own budget from launch; each request's I/O has its own deadline (see [request]).
  * Shutdown never joins the I/O thread or touches its buffered streams.
  */
 class WindowsOcrEngine internal constructor(
@@ -85,6 +85,7 @@ class WindowsOcrEngine internal constructor(
     private val setPriority: (Process, Int) -> Boolean,
     private val startProcess: (() -> Process)?,
     private val mappingFactory: (Int) -> OcrMappedView = ::createOcrMapping,
+    private val startupTimeoutMs: Long = DEFAULT_STARTUP_TIMEOUT_MS,
 ) : Closeable {
     constructor(helperOverride: File? = null) : this(helperOverride, 5000, ::setWindowsOcrPriority, null)
 
@@ -127,48 +128,41 @@ class WindowsOcrEngine internal constructor(
             parseOcrResponse(SimpleJson.parseObject(line), scaleX, scaleY)
         }
 
-    private fun timeout() = SocketTimeoutException("Windows OCR request exceeded ${requestTimeoutMs} ms")
+    private fun timeout(budgetMs: Long = requestTimeoutMs) =
+        SocketTimeoutException("Windows OCR request exceeded $budgetMs ms")
 
+    /**
+     * Two budgets. Startup (launch, CLR, greeting, engine and language) is bounded by [startupTimeoutMs]
+     * from the helper's launch and is shared by every request that waits for it: a frame deadline never
+     * retires a helper that is still starting, which would only make the next request pay the same cold
+     * start again. Each request's own I/O is bounded by [requestTimeoutMs] from the moment the helper is
+     * ready for it; an I/O retry does not extend that deadline.
+     */
     private fun <T> request(source: String?, operation: Worker.() -> T): T {
-        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(requestTimeoutMs)
         check(!closed) { "WindowsOcrEngine is closed" }
-        if (!requestLock.tryLock(requestTimeoutMs, TimeUnit.MILLISECONDS)) throw timeout()
+        // A request queued behind a starting helper waits for that startup, then for its own deadline.
+        if (!requestLock.tryLock(requestTimeoutMs + startupTimeoutMs, TimeUnit.MILLISECONDS)) throw timeout()
         try {
+            var deadline: Long? = null
             for (attempt in 0..1) {
-                if (deadline - System.nanoTime() <= 0) throw timeout()
-                val (current, task) = synchronized(stateLock) {
+                val current = synchronized(stateLock) {
                     check(!closed) { "WindowsOcrEngine is closed" }
-                    val current = worker ?: Worker().also { worker = it }
-                    val task = FutureTask {
-                        current.ensureStarted()
-                        current.selectLanguage(source)
-                        current.operation()
-                    }
-                    pending = task
-                    current to task
+                    worker ?: Worker().also { worker = it }
                 }
-                io.execute(task)
                 try {
-                    return task.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)
-                } catch (_: TimeoutException) {
-                    val failure = timeout()
-                    retire(current)
-                    ReadingLog.error("ocr_worker_timeout", failure)
-                    throw failure // The next request starts fresh; retries do not extend the deadline.
-                } catch (_: CancellationException) {
-                    throw IllegalStateException("WindowsOcrEngine is closed")
-                } catch (e: InterruptedException) {
-                    retire(current)
-                    throw e
-                } catch (e: ExecutionException) {
-                    retire(current)
-                    check(!closed) { "WindowsOcrEngine is closed" }
-                    val cause = e.cause ?: e
-                    if (cause !is IOException) throw cause
-                    ReadingLog.error("ocr_worker_io", cause)
-                    if (attempt == 1) throw cause
-                } finally {
-                    synchronized(stateLock) { if (pending === task) pending = null }
+                    if (!current.started) run(current, current.startupDeadline, startupTimeoutMs) {
+                        ensureStarted()
+                        selectLanguage(source)
+                    }
+                    val due = deadline ?: (System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(requestTimeoutMs))
+                    deadline = due
+                    return run(current, due, requestTimeoutMs) {
+                        ensureStarted() // Only a liveness check once started.
+                        selectLanguage(source)
+                        operation()
+                    }
+                } catch (e: HelperIoException) {
+                    if (attempt == 1) throw e.cause
                 }
             }
             error("Unreachable Windows OCR retry state")
@@ -177,7 +171,51 @@ class WindowsOcrEngine internal constructor(
         }
     }
 
+    private class HelperIoException(override val cause: IOException) : Exception(cause)
+
+    /** Runs one step on the helper's I/O thread; a step that misses [deadline] retires its helper. */
+    private fun <T> run(current: Worker, deadline: Long, budgetMs: Long, step: Worker.() -> T): T {
+        if (deadline - System.nanoTime() <= 0) {
+            val failure = timeout(budgetMs)
+            retire(current)
+            ReadingLog.error("ocr_worker_timeout", failure)
+            throw failure
+        }
+        val task = synchronized(stateLock) {
+            check(!closed) { "WindowsOcrEngine is closed" }
+            if (worker !== current) throw HelperIoException(IOException("Windows OCR helper was retired"))
+            FutureTask { current.step() }.also { pending = it }
+        }
+        io.execute(task)
+        try {
+            return task.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)
+        } catch (_: TimeoutException) {
+            val failure = timeout(budgetMs)
+            retire(current)
+            ReadingLog.error("ocr_worker_timeout", failure)
+            throw failure // The next request starts fresh.
+        } catch (_: CancellationException) {
+            throw IllegalStateException("WindowsOcrEngine is closed")
+        } catch (e: InterruptedException) {
+            retire(current)
+            throw e
+        } catch (e: ExecutionException) {
+            retire(current)
+            check(!closed) { "WindowsOcrEngine is closed" }
+            val cause = e.cause ?: e
+            if (cause !is IOException) throw cause
+            ReadingLog.error("ocr_worker_io", cause)
+            throw HelperIoException(cause)
+        } finally {
+            synchronized(stateLock) { if (pending === task) pending = null }
+        }
+    }
+
     private inner class Worker {
+        /** Startup is bounded from this helper's launch, whichever request ends up waiting for it. */
+        val startupDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(startupTimeoutMs)
+        @Volatile var started = false
+            private set
         // Published under stateLock immediately after launch, before the blocking handshake.
         var process: Process? = null
             private set
@@ -194,7 +232,9 @@ class WindowsOcrEngine internal constructor(
                 if (it.isAlive) return
                 throw IOException("Windows OCR helper exited unexpectedly")
             }
+            val launchStart = System.nanoTime()
             val proc = startProcess?.invoke() ?: launchHelper()
+            val spawnNs = System.nanoTime() - launchStart
             val attached = synchronized(stateLock) {
                 if (worker !== this) false
                 else {
@@ -227,17 +267,22 @@ class WindowsOcrEngine internal constructor(
                     availableLanguages = (handshake["languages"] as? List<*>)?.filterIsInstance<String>().orEmpty()
                 }
             }
+            started = true
+            val totalNs = System.nanoTime() - launchStart
+            ReadingLog.event("event=ocr_helper_start spawnMs=${spawnNs / 1_000_000} " +
+                "greetingMs=${(totalNs - spawnNs) / 1_000_000} protocol=$protocol")
         }
 
         fun selectLanguage(source: String?) {
             if (source == null || source == requestedHint) return
+            val start = System.nanoTime()
             val result = SimpleJson.parseObject(send("LANG:$source"))
             check(result["ok"] == true) { "No se pudo configurar OCR" }
             val active = result["active"] as? String ?: ""
             requestedHint = source
             scales.clear()
             synchronized(stateLock) { if (worker === this) activeLanguage = active }
-            ReadingLog.event("event=ocr_language requested=$source active=$active")
+            ReadingLog.event("event=ocr_language requested=$source active=$active ms=${(System.nanoTime() - start) / 1_000_000}")
         }
 
         fun recognizePath(file: File): String {
@@ -417,6 +462,7 @@ class WindowsOcrEngine internal constructor(
 
     private companion object {
         const val ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000
+        const val DEFAULT_STARTUP_TIMEOUT_MS = 20_000L
         val io = Executors.newCachedThreadPool { task ->
             Thread(task, "windows-ocr-io").apply { isDaemon = true }
         }

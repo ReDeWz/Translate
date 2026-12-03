@@ -260,6 +260,52 @@ class WindowsOcrEngineTest {
     }
 
     @Test
+    fun slowHelperStartupDoesNotExpireTheFirstFrameOrRestartTheHelper() = runBlocking {
+        // Session start: launching the helper, its CLR and the OCR engine took three frame deadlines.
+        val starts = AtomicInteger()
+        val fake = FakeOcrProcess(protocol = 4, greeting = { Thread.sleep(900) }) { input, output ->
+            assertEquals("LANG:es", input.command())
+            output.reply("""{"ok":true,"active":"es-ES"}""")
+            assertTrue(input.command().startsWith("FRAME4:"))
+            output.reply(EMPTY_OCR_RESPONSE)
+        }
+        WindowsOcrEngine(null, 300, { _, _ -> true }, { starts.incrementAndGet(); fake }, mappingFactory = { size ->
+            OcrMappedView("test", ByteBuffer.allocate(size)) {}
+        }).use { engine ->
+            val frame = ocrFixtureFrame(BufferedImage(4, 24, BufferedImage.TYPE_INT_RGB))
+            assertEquals(7L, engine.recognizeFrame(frame, "es").ocrLatencyMs)
+            assertEquals("es-ES", engine.activeLanguage)
+        }
+        assertEquals(1, starts.get())
+    }
+
+    @Test
+    fun helperThatNeverGreetsExpiresAtTheStartupBudgetNotTheFrameDeadline() = runBlocking {
+        val starts = AtomicInteger()
+        val cleanup = CountDownLatch(1)
+        val stuck = FakeOcrProcess(unblock = cleanup, greeting = { cleanup.await() }) { _, _ -> }
+        val fresh = FakeOcrProcess { input, output ->
+            assertTrue(input.command().endsWith("test.bmp"))
+            output.reply(EMPTY_OCR_RESPONSE)
+        }
+        try {
+            WindowsOcrEngine(null, 100, { _, _ -> true }, { if (starts.incrementAndGet() == 1) stuck else fresh },
+                startupTimeoutMs = 600).use { engine ->
+                val begin = System.nanoTime()
+                assertFailsWith<SocketTimeoutException> { engine.recognizeFile(File("test.bmp")) }
+                val elapsedMs = (System.nanoTime() - begin) / 1_000_000
+                assertTrue(elapsedMs >= 550, "Startup must get its own budget, failed after $elapsedMs ms")
+                assertTrue(stuck.killed.await(1, TimeUnit.SECONDS))
+                assertEquals(7L, engine.recognizeFile(File("test.bmp")).ocrLatencyMs)
+                assertEquals(2, starts.get())
+            }
+        } finally {
+            stuck.destroyForcibly()
+            fresh.destroyForcibly()
+        }
+    }
+
+    @Test
     fun closeDoesNotWaitForHungInFlightRecognition() = runBlocking {
         val blocked = CountDownLatch(1)
         val cleanup = CountDownLatch(1)
@@ -323,6 +369,8 @@ internal fun InputStream.command(): String = buildString {
 internal class FakeOcrProcess(
     protocol: Int = 3,
     private val unblock: CountDownLatch = CountDownLatch(0),
+    /** Runs before the greeting: a slow launch, CLR start or engine creation. */
+    greeting: () -> Unit = {},
     script: (InputStream, BufferedWriter) -> Unit,
 ) : Process() {
     private val commands = PipedInputStream()
@@ -336,6 +384,7 @@ internal class FakeOcrProcess(
         thread(isDaemon = true) {
             try {
                 replies.bufferedWriter(Charsets.UTF_8).use {
+                    greeting()
                     it.reply("""{"ready":true,"protocol":$protocol,"active":"en-US","languages":["en-US","en-GB"]}""")
                     script(BufferedInputStream(commands), it)
                 }
