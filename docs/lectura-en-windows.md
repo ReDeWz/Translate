@@ -28,6 +28,26 @@ Los fotogramas contienen toda la pantalla del monitor seleccionado y **solo se g
 - Un sondeo breve compara la página con el fotograma del OCR. Cada bloque debe coincidir en su posición fija o desplazada antes de pintarse. Si no hay coincidencia, se oculta hasta el siguiente resultado, también cuando hay una respuesta tardía. Con el escaneo automático desactivado hay que volver a escanear manualmente.
 - Una traducción ya conocida se puede mostrar antes de que termine el resto del lote. La caché de dibujo está limitada a 2 millones de píxeles y 180 entradas. Solo reutiliza una máscara si coincide el texto traducido, la geometría relativa y la huella del papel y las letras. Un nombre que el motor devuelve idéntico no se considera un fallo. Una respuesta ausente sí: se reintenta con espera creciente (1–15 s si la página no cambia).
 
+## Cambios del 03-12-2026 (realtime v3, fase 0 y 1)
+
+- **OCR por memoria compartida (protocolo 4).** Los fotogramas llegan al ayudante de OCR por memoria compartida; si no está disponible, se usa la tubería de antes. La ampliación ya no es fija: se elige con la altura mediana de las palabras de la lectura anterior (≥ 20 px: 1×; 14–20 px: 1,5×; menos: 2×) y se anota en el evento `ocr_scale`. En la referencia sintética de 2560 × 1440 el OCR completo baja de ~299 ms a ~152 ms (p50) con las mismas 837 palabras.
+- **Aviso sobre letra pequeña.** En `benchReading`, las páginas con tamaños mezclados se leen a 1× y el texto de 11–16 px pierde palabras: se reconocen el 86,5 % frente al 92,4 % de antes (95,2 % frente a 96,8 % en total).
+- **Menos esperas fijas.** Un cambio nuevo lanza el OCR al momento; solo una animación que repite las mismas filas espera 350 ms entre lecturas. Con la página quieta, la comprobación completa pasa de cada ~0,9 s a cada 2 s; un scroll o un cambio sobre el texto la adelanta. Las filas que descubre el scroll solo se leen por separado si coinciden con una lectura completa anterior de esa página (cajas a ±2 px); si no, se repite el OCR completo.
+- **Franjas de scroll.** Reutilizan sus superficies de captura, y la rueda del ratón o las teclas de desplazamiento aceleran el sondeo. En este equipo una tanda sigue costando ~11–13 ms (p50); CAPTUREBLT sigue activado.
+- **Caché de traducciones en disco**, en `%LOCALAPPDATA%\CurtainTranslator\cache`: se consulta antes de pedir una frase al motor.
+- **Registro:** `paint_cost` resume cada 5 s el coste de pintar la cortina (`paintMsP50`, `paintMsMax`, `areaPx`, `count`).
+
+**Banco de lectura.** Desde la raíz del proyecto:
+
+```powershell
+.\gradlew.bat --offline :desktopApp:benchReading
+.\gradlew.bat --offline :desktopApp:benchReading --args="D:\ruta\absoluta\salida 20261203"
+```
+
+Sin argumentos escribe en `desktopApp\build\bench\<fecha>` con la semilla 20261203; con la misma semilla el corpus es el mismo. Usa solo el OCR de Windows, sin red: 30 páginas con 14 familias, 5 fondos y desplazamientos de 0, 40, 120 y 300 px (120 fotogramas, algo más de un minuto aquí). `frames.csv` guarda cada fotograma y `summary.json` los tiempos por etapa (p50/p95), las palabras reconocidas, el error de las cajas y la fidelidad tipográfica (familia, estilo e IoU al volver a dibujar la palabra).
+
+Las sondas `tools\spikes\UiaProbe` y `tools\spikes\WgcProbe` se compilan con su `build.cmd` (instrucciones en su README). En este equipo, WgcProbe copió un fotograma completo de 2560 × 1440 en ~3,4 ms (p50); su prueba de exclusión de captura quedó sin veredicto.
+
 ## Cambios del 01-12-2026
 
 - **Listas y párrafos con estilos mezclados se traducen.** Un bloque con viñeta, etiqueta en negrita, enlace o código sobre fondo liso ya no se queda en el original. El estilo base es el que ocupa más texto; una etiqueta inicial como «Primer intento:» conserva su negrita en la etiqueta traducida.
