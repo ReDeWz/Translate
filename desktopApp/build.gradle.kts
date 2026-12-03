@@ -106,3 +106,14 @@ tasks.register<JavaExec>("replayReading") {
     mainClass.set("com.curtaintranslator.desktop.qa.ReadingReplayKt")
     systemProperty("curtain.ocr.helper", nativeOcrExe.get().asFile.absolutePath)
 }
+
+tasks.register<JavaExec>("benchReading") {
+    group = "verification"
+    description = "Benchmarks native OCR and typography on a deterministic local corpus"
+    dependsOn(tasks.named("testClasses"), compileWinOcrHelper)
+    classpath = sourceSets["test"].runtimeClasspath
+    mainClass.set("com.curtaintranslator.desktop.qa.BenchRunnerKt")
+    systemProperty("curtain.ocr.helper", nativeOcrExe.get().asFile.absolutePath)
+    systemProperty("curtain.bench.root", layout.buildDirectory.dir("bench").get().asFile.absolutePath)
+    systemProperty("java.awt.headless", "true")
+}

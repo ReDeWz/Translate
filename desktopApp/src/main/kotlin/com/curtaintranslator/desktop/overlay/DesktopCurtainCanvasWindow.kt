@@ -2,6 +2,7 @@ package com.curtaintranslator.desktop.overlay
 
 import com.curtaintranslator.desktop.capture.MonitorInfo
 import com.curtaintranslator.desktop.capture.ReadingScene
+import com.curtaintranslator.desktop.util.PaintCostMeter
 import com.curtaintranslator.desktop.win32.Win32OverlayBridge
 import com.curtaintranslator.shared.geometry.CurtainGeometry
 import com.curtaintranslator.shared.model.ClipRegion
@@ -98,6 +99,7 @@ internal open class CurtainCanvasComponent(initialHeight: Float) : JComponent() 
     private var positions = emptyList<Int?>()
     private var sx = 1f
     private var sy = 1f
+    private val paintCost = PaintCostMeter()
 
     init { isOpaque = false }
 
@@ -171,12 +173,22 @@ internal open class CurtainCanvasComponent(initialHeight: Float) : JComponent() 
         dirty?.intersection(Rectangle(0, 0, width, height))?.takeUnless { it.isEmpty }?.let { repaint(it) }
     }
 
-    override fun paintComponent(g: Graphics) = renderTo(g as Graphics2D)
+    override fun paintComponent(g: Graphics) = renderTo(g as Graphics2D, measurePaint = true)
 
-    fun renderTo(g: Graphics2D) {
+    fun renderTo(g: Graphics2D) = renderTo(g, measurePaint = false)
+
+    private fun renderTo(g: Graphics2D, measurePaint: Boolean) {
+        val start = if (measurePaint) System.nanoTime() else 0L
         val g2 = g.create() as Graphics2D
+        var areaPx = 0L
         try {
             val damage = g2.clipBounds ?: Rectangle(0, 0, width, height)
+            if (measurePaint) {
+                // Include the area cleared on this pass, not just the translated sprites.
+                val w = (minOf(width, damage.x + damage.width) - maxOf(0, damage.x)).coerceAtLeast(0)
+                val h = (minOf(height, damage.y + damage.height) - maxOf(0, damage.y)).coerceAtLeast(0)
+                areaPx = w.toLong() * h
+            }
             g2.composite = AlphaComposite.Clear
             g2.fill(damage)
             g2.composite = AlphaComposite.SrcOver
@@ -205,6 +217,12 @@ internal open class CurtainCanvasComponent(initialHeight: Float) : JComponent() 
                 g2.stroke = BasicStroke(curtain.thickness.dp, BasicStroke.CAP_BUTT, BasicStroke.JOIN_MITER)
                 g2.draw(line)
             }
-        } finally { g2.dispose() }
+        } finally {
+            g2.dispose()
+            if (measurePaint) {
+                val end = System.nanoTime()
+                paintCost.record(end, end - start, areaPx)
+            }
+        }
     }
 }
