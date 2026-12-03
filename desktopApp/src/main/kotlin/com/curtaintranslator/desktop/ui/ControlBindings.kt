@@ -12,8 +12,7 @@ import com.curtaintranslator.shared.model.LineThickness
 import com.curtaintranslator.shared.model.SupportedLanguages
 import com.curtaintranslator.shared.model.ToolbarIconsConfig
 import java.awt.BorderLayout
-import java.awt.Color
-import javax.swing.BorderFactory
+import javax.swing.Icon
 import javax.swing.DefaultComboBoxModel
 import javax.swing.JButton
 import javax.swing.JCheckBox
@@ -26,12 +25,12 @@ import javax.swing.event.DocumentListener
 
 /** Owns the control widgets and syncs them with the controller on the Swing event thread. */
 internal class ControlBindings {
-    val toggleBtn = JButton("Activar Cortina")
+    val toggleBtn = JButton("Activar cortina")
     val centerBtn = JButton("Centrar")
-    val snipBtn = JButton("Preparar recorte de Windows").apply {
+    val snipBtn = JButton("Preparar recorte").apply {
         toolTipText = "Alt+Mayús+P: pausa el OCR durante 30 s para capturar con Win+Mayús+S"
     }
-    val recordBtn = JButton("Grabar lo que veo (Alt+Mayús+G)").apply {
+    val recordBtn = JButton("Grabar pantalla").apply {
         isEnabled = false
         toolTipText = "Graba el monitor activo con la cortina, sin pausar el OCR. Las imágenes se guardan solo en este equipo; no se suben."
     }
@@ -51,12 +50,12 @@ internal class ControlBindings {
     val sourceLangCombo = JComboBox(SupportedLanguages.all.toTypedArray())
     val targetLangCombo = JComboBox(SupportedLanguages.all.toTypedArray())
     val directionButtons = linkedMapOf(
-        CurtainDirection.ABOVE_TRANSLATED to JButton("↑ Arriba traducido"),
-        CurtainDirection.BELOW_TRANSLATED to JButton("↓ Abajo traducido"),
-        CurtainDirection.BAND_ONLY to JButton("≡ Banda"),
+        CurtainDirection.ABOVE_TRANSLATED to JButton("Arriba"),
+        CurtainDirection.BELOW_TRANSLATED to JButton("Abajo"),
+        CurtainDirection.BAND_ONLY to JButton("Banda"),
     )
-    val autoScanCheck = JCheckBox("Auto-escaneo inteligente al hacer scroll")
-    val minimalLineCheck = JCheckBox("Modo solo línea (ocultar barra de herramientas)")
+    val autoScanCheck = JCheckBox("Escaneo automático al desplazarte")
+    val minimalLineCheck = JCheckBox("Solo línea (ocultar barra de herramientas)")
     val colorButtons = CurtainLineColors.presets.associate { preset ->
         preset.argb to JButton("").apply { toolTipText = preset.name }
     }
@@ -80,8 +79,10 @@ internal class ControlBindings {
     )
     val toolbarChecks = toolbarOptions.map { it.check }
 
-    private val selectedSwatchBorder = BorderFactory.createLineBorder(Color.WHITE, 3)
-    private val unselectedSwatchBorder = BorderFactory.createLineBorder(borderSubtle, 1)
+    private val playIcon: Icon = Glyph.PLAY.icon(16)
+    private val stopIcon: Icon = Glyph.STOP.icon(16)
+    private val idleDot: Icon = Glyph.DOT.icon(11, accentBlue)
+    private val activeDot: Icon = Glyph.DOT.icon(11, statusGreen)
     private var syncingUi = false
     private var rendered: DesktopCurtainState? = null
 
@@ -169,18 +170,22 @@ internal class ControlBindings {
         syncingUi = true
         try {
             if (previous?.isActive != state.isActive) {
-                toggleBtn.text = if (state.isActive) "■  Detener Cortina" else "Activar Cortina"
-                toggleBtn.background = if (state.isActive) dangerRed else accentPurple
+                toggleBtn.text = if (state.isActive) "Detener cortina" else "Activar cortina"
+                toggleBtn.icon = if (state.isActive) stopIcon else playIcon
+                statusLabel.icon = if (state.isActive) activeDot else idleDot
                 centerBtn.isEnabled = state.isActive
                 snipBtn.isEnabled = state.isActive
             }
             val canScan = state.isActive && !state.snipMode
             if (rescanBtn.isEnabled != canScan) rescanBtn.isEnabled = canScan
             if (previous?.snipMode != state.snipMode) {
-                snipBtn.text = if (state.snipMode) "Terminar recorte y reanudar" else "Preparar recorte de Windows"
+                snipBtn.text = if (state.snipMode) "Terminar recorte" else "Preparar recorte"
             }
             renderRecording(state)
-            if (statusLabel.text != state.statusText) statusLabel.text = state.statusText
+            if (statusLabel.text != state.statusText) {
+                statusLabel.text = state.statusText
+                statusLabel.toolTipText = state.statusText
+            }
             if (previous == null || previous.snipMode != state.snipMode || previous.engineType != state.engineType ||
                 previous.excludeFromCaptureVerified != state.excludeFromCaptureVerified
             ) {
@@ -207,7 +212,7 @@ internal class ControlBindings {
             seconds != null -> "Detener grabación ($seconds s)"
             state.recordingStarting -> "Preparando grabación…"
             state.recordingFinishing -> "Guardando grabación…"
-            else -> "Grabar lo que veo (Alt+Mayús+G)"
+            else -> "Grabar pantalla"
         }
         if (recordBtn.text != label) recordBtn.text = label
         val busy = state.recordingStarting || state.recordingFinishing
@@ -246,18 +251,17 @@ internal class ControlBindings {
 
     private fun renderOptions(config: CurtainConfig, previous: CurtainConfig?) {
         if (config.direction != previous?.direction) {
-            directionButtons.forEach { (direction, button) -> highlightToggle(button, direction == config.direction) }
+            directionButtons.forEach { (direction, button) -> button.selectIfChanged(direction == config.direction) }
         }
         autoScanCheck.checkIfChanged(config.autoScanEnabled)
         minimalLineCheck.checkIfChanged(config.minimalLineOnly)
         if (config.lineColorArgb != previous?.lineColorArgb) {
             colorButtons.forEach { (argb, button) ->
-                val border = if (argb == config.lineColorArgb) selectedSwatchBorder else unselectedSwatchBorder
-                if (button.border !== border) button.border = border
+                button.selectIfChanged(argb == config.lineColorArgb)
             }
         }
         if (config.lineThickness != previous?.lineThickness) {
-            thicknessButtons.forEach { (thickness, button) -> highlightToggle(button, thickness == config.lineThickness) }
+            thicknessButtons.forEach { (thickness, button) -> button.selectIfChanged(thickness == config.lineThickness) }
         }
         if (config.toolbarIcons != previous?.toolbarIcons) {
             toolbarOptions.forEach { it.check.checkIfChanged(it.selected(config.toolbarIcons)) }
@@ -278,10 +282,7 @@ internal class ControlBindings {
         if (isSelected != selected) isSelected = selected
     }
 
-    private fun highlightToggle(button: JButton, active: Boolean) {
-        val background = if (active) accentPurple else bgSubtle
-        val foreground = if (active) Color.WHITE else textMuted
-        if (button.background != background) button.background = background
-        if (button.foreground != foreground) button.foreground = foreground
+    private fun JButton.selectIfChanged(selected: Boolean) {
+        if (isSelected != selected) isSelected = selected
     }
 }

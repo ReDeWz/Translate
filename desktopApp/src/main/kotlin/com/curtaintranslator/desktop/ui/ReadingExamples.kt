@@ -4,19 +4,16 @@ import java.awt.Color
 import java.awt.Component
 import java.awt.Font
 import java.awt.GridLayout
-import javax.swing.BorderFactory
 import javax.swing.Box
 import javax.swing.BoxLayout
 import javax.swing.JLabel
 import javax.swing.JPanel
-import javax.swing.JTextArea
 import javax.swing.border.EmptyBorder
 
 /** Reading surfaces for trying the curtain against dark and light backgrounds. */
 internal object ReadingExamples {
-    fun obsidian(): JPanel {
-        val card = createCard("Zona de prueba rápida · Tema Oscuro (estilo Obsidian)")
-        val grid = JPanel(GridLayout(2, 2, 10, 10)).apply {
+    fun obsidian(): JPanel = createCard("Prueba de lectura · tema oscuro", Glyph.MOON).apply {
+        val grid = JPanel(GridLayout(2, 2, 7, 7)).apply {
             isOpaque = false
             alignmentX = Component.LEFT_ALIGNMENT
         }
@@ -27,70 +24,39 @@ internal object ReadingExamples {
             "Contribution Graph" to "Generate an interactive heatmap to visualize and track your daily writing progress and study consistency.",
         )
         for ((title, desc) in samples) {
-            val box = JPanel().apply {
+            grid.add(glassPanel(Color(21, 25, 32), borderSubtle, 8).apply {
                 layout = BoxLayout(this, BoxLayout.Y_AXIS)
-                background = Color(27, 29, 36)
-                border = BorderFactory.createCompoundBorder(
-                    BorderFactory.createLineBorder(Color(49, 53, 66)),
-                    EmptyBorder(12, 14, 12, 14),
-                )
-            }
-            box.add(
-                JLabel(title).apply {
-                    foreground = Color(244, 244, 248)
-                    font = Font("Segoe UI", Font.BOLD, 14)
+                border = EmptyBorder(7, 10, 6, 10)
+                add(JLabel(title).apply {
+                    foreground = textPrimary
+                    font = uiFont(12, Font.BOLD)
                     alignmentX = Component.LEFT_ALIGNMENT
-                },
-            )
-            box.add(Box.createVerticalStrut(5))
-            box.add(
-                JTextArea(desc).apply {
-                    isEditable = false
-                    lineWrap = true
-                    wrapStyleWord = true
-                    isOpaque = false
-                    foreground = Color(180, 186, 200)
-                    font = Font("Segoe UI", Font.PLAIN, 12)
-                    alignmentX = Component.LEFT_ALIGNMENT
-                },
-            )
-            grid.add(box)
+                })
+                add(Box.createVerticalStrut(3))
+                add(bodyText(desc, rows = 4, size = 11))
+            })
         }
-        card.add(grid)
-        return card
+        add(grid)
     }
 
-    fun lightPaper(): JPanel {
-        val card = createCard("Zona de prueba rápida · Modo Lectura Claro")
-        val paper = JPanel().apply {
+    fun lightPaper(): JPanel = createCard("Prueba de lectura · tema claro", Glyph.BOOK).apply {
+        add(glassPanel(Color(245, 248, 252), Color(207, 220, 234), 8).apply {
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
-            background = Color(249, 250, 251)
-            border = EmptyBorder(14, 16, 14, 16)
+            border = EmptyBorder(8, 11, 8, 11)
             alignmentX = Component.LEFT_ALIGNMENT
-        }
-        paper.add(
-            JLabel("Chapter 1 — Learning Languages Through Immersive Reading").apply {
+            add(JLabel("Chapter 1 — Learning Languages Through Immersive Reading").apply {
                 foreground = Color(17, 24, 39)
-                font = Font("Segoe UI", Font.BOLD, 15)
+                font = uiFont(12, Font.BOLD)
                 alignmentX = Component.LEFT_ALIGNMENT
-            },
-        )
-        paper.add(Box.createVerticalStrut(6))
-        paper.add(
-            JTextArea(
+            })
+            add(Box.createVerticalStrut(4))
+            add(bodyText(
                 "Drag the translucent curtain down over this paragraph whenever you encounter an unfamiliar expression. " +
                     "Everything above the line adapts to the exact paper background and ink color while everything below stays in the original English text so your brain learns naturally.",
-            ).apply {
-                isEditable = false
-                lineWrap = true
-                wrapStyleWord = true
-                isOpaque = false
-                foreground = Color(55, 65, 81)
-                font = Font("Segoe UI", Font.PLAIN, 13)
-                alignmentX = Component.LEFT_ALIGNMENT
-            },
-        )
-        card.add(paper)
-        return card
+                rows = 4,
+                size = 11,
+                tint = Color(55, 65, 81),
+            ))
+        })
     }
 }

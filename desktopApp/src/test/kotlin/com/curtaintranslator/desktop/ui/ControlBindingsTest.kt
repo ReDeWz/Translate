@@ -14,6 +14,9 @@ import javax.swing.JTextArea
 import javax.swing.SwingUtilities
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotSame
+import kotlin.test.assertTrue
 import kotlin.test.assertSame
 
 class ControlBindingsTest {
@@ -47,6 +50,40 @@ class ControlBindingsTest {
     }
 
     @Test
+    fun controlStatesStillDistinguishActivePausedAndSelectedOptions() = onEdt {
+        val controls = ControlBindings()
+        val idle = DesktopCurtainState()
+        controls.render(idle)
+        val play = controls.toggleBtn.icon
+        assertEquals("Activar cortina", controls.toggleBtn.text)
+        assertFalse(controls.centerBtn.isEnabled)
+        assertFalse(controls.rescanBtn.isEnabled)
+
+        val active = idle.copy(
+            isActive = true,
+            excludeFromCaptureVerified = true,
+            config = idle.config.copy(
+                direction = CurtainDirection.BAND_ONLY,
+                lineThickness = LineThickness.THICK,
+                lineColorArgb = CurtainLineColors.CYAN,
+            ),
+        )
+        controls.render(active)
+        assertEquals("Detener cortina", controls.toggleBtn.text)
+        assertNotSame(play, controls.toggleBtn.icon)
+        assertTrue(controls.rescanBtn.isEnabled)
+        assertTrue(controls.recordBtn.isEnabled)
+        assertEquals(listOf(CurtainDirection.BAND_ONLY), controls.directionButtons.filterValues { it.isSelected }.keys.toList())
+        assertEquals(listOf(LineThickness.THICK), controls.thicknessButtons.filterValues { it.isSelected }.keys.toList())
+        assertEquals(listOf(CurtainLineColors.CYAN), controls.colorButtons.filterValues { it.isSelected }.keys.toList())
+
+        controls.render(active.copy(snipMode = true))
+        assertEquals("Terminar recorte", controls.snipBtn.text)
+        assertFalse(controls.rescanBtn.isEnabled)
+        assertFalse(controls.recordBtn.isEnabled)
+    }
+
+    @Test
     fun appearanceButtonsSendTheSameConfigChanges() = onEdt {
         val controls = ControlBindings()
         var config = CurtainConfig(direction = CurtainDirection.BAND_ONLY, lineColorArgb = 0xFF123456.toInt())
@@ -61,9 +98,9 @@ class ControlBindingsTest {
         controls.render(DesktopCurtainState(config = config))
 
         listOf(
-            "↑ Arriba traducido" to CurtainDirection.ABOVE_TRANSLATED,
-            "↓ Abajo traducido" to CurtainDirection.BELOW_TRANSLATED,
-            "≡ Banda" to CurtainDirection.BAND_ONLY,
+            "Arriba" to CurtainDirection.ABOVE_TRANSLATED,
+            "Abajo" to CurtainDirection.BELOW_TRANSLATED,
+            "Banda" to CurtainDirection.BAND_ONLY,
         ).forEach { (label, direction) ->
             val before = config
             controls.directionButtons.values.single { it.text == label }.doClick(0)
@@ -138,7 +175,7 @@ class ReadingExamplesTest {
     fun sampleCardsContainTheirOriginalReadingTexts() = onEdt {
         val dark = ReadingExamples.obsidian().descendants().toList()
         assertEquals(
-            listOf("Zona de prueba rápida · Tema Oscuro (estilo Obsidian)", "Smart Connections", "Extended Graph", "Waypoint", "Contribution Graph"),
+            listOf("Prueba de lectura · tema oscuro", "Smart Connections", "Extended Graph", "Waypoint", "Contribution Graph"),
             dark.filterIsInstance<JLabel>().map { it.text },
         )
         assertEquals(
@@ -152,7 +189,7 @@ class ReadingExamplesTest {
         )
         val light = ReadingExamples.lightPaper().descendants().toList()
         assertEquals(
-            listOf("Zona de prueba rápida · Modo Lectura Claro", "Chapter 1 — Learning Languages Through Immersive Reading"),
+            listOf("Prueba de lectura · tema claro", "Chapter 1 — Learning Languages Through Immersive Reading"),
             light.filterIsInstance<JLabel>().map { it.text },
         )
         assertEquals(
