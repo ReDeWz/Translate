@@ -21,6 +21,23 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "CurtainTranslator"
+
+// Android modules need an installed SDK. Without one (or with -Pcurtain.android=false) only the
+// Windows desktop app and the shared JVM target are configured, so desktop builds keep working.
+val androidSdkDir: java.io.File? = run {
+    val props = java.util.Properties()
+    val local = file("local.properties")
+    if (local.isFile) local.inputStream().use { props.load(it) }
+    (props.getProperty("sdk.dir") ?: System.getenv("ANDROID_HOME") ?: System.getenv("ANDROID_SDK_ROOT"))
+        ?.let { java.io.File(it) }
+}
+val androidEnabled: Boolean = providers.gradleProperty("curtain.android").orNull?.toBoolean()
+    ?: (androidSdkDir?.isDirectory == true)
+if (!androidEnabled) {
+    logger.warn("Android SDK not found (or curtain.android=false): configuring the desktop app and shared JVM target only.")
+}
+gradle.beforeProject { extensions.extraProperties["curtainAndroid"] = androidEnabled }
+
 include(":shared")
-include(":androidApp")
+if (androidEnabled) include(":androidApp")
 include(":desktopApp")

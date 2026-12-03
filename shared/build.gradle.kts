@@ -2,17 +2,22 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     alias(libs.plugins.kotlinMultiplatform)
-    alias(libs.plugins.androidLibrary)
 }
 
+// Set in settings.gradle.kts: false when no Android SDK is installed (desktop-only build).
+val androidEnabled = extra["curtainAndroid"] as Boolean
+if (androidEnabled) apply(plugin = "com.android.library")
+
 kotlin {
-    androidTarget {
-        compilerOptions {
-            jvmTarget.set(JvmTarget.JVM_17)
+    if (androidEnabled) {
+        androidTarget {
+            compilerOptions {
+                jvmTarget.set(JvmTarget.JVM_17)
+            }
         }
     }
 
-    // JVM target powers both fast unit tests and the upcoming Phase 3 Windows Desktop module
+    // JVM target powers both fast unit tests and the Windows desktop module
     jvm {
         compilerOptions {
             jvmTarget.set(JvmTarget.JVM_17)
@@ -30,14 +35,16 @@ kotlin {
     }
 }
 
-android {
-    namespace = "com.curtaintranslator.shared"
-    compileSdk = 35
-    defaultConfig {
-        minSdk = 26
-    }
-    compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
+if (androidEnabled) {
+    extensions.configure<com.android.build.api.dsl.LibraryExtension>("android") {
+        namespace = "com.curtaintranslator.shared"
+        compileSdk = 35
+        defaultConfig {
+            minSdk = 26
+        }
+        compileOptions {
+            sourceCompatibility = JavaVersion.VERSION_17
+            targetCompatibility = JavaVersion.VERSION_17
+        }
     }
 }
