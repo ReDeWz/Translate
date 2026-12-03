@@ -65,7 +65,7 @@ class EventDrivenScanTest {
         assertEquals(listOf(0L,10L,360L),starts)
     }
 
-    @Test fun quietSampledPageWakesAtTwoSecondsAndEvidenceWakesItEarlier() = runTest {
+    @Test fun quietSampledPageWakesAt900MsAndEvidenceWakesItEarlier() = runTest {
         var live = ScriptedScreen.probe().frame
         val r = reader { Recognition(listOf(Candidate(ScriptedScreen.block(200,"texto"),"Text")),1,1) }
         val captures = mutableListOf<Long>()
@@ -77,12 +77,12 @@ class EventDrivenScanTest {
                 r.awaitNextFullProbe()
             }
         }
-        advanceTimeBy(1999); runCurrent()
+        advanceTimeBy(899); runCurrent()
         assertEquals(listOf(0L),captures)
         advanceTimeBy(1); runCurrent()
-        assertEquals(listOf(0L,2000L),captures)
+        assertEquals(listOf(0L,900L),captures)
         live = ScriptedScreen.probe(scroll=30).frame
         advanceTimeBy(100); runCurrent()
-        assertTrue(captures.last() in 2001L..2100L)
+        assertTrue(captures.last() in 901L..1000L)
     }
 }

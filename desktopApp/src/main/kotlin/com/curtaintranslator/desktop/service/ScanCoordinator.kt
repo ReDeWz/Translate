@@ -665,7 +665,8 @@ internal class ScanCoordinator(
         private const val ANIMATION_EVIDENCE_NS = 500_000_000L
         private const val PREDICTION_NS = 150_000_000L
         private const val FULL_VERIFY_INTERVAL_NS = 45_000_000L
-        private const val FULL_EXACT_INTERVAL_NS = 2_000_000_000L
+        // Popups outside the strip columns are noticed by this check until dirty regions replace it.
+        private const val FULL_EXACT_INTERVAL_NS = 900_000_000L
     }
 }
 

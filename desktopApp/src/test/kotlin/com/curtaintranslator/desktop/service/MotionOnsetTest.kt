@@ -150,13 +150,13 @@ class MotionOnsetTest {
                 r.reader.awaitNextFullProbe()
             }
         }
-        r.tick(5_000)
-        assertEquals(listOf(0L, 2_000L, 4_000L), captures)
+        r.tick(2_000)
+        assertEquals(listOf(0L, 900L, 1_800L), captures)
 
         r.scroll(32)
         r.tick(80)
         assertEquals(4, captures.size)
-        assertTrue(captures.last() in 5_000L..5_080L)
+        assertTrue(captures.last() in 2_000L..2_080L)
         assertEquals(168, r.positions()["Body"])
         val verified = captures.last()
         val verifiedFrame = r.updates.last().scene.anchor
@@ -164,11 +164,11 @@ class MotionOnsetTest {
         // A single changed pixel outside the sampled column still needs the exact check.
         val image = r.live.image
         image.setRGB(70, 180, image.getRGB(70, 180) xor 0xffffff)
-        r.tick(verified + 1_999 - currentTime)
+        r.tick(verified + 899 - currentTime)
         assertEquals(4, captures.size, "Unchanged resync samples cannot cause redundant captures")
         assertTrue(r.reader.matchesLatest(verifiedFrame))
         r.tick(1)
-        assertEquals(verified + 2_000, captures.last())
+        assertEquals(verified + 900, captures.last())
         assertFalse(r.reader.matchesLatest(verifiedFrame))
     }
 
@@ -185,11 +185,11 @@ class MotionOnsetTest {
                 r.reader.awaitNextFullProbe()
             }
         }
-        r.tick(2_030)
-        assertEquals(listOf(0L, 2_000L), captures)
+        r.tick(930)
+        assertEquals(listOf(0L, 900L), captures)
         r.scroll(27)
         r.tick(70)
-        assertEquals(listOf(0L, 2_000L, 2_100L), captures)
+        assertEquals(listOf(0L, 900L, 1_000L), captures)
         assertEquals(173, r.positions()["Body"])
     }
 
@@ -257,7 +257,7 @@ class MotionOnsetTest {
                 r.reader.awaitNextFullProbe()
             }
         }
-        r.tick(4_250)
+        r.tick(2_250)
         assertTrue(starts.size in 3..4, "Full grabs during local animation: $starts")
         val count = starts.size
         spinner.cancel()
