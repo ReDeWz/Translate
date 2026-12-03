@@ -33,8 +33,8 @@ internal class IncrementalOcr(private val report: (BandStats)->Unit,
     private var sequence = 0L
     private val pixels = PixelHasher()
     // At most 32 x (4,000 line rectangles + 8,192 sets of four floats), never screen buffers.
-    private val witnesses = object : LinkedHashMap<String,BandWitness>(32,.75f,true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String,BandWitness>?) = size>32
+    private val witnesses = object : LinkedHashMap<Long,BandWitness>(32,.75f,true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long,BandWitness>?) = size>32
     }
 
     suspend fun scan(frame: CapturedFrame, lang: String, force: Boolean = false): OcrScanResult = lock.withLock {
@@ -74,6 +74,9 @@ internal class IncrementalOcr(private val report: (BandStats)->Unit,
             if (witness==null) reason=BandFallback.UNVALIDATED else {
                 val read=try { BandOcr.read(frame,lang,last.result,plan,witness.lines,lines,recognize) }
                     catch (e: CancellationException) { throw e }
+                    // A crop deadline fails this scan; a full pass now could hold the lock for a
+                    // second deadline. The next frame retries.
+                    catch (e: java.io.InterruptedIOException) { throw e }
                     catch (e: java.io.IOException) { null } // A failed crop is not an authoritative empty band.
                 if (read==null) reason=BandFallback.CROP_ERROR else {
                     reused=read.reused

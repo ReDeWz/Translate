@@ -1,5 +1,6 @@
 package com.curtaintranslator.desktop.capture
 
+import com.sun.jna.Native
 import com.sun.jna.platform.win32.Kernel32
 import com.sun.jna.platform.win32.WinBase
 import com.sun.jna.platform.win32.WinError
@@ -28,13 +29,15 @@ internal class OcrMappedView(val name: String, val buffer: ByteBuffer, private v
     override fun close() = release()
 }
 
-internal fun createOcrMapping(size: Int): OcrMappedView {
-    val kernel = Kernel32.INSTANCE
+internal fun createOcrMapping(size: Int, kernel: Kernel32 = Kernel32.INSTANCE,
+                               lastError: () -> Int = Native::getLastError): OcrMappedView {
     val name = "Local\\CurtainOcr-${UUID.randomUUID()}"
     val handle = kernel.CreateFileMapping(WinBase.INVALID_HANDLE_VALUE, null, WinNT.PAGE_READWRITE, 0, size, name)
         ?: throw IOException("Cannot create OCR mapping")
     try {
-        if (kernel.GetLastError() == WinError.ERROR_ALREADY_EXISTS) throw IOException("OCR mapping already exists")
+        // JNA preserves the error of CreateFileMapping itself; a separate GetLastError call can
+        // observe a stale value and would disable the mapping for the helper's lifetime.
+        if (lastError() == WinError.ERROR_ALREADY_EXISTS) throw IOException("OCR mapping already exists")
         val view = kernel.MapViewOfFile(handle, WinBase.FILE_MAP_WRITE, 0, 0, size)
             ?: throw IOException("Cannot map OCR frame")
         try {

@@ -4,6 +4,8 @@ import com.curtaintranslator.shared.model.BoundingBox
 import java.awt.Rectangle
 import java.awt.image.BufferedImage
 import kotlin.test.*
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runTest
 
 class BandOcrTest {
@@ -136,6 +138,23 @@ class BandOcrTest {
             assertEquals(if (fail) listOf(h,h,96,h) else listOf(h,h,96),calls)
             assertEquals(if (fail) BandFallback.CROP_ERROR else BandFallback.NONE,reasons.last())
         }
+    }
+
+    @Test fun cropDeadlineFailsTheScanWithoutASecondFullDeadline() = runTest {
+        val moved=base.copy(image=image(-40))
+        var stuck=false
+        val inc=IncrementalOcr({},LineOcrCache(maxEntries=0)) { f,_ ->
+            when {
+                f===moved -> result(word(60),word(470))
+                f===base && !stuck -> result(word(28),word(100))
+                else -> { delay(5_000); throw java.net.SocketTimeoutException("Windows OCR request exceeded 5000 ms") }
+            }
+        }
+        inc.scan(base,"en"); inc.scan(moved,"en")
+        stuck=true
+        val start=currentTime
+        assertFailsWith<java.net.SocketTimeoutException> { inc.scan(base,"en") }
+        assertTrue(currentTime-start<=5_100,"Scan held the OCR lock for ${currentTime-start} ms")
     }
 
     @Test fun paneCropOffsetsXAndYWithoutMovingTheFixedColumn() = runTest {

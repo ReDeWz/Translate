@@ -2,47 +2,70 @@ package com.curtaintranslator.desktop.capture
 
 import java.awt.Rectangle
 import java.awt.image.BufferedImage
-import java.nio.ByteBuffer
-import java.security.MessageDigest
-import java.util.HexFormat
 
-/** Strong, stride-independent content address. Size, language and scale are separate key fields.
- * Stream in chunks rather than allocating another full-screen buffer for each verification. */
+/** Fast, stride-independent 64-bit content address of the RGB pixels in a box (alpha ignored).
+ * Non-cryptographic: four FNV-1a lanes over the int pixels for throughput, seeded with the box
+ * size and finished with a 64-bit avalanche. Size, language and scale are also separate key fields. */
 internal class PixelHasher {
-    private val digest = MessageDigest.getInstance("SHA-256")
-    private val bytes = ByteArray(16*1024)
-    private val chunk = ByteBuffer.wrap(bytes).asIntBuffer()
     private var row = IntArray(0)
 
-    fun hash(image: BufferedImage, box: Rectangle): String {
+    fun hash(image: BufferedImage, box: Rectangle): Long {
         val packed = IncrementalOcr.packed(image)
-        if (row.size<box.width) row=IntArray(box.width)
-        digest.reset()
-        chunk.clear()
-        for (y in box.y until box.y+box.height) {
-            if (packed==null) image.getRGB(box.x,y,box.width,1,row,0,box.width) else {
-                val start=y*image.width+box.x
-                for (i in 0 until box.width) row[i]=packed[start+i] or 0xff000000.toInt()
+        val width = box.width
+        val seed = (width.toLong() shl 32) or (box.height.toLong() and 0xffffffffL)
+        var a = seed xor OFFSET
+        var b = seed xor LANE_B
+        var c = seed xor LANE_C
+        var d = seed xor LANE_D
+        for (y in box.y until box.y + box.height) {
+            val pixels: IntArray
+            var i: Int
+            if (packed == null) {
+                if (row.size < width) row = IntArray(width)
+                image.getRGB(box.x, y, width, 1, row, 0, width)
+                pixels = row
+                i = 0
+            } else {
+                pixels = packed
+                i = y * image.width + box.x
             }
-            var x=0
-            while (x<box.width) {
-                val n=minOf(box.width-x,chunk.remaining())
-                chunk.put(row,x,n)
-                x+=n
-                if (!chunk.hasRemaining()) {
-                    digest.update(bytes)
-                    chunk.clear()
-                }
+            val end = i + width
+            while (i + 3 < end) {
+                a = (a xor (pixels[i] and RGB).toLong()) * PRIME
+                b = (b xor (pixels[i + 1] and RGB).toLong()) * PRIME
+                c = (c xor (pixels[i + 2] and RGB).toLong()) * PRIME
+                d = (d xor (pixels[i + 3] and RGB).toLong()) * PRIME
+                i += 4
+            }
+            while (i < end) {
+                a = (a xor (pixels[i] and RGB).toLong()) * PRIME
+                i++
             }
         }
-        digest.update(bytes,0,chunk.position()*4)
-        return HexFormat.of().formatHex(digest.digest())
+        return mix(mix(mix(mix(a) xor b) xor c) xor d)
+    }
+
+    private companion object {
+        const val RGB = 0xffffff
+        const val PRIME = 0x100000001b3L
+        const val OFFSET = -0x340d631b7bdddcdbL // 0xcbf29ce484222325
+        const val LANE_B = -0x61c8864680b583ebL // 0x9e3779b97f4a7c15
+        const val LANE_C = -0x3d4d51c2d82b14b1L // 0xc2b2ae3d27d4eb4f
+        const val LANE_D = 0x165667b19e3779f9L
+
+        /** MurmurHash3 fmix64. */
+        fun mix(value: Long): Long {
+            var h = value
+            h = (h xor (h ushr 33)) * -0xae502812aa7333L // 0xff51afd7ed558ccd
+            h = (h xor (h ushr 33)) * -0x3b314601e57a13adL // 0xc4ceb9fe1a85ec53
+            return h xor (h ushr 33)
+        }
     }
 }
 
 /** Worker-confined by IncrementalOcr's mutex. No screen pixels or absolute coordinates in entries. */
 internal class LineOcrCache(private val maxEntries: Int = 4000, private val maxBytes: Long = 64L*1024*1024) {
-    private data class Key(val digest: String,val width: Int,val height: Int,val lang: String,val sx: Float,val sy: Float)
+    private data class Key(val digest: Long,val width: Int,val height: Int,val lang: String,val sx: Float,val sy: Float)
     private data class Entry(val relative: List<OcrWord>,val bytes: Long)
     private val entries = LinkedHashMap<Key,Entry>(16,.75f,true)
     private val pixels = PixelHasher()

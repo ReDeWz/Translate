@@ -455,6 +455,8 @@ class DesktopCurtainController : Closeable {
 
     fun stopCurtain() {
         endSession()
+        // The scroll hook lives as long as the curtain; stopping it only posts WM_QUIT.
+        scrollIntentHook.stop()
         patchCache = PatchReuse()
         _state.update {
             it.copy(
@@ -552,6 +554,7 @@ class DesktopCurtainController : Closeable {
         }
         // One native worker across epochs, but no screenshot retained in the controller after stop.
         val epochOcr = IncrementalOcr { frame, source -> nativeOcr.withLock { ocrEngine.recognizeFrame(frame,source) } }
+        // Installed on the first scan of an active curtain; a rescan reuses the same hook.
         val epochScope = CoroutineScope(scope.coroutineContext + scrollIntentHook.start())
         val reading = DesktopReadingSession(epochScope,snap,{ _state.value },DesktopScreenCapture(),epochOcr,
             { ocrEngine.activeLanguage },patchCache,translations,provider,::isCurrent,::showScene,
@@ -598,7 +601,6 @@ class DesktopCurtainController : Closeable {
         val previous = session
         session = null
         previous?.close()
-        scrollIntentHook.stop()
     }
 
     private fun ensureOverlayWindows(monitor: MonitorInfo) {

@@ -1,9 +1,15 @@
 package com.curtaintranslator.desktop.capture
 
+import com.sun.jna.Memory
+import com.sun.jna.Pointer
+import com.sun.jna.platform.win32.Kernel32
+import com.sun.jna.platform.win32.WinError
+import com.sun.jna.platform.win32.WinNT
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import java.io.BufferedInputStream
+import java.lang.reflect.Proxy
 import java.io.BufferedWriter
 import java.io.File
 import java.io.InputStream
@@ -28,6 +34,35 @@ import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class WindowsOcrEngineTest {
+    private fun fakeKernel(staleLastError: Int, released: AtomicInteger): Kernel32 =
+        Proxy.newProxyInstance(Kernel32::class.java.classLoader, arrayOf(Kernel32::class.java)) { proxy, method, args ->
+            when (method.name) {
+                "CreateFileMapping" -> WinNT.HANDLE(Pointer(0x1234))
+                "GetLastError" -> staleLastError
+                "MapViewOfFile" -> Memory((args[4] as Int).toLong())
+                "UnmapViewOfFile", "CloseHandle" -> { released.incrementAndGet(); true }
+                "hashCode" -> System.identityHashCode(proxy)
+                "equals" -> proxy === args?.get(0)
+                "toString" -> "fake kernel"
+                else -> error("Unexpected Kernel32 call ${method.name}")
+            }
+        } as Kernel32
+
+    @Test
+    fun staleAlreadyExistsFromASeparateGetLastErrorDoesNotDisableTheMapping() {
+        val released = AtomicInteger()
+        val kernel = fakeKernel(WinError.ERROR_ALREADY_EXISTS, released)
+        // JNA preserved 0 for CreateFileMapping itself; a separate GetLastError call reports a stale 183.
+        val memory = OcrSharedMemory { size -> createOcrMapping(size, kernel) { 0 } }
+        val header = memory.pack(BufferedImage(2, 24, BufferedImage.TYPE_INT_RGB), OcrFrameLayout(2, 24),
+            OcrFrameBuffer(), 1.0)
+        assertTrue(header?.startsWith("FRAME4:") == true, "Mapping must stay in use: $header")
+        memory.close()
+        assertEquals(2, released.get())
+        // A collision reported for CreateFileMapping itself still refuses the name.
+        assertFailsWith<IOException> { createOcrMapping(192, kernel) { WinError.ERROR_ALREADY_EXISTS } }
+    }
+
     @Test
     fun mappingCreationFailureFallsBackToPipe() = runBlocking {
         val fake = FakeOcrProcess(protocol = 4) { input, output ->
