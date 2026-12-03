@@ -1,4 +1,4 @@
-﻿# Realtime v3: fastest OCR, original typography, real-time curtain
+# Realtime v3: fastest OCR, original typography, real-time curtain
 Objective: OCR as fast as possible, translated text redrawn in the source typography like Chrome's page translation, and a curtain that never makes the reader wait while scrolling. This wave covers Phase 0 (measurement and spikes) and Phase 1 (quick wins without new dependencies) of the plan presented on 2026-12-03.
 Branch: `feat/realtime-v3` (from `main` `e8d26d8`) | Delivery: `ask-on-risk`, work-unit commits without any Claude attribution; parallel units run in detached worktrees `D:\Translator-wt\v3-*` and are cherry-picked by the orchestrator | Runner: `.\gradlew.bat --offline :shared:jvmTest :desktopApp:test` (env `GRADLE_USER_HOME=D:\Android\gradle-home`, `TEMP=TMP=D:\Android\tmp`)
 
