@@ -11,6 +11,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.selects.onTimeout
 import kotlinx.coroutines.selects.select
 import java.awt.Rectangle
+import java.util.BitSet
 import java.util.concurrent.atomic.AtomicLong
 
 internal data class Candidate(val block: OcrTextBlock, val local: String? = null, val token: Any = Any(),
@@ -24,18 +25,7 @@ internal data class Candidate(val block: OcrTextBlock, val local: String? = null
         val shift = physicalShift + dy
         // Logical coordinates are for layout/priority. Registration stays in capture pixels.
         // Preserve the renderer's floor(top)/ceil(bottom) even at a fractional monitor scale.
-        fun BoundingBox.move(): BoundingBox {
-            val px = physical(frame)
-            val offset = shift * frame.captureToLogicalY
-            val box = copy(top = top+offset,bottom = bottom+offset)
-            val rounded = box.physical(frame)
-            val targetTop = px.y + shift
-            val targetBottom = targetTop + px.height
-            return box.copy(
-                top = if (rounded.y == targetTop) box.top else Math.nextUp(targetTop * frame.captureToLogicalY),
-                bottom = if (rounded.y+rounded.height == targetBottom) box.bottom else Math.nextDown(targetBottom * frame.captureToLogicalY),
-            )
-        }
+        fun BoundingBox.move(): BoundingBox = offsetPixels(frame,0,shift)
         return copy(physicalShift = shift,block = origin.copy(bounds = origin.bounds.move(),
             lines = origin.lines.map { line -> line.map { it.copy(bounds = it.bounds.move()) } }))
     }
@@ -49,12 +39,6 @@ internal data class Recognition(val candidates: List<Candidate>, val ocrBlocks: 
 private fun OcrTextBlock.wordBoxes(frame: CapturedFrame) =
     lines.flatten().map { it.bounds.physical(frame) }.ifEmpty { listOf(bounds.physical(frame)) }
 
-// Use source ink, not a widened sprite or the whitespace between a paragraph's lines.
-private fun Rectangle.sameWordArea(other: Rectangle): Boolean {
-    val overlap = intersection(other)
-    return !overlap.isEmpty && 2L*overlap.width*overlap.height >=
-        minOf(width.toLong()*height,other.width.toLong()*other.height)
-}
 /** Single writer for scene/coverage. Capture, recognition and provider/layout have independent
  * mailboxes/lifetimes. There is at most one native recognition plus one replaceable frame token.
  * A new coordinator is a new epoch (monitor, languages, provider/model or explicit rescan). */
@@ -72,7 +56,11 @@ internal class ScanCoordinator(
     private val automatic: () -> Boolean = { true },
     private val nowNs: () -> Long = System::nanoTime,
 ) {
-    private data class Ticket(val revision: Long, val pageId: Long, val frame: Probe, val paint: ScanPaint, val immediate: Boolean)
+    private data class Exposure(val frame: Probe,val number: Long)
+    private data class Ticket(val revision: Long,val pageId: Long,val observation: OcrObservation,val paint: ScanPaint,
+                              val animation: Boolean) {
+        val frame get() = observation.probe
+    }
     private data class Prepared(val translation: String, val sprites: List<ReadingPatch>?)
     private sealed interface Result {
         data class Ocr(val ticket: Ticket, val page: Recognition?) : Result
@@ -82,7 +70,10 @@ internal class ScanCoordinator(
         data class RetryLayout(val generation: Long) : Result
         data class ExpirePrediction(val since: Long) : Result
     }
-    private val frames = Channel<Probe>(Channel.CONFLATED)
+    private val frames = Channel<Exposure>(Channel.CONFLATED)
+    private var offered = 0L // guarded by offer's monitor, including publication to the mailbox
+    private var previousDamage: BitSet? = null // actor only
+    private var damageNs = 0L
     private val ocr = Channel<Ticket>(Channel.CONFLATED)
     private val viewport = Channel<Unit>(Channel.CONFLATED)
     private val results = Channel<Result>(Channel.UNLIMITED)
@@ -137,14 +128,14 @@ internal class ScanCoordinator(
 
     init {
         scope.launch {
-            var lastUnexplainedNs: Long? = null
+            var lastStartNs: Long? = null
             for (wakeup in ocr) {
                 var ticket = ocr.tryReceive().getOrNull() ?: wakeup
-                val previous = lastUnexplainedNs
-                // Throttle actual full passes, not capture or registration. Keep replacing the
-                // pending frame during the wait; verified scroll can interrupt it immediately.
-                while (!ticket.immediate && previous != null) {
-                    val remaining = UNEXPLAINED_INTERVAL_NS - (nowNs()-previous)
+                val previous = lastStartNs
+                // Only repeated row damage pays this delay. A different edit or a scroll
+                // replaces the pending animation, even while the worker is in this wait.
+                while (ticket.animation && previous != null) {
+                    val remaining = ANIMATION_INTERVAL_NS - (nowNs()-previous)
                     if (remaining <= 0) break
                     @OptIn(ExperimentalCoroutinesApi::class)
                     val newer = select<Ticket?> {
@@ -153,9 +144,9 @@ internal class ScanCoordinator(
                     } ?: break
                     ticket = ocr.tryReceive().getOrNull() ?: newer
                 }
-                if (!ticket.immediate) lastUnexplainedNs = nowNs()
+                lastStartNs = nowNs()
                 val start = System.nanoTime()
-                val page = try { recognize(ticket.frame) }
+                val page = try { withContext(ticket.observation) { recognize(ticket.frame) } }
                 catch (e: CancellationException) { throw e }
                 catch (e: Exception) { ReadingLog.error("recognition",e); null }
                 ReadingLog.event("event=recognition id=${ticket.paint.id} captureMs=${ticket.frame.captureMs} " +
@@ -190,7 +181,7 @@ internal class ScanCoordinator(
     @Synchronized fun offer(frame: Probe) {
         if (latest?.let { it.timeNs > frame.timeNs } == true) return
         latest = frame
-        frames.trySend(frame)
+        frames.trySend(Exposure(frame,++offered))
     }
 
     /** Replaces the capture ticker's fixed delay. Wait before taking the next exposure so its
@@ -275,7 +266,29 @@ internal class ScanCoordinator(
         unverified.clear()
     }
 
-    private suspend fun track(frame: Probe) {
+    private fun repeatedDamage(motion: FrameMotion?): Boolean {
+        // A full-screen video may have no stationary landmarks. Page invalidation is
+        // independent of pacing: a new page hides stale sprites even during this wait.
+        if (motion==null || !motion.compatible || motion.verifiedScroll) {
+            previousDamage=null
+            return false
+        }
+        val frame=motion.to
+        val image=frame.frame.image
+        val row=Rectangle(0,0,image.width,1)
+        val damaged=BitSet(image.height)
+        for (y in 0 until image.height) {
+            row.y=y
+            if (!FrameMotion.sameRegion(motion.from.frame.image,image,row,0)) damaged.set(y)
+        }
+        val repeat=damaged==previousDamage && frame.timeNs-damageNs in 0L..ANIMATION_EVIDENCE_NS
+        previousDamage=damaged
+        damageNs=frame.timeNs
+        return repeat
+    }
+
+    private suspend fun track(exposure: Exposure) {
+        val frame=exposure.frame
         probes++
         if (frame.timeNs - reportAt >= 5_000_000_000L) {
             ReadingLog.event("event=tracking probes=$probes ${strips.metrics()} hiddenSamples=$hidden movedSamples=$moved windowMs=${(frame.timeNs-reportAt)/1_000_000}")
@@ -303,7 +316,7 @@ internal class ScanCoordinator(
         if (motion?.identical == true) {
             exactPair = motion.from to frame
             if (missedDisplay || wasProjected || registration?.changed == true) publish()
-            if (automatic() && frame.timeNs >= retryAt) schedule(frame,immediate = true)
+            if (automatic() && frame.timeNs >= retryAt) schedule(exposure,motion,animation = false)
             return
         }
         revision++
@@ -340,7 +353,8 @@ internal class ScanCoordinator(
         if (!related) { scan = null; pageId++; retryMs = 1000L }
         publication = null
         haveCoverage = haveCoverage && motion?.fullyCovered == true
-        if (!haveCoverage && (old == null || automatic())) schedule(frame,immediate = old == null || motion?.verifiedScroll == true)
+        if (!haveCoverage && (old == null || automatic())) schedule(exposure,motion,repeatedDamage(motion))
+        else previousDamage=null
         arrange(force = lost.any { it in carriedTokens } || retryOccluded)
         publish()
     }
@@ -364,10 +378,11 @@ internal class ScanCoordinator(
         status(busy,page)
     }
 
-    private fun schedule(frame: Probe, immediate: Boolean) {
+    private fun schedule(exposure: Exposure,motion: FrameMotion?,animation: Boolean) {
         retryAt = Long.MAX_VALUE
         reportStatus(true,null)
-        ocr.trySend(Ticket(revision,pageId,frame,ScanPaint(ids.incrementAndGet(),frame.timeNs),immediate))
+        ocr.trySend(Ticket(revision,pageId,OcrObservation(exposure.number,exposure.frame,motion),
+            ScanPaint(ids.incrementAndGet(),exposure.frame.timeNs),animation))
     }
 
     private suspend fun accept(result: Result) {
@@ -639,10 +654,11 @@ internal class ScanCoordinator(
     companion object {
         private val ids = AtomicLong()
         private const val INITIAL_LAYOUT_RETRY_MS = 250L
-        private const val UNEXPLAINED_INTERVAL_NS = 350_000_000L
+        private const val ANIMATION_INTERVAL_NS = 350_000_000L
+        private const val ANIMATION_EVIDENCE_NS = 500_000_000L
         private const val PREDICTION_NS = 150_000_000L
         private const val FULL_VERIFY_INTERVAL_NS = 45_000_000L
-        private const val FULL_EXACT_INTERVAL_NS = 900_000_000L
+        private const val FULL_EXACT_INTERVAL_NS = 2_000_000_000L
     }
 }
 
