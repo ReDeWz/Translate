@@ -24,9 +24,9 @@ Branch: `feat/realtime-v3` (from `main` `e8d26d8`) | Delivery: `ask-on-risk`, wo
 | T7 | S3 | Cheaper strip grabs + wheel/keyboard scroll-intent signal raising strip cadence | Codex Sol (high), worktree `v3-strips`; Risk: item 4 | done, verified; 3 ms target not met | `909646e`, `910157b` |
 | T8 | S1 | Spike C: PP-OCRv5 on ONNX Runtime + DirectML vs Windows OCR | needs download approval | blocked | |
 | T9 | S3 | Spike D: local neural MT (Bergamot or CTranslate2 OPUS-MT/NLLB) | needs download approval | blocked | |
-| T10 | S1 | OCR helper startup gets its own 20 s budget from launch; the 5 s frame deadline starts when the helper is ready and never retires a starting helper; gated real-helper reproduction `OcrColdStart` | Claude worker, inline; Risk: item 4 | done, verified | `31dfb71` |
-| T11 | S1 | Base OCR scale from reading text (lines >= 12 characters, character-weighted lower quartile, same thresholds) + lines below the scale's comfort height re-read at 2.0x in one stacked image with exact mapping; bench reading-UI family and per-layout report | Claude worker, inline; Risk: item 6 | done, step B attempt 2 shipped | `2c4b033` |
-| T12 | S3 | Tail prefetch: at most one request per engine, at most 10 keys, viewport-only requests that keep the 25 ms window, viewport preempts the newest in-flight tail request (keys requeued, reply never cached) | Claude worker, inline; Risk: item 4 | done, verified | `5449ac4` |
+| T10 | S1 | OCR helper startup gets its own 20 s budget from launch; the 5 s frame deadline starts when the helper is ready and never retires a starting helper; gated real-helper reproduction `OcrColdStart` | delegated worker, inline; Risk: item 4 | done, verified | `31dfb71` |
+| T11 | S1 | Base OCR scale from reading text (lines >= 12 characters, character-weighted lower quartile, same thresholds) + lines below the scale's comfort height re-read at 2.0x in one stacked image with exact mapping; bench reading-UI family and per-layout report | delegated worker, inline; Risk: item 6 | done, step B attempt 2 shipped | `2c4b033` |
+| T12 | S3 | Tail prefetch: at most one request per engine, at most 10 keys, viewport-only requests that keep the 25 ms window, viewport preempts the newest in-flight tail request (keys requeued, reply never cached) | delegated worker, inline; Risk: item 4 | done, verified | `5449ac4` |
 
 ## Log
 
