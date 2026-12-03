@@ -1,0 +1,123 @@
+package com.curtaintranslator.desktop.service
+
+import com.curtaintranslator.desktop.capture.OcrTextBlock
+import com.curtaintranslator.desktop.translation.TranslationEngineType.*
+import com.curtaintranslator.shared.model.BoundingBox
+import com.curtaintranslator.shared.model.CurtainDirection.*
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.*
+import kotlin.test.*
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class FullScreenDemandTest {
+    private val route = TranslationRoute("es", "en", FAST_WEB)
+    private fun block(y: Int) = OcrTextBlock(BoundingBox(0f, y.toFloat(), 20f, y + 5f),
+        "row $y", 1, 5f, emptyList())
+
+    @Test fun translatedSideThenLookaheadThenOriginalSideInBothDirections() {
+        val blocks = listOf(980, 100, 550, 995, 1190, 1300, 760).map(::block)
+        val above = ReadingView(1000f, 1600f, ABOVE_TRANSLATED, 100f).fullScreenDemand(blocks, FAST_WEB)
+        assertEquals(listOf(995, 980, 760, 550, 100).map(::block), above.viewport)
+        assertEquals(listOf(1190, 1300).map(::block), above.tail)
+
+        val below = ReadingView(1000f, 1600f, BELOW_TRANSLATED, 100f).fullScreenDemand(blocks, DEEPL_API)
+        assertEquals(listOf(1190, 1300, 995, 980).map(::block), below.viewport)
+        assertEquals(listOf(760, 550, 100).map(::block), below.tail)
+
+        val band = ReadingView(1000f, 1600f, BAND_ONLY, 100f).fullScreenDemand(blocks, FAST_WEB)
+        assertEquals(listOf(995, 980, 1190).map(::block), band.viewport)
+        assertEquals(listOf(760, 1300, 550, 100).map(::block), band.tail)
+    }
+
+    @Test fun webTailBudgetSurvivesViewportReplacementAndResetsForAnotherPage() = runTest {
+        for (engine in listOf(FAST_WEB, DEEPL_API)) {
+            val queue = TranslationQueue(backgroundScope, nowMs = { testScheduler.currentTime },
+                coalescingWindowMs = 0)
+            val calls = mutableListOf<String>()
+            val p = provider { keys -> calls += keys; keys.associateWith { "translated $it" } }
+            val above = List(130) { "paragraph $it" }
+            val later = List(10) { "later paragraph $it" }
+            val r = route.copy(engine = engine)
+            suspend fun submit(page: Long, viewport: List<String>, tail: List<String>) {
+                queue.replaceViewport(null, r, p, viewport, backgroundScope, page, tail).collect {}
+            }
+            submit(1, listOf("visible"), above)
+            assertEquals(listOf("visible") + above.take(120), calls)
+            submit(1, listOf(above.last()), later)
+            assertEquals(above.last(), calls.last())
+            assertEquals(122, calls.size)
+            submit(2, emptyList(), later)
+            assertEquals(later, calls.takeLast(10))
+        }
+    }
+
+    @Test fun ollamaKeepsViewportAndLookaheadOnly() = runTest {
+        val blocks = listOf(200, 495, 540, 750).map(::block)
+        val demand = ReadingView(500f, 1000f, ABOVE_TRANSLATED, 100f).fullScreenDemand(blocks, OLLAMA_LOCAL)
+        assertEquals(listOf(495, 200, 540).map(::block), demand.viewport)
+        assertTrue(demand.tail.isEmpty())
+        val queue = TranslationQueue(backgroundScope, nowMs = { testScheduler.currentTime }, coalescingWindowMs = 0)
+        val calls = mutableListOf<String>()
+        val p = provider { keys -> calls += keys; keys.associateWith { "translated $it" } }
+        queue.replaceViewport(null, route.copy(engine = OLLAMA_LOCAL), p,
+            demand.viewport.map { it.text }, backgroundScope, 1, listOf("unexpected tail")).collect {}
+        assertEquals(demand.viewport.map { it.text }, calls)
+    }
+
+    @Test fun newViewportPreemptsAnOlderTailWaitingForTheProviderSlot() = runTest {
+        val queue = TranslationQueue(backgroundScope, nowMs = { testScheduler.currentTime })
+        val calls = mutableListOf<List<String>>()
+        val free = CompletableDeferred<Unit>()
+        val p = provider { keys ->
+            calls += keys
+            if (calls.size == 1) free.await()
+            keys.associateWith { "translated $it" }
+        }
+        val visible = List(40) { "visible $it" }
+        val tail = List(90) { "tail $it" }
+        val r = route.copy(engine = DEEPL_API)
+        val first = queue.replaceViewport(null, r, p, visible, backgroundScope, 1, tail)
+        val initial = backgroundScope.launch { first.collect {} }
+        advanceTimeBy(25); runCurrent()
+        assertEquals(listOf(visible), calls)
+        val newViewport = listOf("newly visible", tail.last())
+        val second = queue.replaceViewport(first, r, p, newViewport, backgroundScope, 1, tail)
+        initial.cancel()
+        val next = launch { second.collect {} }
+        free.complete(Unit)
+        runCurrent()
+        assertEquals(newViewport, calls[1].take(2))
+        assertEquals(40, calls[1].size)
+        assertEquals(visible + newViewport + tail.dropLast(1), calls.flatten())
+        next.join()
+    }
+
+    @Test fun queuedTailCannotTakeTheSlotWhileAnotherViewportCoalesces() = runTest {
+        val queue = TranslationQueue(backgroundScope, nowMs = { testScheduler.currentTime })
+        val calls = mutableListOf<Pair<Long, List<String>>>()
+        val release = CompletableDeferred<Unit>()
+        val r = route.copy(engine = DEEPL_API)
+        val p = provider { keys ->
+            calls += testScheduler.currentTime to keys
+            if (calls.size == 1) release.await()
+            keys.associateWith { "translated $it" }
+        }
+        val initial = List(40) { "visible $it" }
+        val old = queue.replaceViewport(null, r, p, initial, backgroundScope, 1, listOf("speculative"))
+        backgroundScope.launch { old.collect {} }
+        advanceTimeBy(25); runCurrent()
+        val foreground = provider { keys ->
+            calls += testScheduler.currentTime to keys
+            keys.associateWith { "translated $it" }
+        }
+        launch { queue.resolve(r, foreground, listOf("new viewport")) {} }
+        runCurrent()
+        release.complete(Unit)
+        advanceTimeBy(24); runCurrent()
+        assertEquals(listOf(25L to initial), calls)
+        advanceTimeBy(1); runCurrent()
+        assertEquals(listOf(25L to initial, 50L to listOf("new viewport"), 50L to listOf("speculative")), calls)
+    }
+}

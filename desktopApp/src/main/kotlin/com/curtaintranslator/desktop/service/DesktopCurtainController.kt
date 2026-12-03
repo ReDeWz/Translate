@@ -19,6 +19,7 @@ import com.curtaintranslator.desktop.recording.prepareRecordingAsync
 import com.curtaintranslator.desktop.translation.DeepLTranslationProvider
 import com.curtaintranslator.desktop.translation.FastWebTranslationProvider
 import com.curtaintranslator.desktop.translation.OllamaTranslationProvider
+import com.curtaintranslator.desktop.translation.PersistentTranslationCache
 import com.curtaintranslator.desktop.translation.TranslationEngineType
 import com.curtaintranslator.desktop.win32.GlobalHotkeyAction
 import com.curtaintranslator.desktop.win32.GlobalHotkeyManager
@@ -38,6 +39,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.swing.Swing
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -133,9 +135,12 @@ class DesktopCurtainController : Closeable {
     private var handleWindow: DesktopHandleWindow? = null
     private var languagePopup: DesktopLanguagePopup? = null
 
+    private val diskTranslations = PersistentTranslationCache(
+        Path.of(System.getenv("LOCALAPPDATA") ?: System.getProperty("java.io.tmpdir"), "CurtainTranslator", "cache"),
+    )
     private val translations = TranslationQueue(scope, batchTime = { route, ms ->
         _state.update { if (it.isActive && it.route() == route) it.copy(lastTranslateMs = ms) else it }
-    })
+    }, diskCache = diskTranslations)
     @Volatile private var session: DesktopReadingSession? = null
     private val scrollIntentHook = ScrollIntentHook()
     private var displayed: DisplayUpdate? = null
@@ -707,6 +712,7 @@ class DesktopCurtainController : Closeable {
         endSession()
         scrollIntentHook.close()
         scope.cancel()
+        runBlocking { diskTranslations.flushAndClose() }
         runCatching { ocrEngine.close() }
         val disposeWindows = Runnable {
             recordingTimer.stop()
