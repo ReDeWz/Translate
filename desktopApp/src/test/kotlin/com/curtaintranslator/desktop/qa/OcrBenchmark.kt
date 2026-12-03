@@ -43,14 +43,19 @@ class OcrBenchmark {
             }
         } finally { g.dispose() }
         val frame = ocrFixtureFrame(image)
-        val samples = linkedMapOf<String, MutableList<Double>>()
-        WindowsOcrEngine().use { engine ->
-            repeat(5) { engine.recognizeFrame(frame, "en") }
+        for (protocol in listOf(3, 4)) for (scale in listOf(1.0, 1.5)) WindowsOcrEngine().use { engine ->
+            val samples = linkedMapOf<String, MutableList<Double>>()
+            val wordCounts = sortedSetOf<Int>()
+            suspend fun sample() = engine.recognizeFrameMeasured(frame, "en", forcePipe = protocol == 3, fixedScale = scale)
+            repeat(5) { sample() }
             repeat(30) {
                 val start = System.nanoTime()
-                val (result, timing) = engine.recognizeFrameMeasured(frame, "en")
+                val (result, timing) = sample()
                 val total = (System.nanoTime() - start) / 1_000_000.0
                 check(result.blocks.isNotEmpty()) { "Synthetic OCR frame returned no words" }
+                check(timing.transportProtocol == protocol) { "Requested OCR transport was unavailable" }
+                check(scale != 1.0 || timing.scaleMs == 0.0) { "Helper did not skip scaling" }
+                wordCounts += result.blocks.sumOf { block -> block.lines.sumOf { it.size } }
                 for ((stage, ms) in listOf(
                     "pack" to timing.packMs,
                     "receive" to timing.receiveMs,
@@ -60,11 +65,12 @@ class OcrBenchmark {
                     "total" to total,
                 )) samples.getOrPut(stage) { ArrayList() }.add(ms)
             }
-            println("ocr_bench format=BGRA8 width=2560 height=1440 active=${engine.activeLanguage} network=off")
-        }
-        for ((stage, values) in samples) {
-            println(String.format(Locale.ROOT, "ocr_bench stage=%s n=%d p50Ms=%.3f p95Ms=%.3f",
-                stage, values.size, nearestRank(values, 0.50), nearestRank(values, 0.95)))
+            val label = "ocr_bench protocol=$protocol scale=$scale"
+            println("$label width=2560 height=1440 wordCounts=${wordCounts.joinToString(",")}")
+            for ((stage, values) in samples) {
+                println(String.format(Locale.ROOT, "$label stage=%s n=%d p50Ms=%.3f p95Ms=%.3f",
+                    stage, values.size, nearestRank(values, 0.50), nearestRank(values, 0.95)))
+            }
         }
     }
 }
@@ -95,14 +101,17 @@ internal suspend fun benchmarkOcr(lang: String, page: File, other: File) {
     val frames = listOf(a, frame(img, "Morning reader"), b, frame(img, "Evening reader"), a, c)
     fun words(r: OcrScanResult) = r.blocks.flatMap { it.lines.flatten() }.groupingBy { it }.eachCount()
     WindowsOcrEngine().use { native ->
-        native.recognizeFrame(a, lang)
-        val optimized = IncrementalOcr(native::recognizeFrame)
+        // Isolate incremental reuse from adaptive history: both paths need the same reference scale.
+        suspend fun referenceFrame(frame: CapturedFrame, language: String) =
+            native.recognizeFrameMeasured(frame, language, fixedScale = defaultOcrScale(frame.image.width)).first
+        referenceFrame(a, lang)
+        val optimized = IncrementalOcr(::referenceFrame)
         var refTotal = 0L
         var optTotal = 0L
         var drift = 0
         for ((i, frame) in frames.withIndex()) {
             val start = System.nanoTime()
-            val reference = native.recognizeFrame(frame, lang)
+            val reference = referenceFrame(frame, lang)
             val mid = System.nanoTime()
             val result = optimized.scan(frame, lang)
             val end = System.nanoTime()

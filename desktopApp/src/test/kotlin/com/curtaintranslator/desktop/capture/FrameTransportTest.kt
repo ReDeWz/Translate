@@ -1,12 +1,18 @@
 package com.curtaintranslator.desktop.capture
 
 import kotlinx.coroutines.runBlocking
+import com.curtaintranslator.desktop.util.SimpleJson
+import com.sun.jna.Platform
 import java.awt.GraphicsConfiguration
 import java.awt.GraphicsDevice
 import java.awt.Rectangle
 import java.awt.image.BufferedImage
 import java.io.IOException
+import java.nio.ByteBuffer
+import kotlin.random.Random
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.TimeUnit
+import java.util.UUID
 import java.util.logging.Handler
 import java.util.logging.LogRecord
 import java.util.logging.Logger
@@ -14,9 +20,69 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class FrameTransportTest {
+    @Test
+    fun nativeHeaderParserRejectsBadStrideBeforeOpeningMapping() {
+        if (!Platform.isWindows()) return
+        val exe = WindowsOcrEngine().use { assertNotNull(it.resolveHelperExecutable()) }
+        val proc = ProcessBuilder(exe.absolutePath).start()
+        try {
+            val name = "Local\\CurtainOcr-${UUID.randomUUID()}"
+            proc.outputStream.bufferedWriter(Charsets.UTF_8).use {
+                it.appendLine("FRAME4:48:3:4:12:1.5:$name:0") // Valid, but mapping does not exist.
+                it.appendLine("FRAME4:48:3:4:16:1.5:$name:0") // Malformed even without any pixels.
+            }
+            assertTrue(proc.waitFor(5, TimeUnit.SECONDS))
+            val replies = proc.inputStream.bufferedReader(Charsets.UTF_8).useLines { lines ->
+                lines.map(SimpleJson::parseObject).toList()
+            }
+            assertEquals(4, (replies[0]["protocol"] as Number).toInt())
+            assertEquals(1, (replies[1]["mapUnavailable"] as Number).toInt())
+            assertEquals("InvalidDataException", replies[2]["errorType"])
+        } finally { proc.destroyForcibly() }
+    }
+
+    @Test
+    fun bulkPackMatchesReferenceBgrForRandomImagesAndSubimages() {
+        val rng = Random(1977)
+        val buffer = OcrFrameBuffer()
+        for (type in listOf(BufferedImage.TYPE_INT_RGB, BufferedImage.TYPE_INT_ARGB_PRE,
+                BufferedImage.TYPE_3BYTE_BGR)) {
+            val parent = BufferedImage(53, 29, type).apply {
+                setRGB(0, 0, width, height, IntArray(width * height) { rng.nextInt() }, 0, width)
+            }
+            for (image in listOf(parent, parent.getSubimage(7, 3, 37, 19))) {
+                val target = ByteBuffer.allocate(image.width * image.height * 4)
+                buffer.pack(image, target)
+                for (y in 0 until image.height) for (x in 0 until image.width) {
+                    val rgb = image.getRGB(x, y)
+                    for (channel in 0..2) assertEquals((rgb ushr (8 * channel)).toByte(),
+                        target.get(4 * (y * image.width + x) + channel))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun choosesScaleFromPreviousRawLineMedianForSameMonitorAndLanguage() {
+        val state = OcrScaleHistory()
+        assertEquals(2.0, state.choose("a", "en", 1400).scale)
+        assertEquals(1.5, state.choose("a", "en", 1401).scale)
+        for ((heights, expected) in listOf(
+            listOf(14f, 13f) to 2.0, listOf(14f) to 1.5, listOf(19.9f) to 1.5,
+            listOf(18f, 22f) to 1.0, listOf(28f, 10f, 20f) to 1.0,
+        )) {
+            state.record(heights)
+            assertEquals(expected, state.choose("a", "en", 900).scale)
+        }
+        assertEquals(2.0, state.choose("b", "en", 900).scale)
+        state.record(listOf(22f))
+        assertEquals(2.0, state.choose("b", "es", 900).scale)
+    }
+
     @Test
     fun logsHelperExceptionTypeWithoutLeakingItsMessage() = runBlocking {
         val events = ConcurrentLinkedQueue<String>()
@@ -92,6 +158,7 @@ class FrameTransportTest {
             logger.removeHandler(handler)
         }
         assertEquals(3, events.count { it.startsWith("event=ocr_stages ") })
+        assertEquals(3, events.count { it == "event=ocr_scale scale=2.0 reason=2 medianPx=-1.0" })
         assertTrue(events.any { "receiveMs=1.25 convertMs=2.5 scaleMs=3.75 recognizeMs=1.0" in it })
         val (largeHeader, largePayload) = seen.remove()
         val (smallHeader, smallPayload) = seen.remove()

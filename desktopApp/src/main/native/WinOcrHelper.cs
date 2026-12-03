@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -19,7 +20,7 @@ using Windows.Storage.Streams;
 /// </summary>
 public static class WinOcrHelper
 {
-    private const int ProtocolVersion = 3;
+    private const int ProtocolVersion = 4;
     private const int MaxFrameBytes = 134217728;
     private static OcrEngine _engine;
 
@@ -79,12 +80,14 @@ public static class WinOcrHelper
                     continue;
                 }
 
-                if (cmd.StartsWith("FRAME:", StringComparison.Ordinal))
+                bool mapped = cmd.StartsWith("FRAME4:", StringComparison.Ordinal);
+                if (mapped || cmd.StartsWith("FRAME:", StringComparison.Ordinal))
                 {
                     var receive = Stopwatch.StartNew();
-                    // FRAME:<count>:<width>:<height>:<stride>:BGRA8; tightly packed, opaque, top-down.
                     string[] header = cmd.Split(':');
-                    if (header.Length != 6 || header[5] != "BGRA8") throw new InvalidDataException("Invalid frame header");
+                    if (mapped ? header.Length != 8 :
+                        ((header.Length != 6 && header.Length != 7) || header[5] != "BGRA8"))
+                        throw new InvalidDataException("Invalid frame header");
                     int count = int.Parse(header[1], CultureInfo.InvariantCulture);
                     int width = int.Parse(header[2], CultureInfo.InvariantCulture);
                     int height = int.Parse(header[3], CultureInfo.InvariantCulture);
@@ -92,14 +95,25 @@ public static class WinOcrHelper
                     if (count < 4 || count > MaxFrameBytes || width <= 0 || height <= 0 ||
                         stride != width * 4L || count != (long)stride * height)
                         throw new InvalidDataException("Invalid frame dimensions or size");
+                    double scale = mapped ? ParseScale(header[5]) :
+                        header.Length == 7 ? ParseScale(header[6]) : DefaultScale(width);
                     if (payload.Length != count) payload = new byte[count];
-                    for (int pos = 0; pos < count;)
+                    if (mapped)
                     {
-                        int read = input.Read(payload, pos, count - pos);
-                        if (read == 0) throw new EndOfStreamException();
-                        pos += read;
+                        long offset = long.Parse(header[7], NumberStyles.None, CultureInfo.InvariantCulture);
+                        if (header[6].Length == 0 || offset > long.MaxValue - count)
+                            throw new InvalidDataException("Invalid frame mapping");
+                        try
+                        {
+                            using (var map = MemoryMappedFile.OpenExisting(header[6], MemoryMappedFileRights.Read))
+                            using (var view = map.CreateViewStream(offset, count, MemoryMappedFileAccess.Read))
+                                ReadFrameBytes(view, payload);
+                        }
+                        catch (IOException) { WriteLine("{\"ok\":false,\"mapUnavailable\":1}"); continue; }
+                        catch (UnauthorizedAccessException) { WriteLine("{\"ok\":false,\"mapUnavailable\":1}"); continue; }
                     }
-                    WriteLine(ProcessFrame(payload, count, width, height, stride, receive.Elapsed.TotalMilliseconds));
+                    else ReadFrameBytes(input, payload);
+                    WriteLine(ProcessFrame(payload, count, width, height, stride, scale, receive.Elapsed.TotalMilliseconds));
                     continue;
                 }
                 string result = ProcessFile(cmd);
@@ -112,6 +126,25 @@ public static class WinOcrHelper
             WriteLine(ErrorResponse(ex));
             return 1;
         }
+    }
+
+    private static void ReadFrameBytes(Stream source, byte[] payload)
+    {
+        for (int pos = 0; pos < payload.Length;)
+        {
+            int read = source.Read(payload, pos, payload.Length - pos);
+            if (read == 0) throw new EndOfStreamException();
+            pos += read;
+        }
+    }
+
+    private static double DefaultScale(int width) { return width <= 1400 ? 2.0 : 1.5; }
+
+    private static double ParseScale(string text)
+    {
+        double value = double.Parse(text, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture);
+        if (value != 1.0 && value != 1.5 && value != 2.0) throw new InvalidDataException("Invalid OCR scale");
+        return value;
     }
 
     private static OcrEngine CreateDefaultEngine()
@@ -235,7 +268,7 @@ public static class WinOcrHelper
                 int origW = (int)decoder.PixelWidth;
                 int origH = (int)decoder.PixelHeight;
                 int scaledW, scaledH;
-                SelectSize(origW, origH, out scaledW, out scaledH);
+                SelectSize(origW, origH, DefaultScale(origW), out scaledW, out scaledH);
                 bool scale = scaledW != origW || scaledH != origH;
                 SoftwareBitmap bitmap;
                 var stage = Stopwatch.StartNew();
@@ -276,25 +309,25 @@ public static class WinOcrHelper
         }
     }
 
-    private static void SelectSize(int width, int height, out int scaledW, out int scaledH)
+    private static void SelectSize(int width, int height, double requestedScale, out int scaledW, out int scaledH)
     {
         uint maxDim = OcrEngine.MaxImageDimension;
         double limit = maxDim > 8 ? maxDim - 8 : maxDim;
-        double scale = Math.Min(width <= 1400 ? 2.0 : 1.5, Math.Min(limit / width, limit / height));
+        double scale = Math.Min(requestedScale, Math.Min(limit / width, limit / height));
         bool resize = scale > 1.08 || scale < 0.999;
         scaledW = resize ? (int)Math.Max(1, Math.Round(width * scale)) : width;
         scaledH = resize ? (int)Math.Max(1, Math.Round(height * scale)) : height;
     }
 
-    private static string ProcessFrame(byte[] pixels, int count, int width, int height, int stride, double receiveMs)
+    private static string ProcessFrame(byte[] pixels, int count, int width, int height, int stride, double scale, double receiveMs)
     {
         var sw = Stopwatch.StartNew();
         var timings = new StageTimings { Receive = receiveMs };
         try
         {
             int scaledW, scaledH;
-            SelectSize(width, height, out scaledW, out scaledH);
-            using (var bitmap = new SoftwareBitmap(BitmapPixelFormat.Bgra8, scaledW, scaledH, BitmapAlphaMode.Premultiplied))
+            SelectSize(width, height, scale, out scaledW, out scaledH);
+            using (var bitmap = new SoftwareBitmap(BitmapPixelFormat.Bgra8, scaledW, scaledH, BitmapAlphaMode.Ignore))
             {
                 if (scaledW == width && scaledH == height)
                 {
@@ -351,7 +384,7 @@ public static class WinOcrHelper
     {
         if (_wic == null)
             _wic = (IWicFactory)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("cacaf262-9370-4615-a13b-9f5539da4c0a")));
-        var format = new Guid("6fddc324-4e03-4bfe-b185-3d77768dc910"); // 32bpp PBGRA (opaque BGRA)
+        var format = new Guid("6fddc324-4e03-4bfe-b185-3d77768dc90e"); // WIC 32bppBGR: fourth byte is padding.
         var pin = GCHandle.Alloc(pixels, GCHandleType.Pinned);
         IWicBitmap source = null;
         IWicScaler scaler = null;

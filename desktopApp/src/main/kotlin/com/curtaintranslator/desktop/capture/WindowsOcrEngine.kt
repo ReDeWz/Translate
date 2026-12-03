@@ -37,7 +37,40 @@ internal data class OcrStageTimings(
     val convertMs: Double,
     val scaleMs: Double,
     val recognizeMs: Double,
+    val transportProtocol: Int,
 )
+
+internal data class OcrScaleChoice(val scale: Double, val medianPx: Float?)
+
+internal fun defaultOcrScale(width: Int) = if (width <= 1400) 2.0 else 1.5
+
+/** Heights belong to the last nonempty result, before logical/DPI scaling or layout grouping. */
+internal class OcrScaleHistory {
+    private var monitor: String? = null
+    private var language: String? = null
+    private var median: Float? = null
+
+    fun clear() { median = null }
+
+    fun choose(monitorId: String, source: String, width: Int): OcrScaleChoice {
+        if (monitor != monitorId || language != source) clear()
+        monitor = monitorId
+        language = source
+        val height = median
+        return OcrScaleChoice(when {
+            height == null -> defaultOcrScale(width)
+            height >= 20f -> 1.0
+            height >= 14f -> 1.5
+            else -> 2.0
+        }, height)
+    }
+
+    fun record(heights: List<Float>) {
+        if (heights.isEmpty()) return
+        val sorted = heights.sorted()
+        median = (sorted[(sorted.size - 1) / 2] + sorted[sorted.size / 2]) / 2f
+    }
+}
 
 /**
  * Persistent stdio bridge to the native `win-ocr-helper.exe` (Windows.Media.Ocr.OcrEngine).
@@ -49,6 +82,7 @@ class WindowsOcrEngine internal constructor(
     private val requestTimeoutMs: Long,
     private val setPriority: (Process, Int) -> Boolean,
     private val startProcess: (() -> Process)?,
+    private val mappingFactory: (Int) -> OcrMappedView = ::createOcrMapping,
 ) : Closeable {
     constructor(helperOverride: File? = null) : this(helperOverride, 5000, ::setWindowsOcrPriority, null)
 
@@ -73,29 +107,21 @@ class WindowsOcrEngine internal constructor(
     suspend fun recognizeFrame(frame: CapturedFrame, source: String): OcrScanResult =
         recognizeFrameMeasured(frame, source).first
 
-    internal suspend fun recognizeFrameMeasured(frame: CapturedFrame, source: String): Pair<OcrScanResult, OcrStageTimings> =
+    internal suspend fun recognizeFrameMeasured(
+        frame: CapturedFrame, source: String, forcePipe: Boolean = false, fixedScale: Double? = null,
+    ): Pair<OcrScanResult, OcrStageTimings> =
         withContext(Dispatchers.IO) {
-            val (line, packMs) = request(source) {
-                val start = System.nanoTime()
-                val header = frameBuffer.pack(frame.image)
-                val packMs = (System.nanoTime() - start) / 1_000_000.0
-                send(header, frameBuffer) to packMs
-            }
-            val root = SimpleJson.parseObject(line)
-            val result = parseOcrResponse(root, frame.captureToLogicalX, frame.captureToLogicalY)
-            fun stageMs(key: String) = (root[key] as? Number)?.toDouble()
-                ?: throw IOException("Windows OCR response is missing $key")
-            val timing = OcrStageTimings(packMs, stageMs("receiveMs"), stageMs("convertMs"), stageMs("scaleMs"), stageMs("recognizeMs"))
+            val (result, timing) = request(source) { recognize(frame, source, forcePipe, fixedScale) }.getOrThrow()
             ReadingLog.event(
                 "event=ocr_stages packMs=${timing.packMs} receiveMs=${timing.receiveMs} convertMs=${timing.convertMs} " +
-                    "scaleMs=${timing.scaleMs} recognizeMs=${timing.recognizeMs}"
+                    "scaleMs=${timing.scaleMs} recognizeMs=${timing.recognizeMs} protocol=${timing.transportProtocol}"
             )
             result to timing
         }
 
     suspend fun recognizeFile(imageFile: File, scaleX: Float = 1f, scaleY: Float = 1f, source: String? = null): OcrScanResult =
         withContext(Dispatchers.IO) {
-            val line = request(source) { send(imageFile.absolutePath) }
+            val line = request(source) { recognizePath(imageFile) }
             parseOcrResponse(SimpleJson.parseObject(line), scaleX, scaleY)
         }
 
@@ -153,7 +179,10 @@ class WindowsOcrEngine internal constructor(
         // Published under stateLock immediately after launch, before the blocking handshake.
         var process: Process? = null
             private set
-        val frameBuffer = OcrFrameBuffer()
+        private val frameBuffer = OcrFrameBuffer()
+        val mapping = OcrSharedMemory(mappingFactory)
+        private val scales = OcrScaleHistory()
+        private var protocol = 0
         private lateinit var writer: BufferedOutputStream
         private lateinit var reader: BufferedReader
         private var requestedHint: String? = null
@@ -184,10 +213,12 @@ class WindowsOcrEngine internal constructor(
             val handshake = SimpleJson.parseObject(ready)
             check(handshake["ready"] == true) { handshake["error"] as? String ?: "Windows OCR failed to start" }
             val version = handshake["protocol"]
-            check((version as? Number)?.toDouble() == PROTOCOL_VERSION.toDouble()) {
-                "Windows OCR helper protocol mismatch: expected $PROTOCOL_VERSION, got ${version ?: "missing"}. " +
+            val number = (version as? Number)?.toDouble()
+            check(number == 3.0 || number == 4.0) {
+                "Windows OCR helper protocol mismatch: expected 3 or 4, got ${version ?: "missing"}. " +
                     "Rebuild :desktopApp:stageRuntime and relaunch."
             }
+            protocol = if (number == 4.0) 4 else 3
             synchronized(stateLock) {
                 if (worker === this) {
                     activeLanguage = handshake["active"] as? String ?: ""
@@ -202,8 +233,58 @@ class WindowsOcrEngine internal constructor(
             check(result["ok"] == true) { "No se pudo configurar OCR" }
             val active = result["active"] as? String ?: ""
             requestedHint = source
+            scales.clear()
             synchronized(stateLock) { if (worker === this) activeLanguage = active }
             ReadingLog.event("event=ocr_language requested=$source active=$active")
+        }
+
+        fun recognizePath(file: File): String {
+            // File/replay inputs have no monitor identity and use the helper's width-based default.
+            scales.clear()
+            return send(file.absolutePath)
+        }
+
+        fun recognize(frame: CapturedFrame, source: String, forcePipe: Boolean, fixedScale: Double?):
+            Result<Pair<OcrScanResult, OcrStageTimings>> {
+            val image = frame.image
+            val layout = OcrFrameLayout(image.width, image.height)
+            val choice = scales.choose(frame.monitor.id, source, image.width)
+            val default = defaultOcrScale(image.width)
+            val scale = if (protocol == 3) default else fixedScale ?: choice.scale
+            val reason = when {
+                protocol == 3 -> 2
+                fixedScale != null -> 3
+                choice.medianPx != null -> 1
+                else -> 0
+            }
+            var start = System.nanoTime()
+            val header = if (protocol == 4 && !forcePipe) mapping.pack(image, layout, frameBuffer, scale) else null
+            var packNs = System.nanoTime() - start
+            var root = header?.let { SimpleJson.parseObject(send(it)) }
+            val mapped = root != null && (root["mapUnavailable"] as? Number)?.toInt() != 1
+            if (!mapped) {
+                if (header != null) mapping.close()
+                start = System.nanoTime()
+                frameBuffer.packPipe(image, layout, legacyAlpha = protocol == 3)
+                packNs += System.nanoTime() - start
+                // A v3 binary gets exactly the old header. V4 also accepts a non-default pipe scale.
+                root = SimpleJson.parseObject(send(layout.pipeHeader(scale.takeIf { it != default }), frameBuffer))
+            }
+            val reply = checkNotNull(root)
+            ReadingLog.event("event=ocr_scale scale=$scale reason=$reason medianPx=${choice.medianPx ?: -1f}")
+            // A helper-declared recognition error is not broken transport; do not retry/retire it.
+            return runCatching {
+                fun ms(key: String) = (reply[key] as? Number)?.toDouble()
+                    ?: throw IOException("Windows OCR response is missing $key")
+                val lines = parseRawLines(reply)
+                val timing = OcrStageTimings(packNs / 1_000_000.0, ms("receiveMs"), ms("convertMs"),
+                    ms("scaleMs"), ms("recognizeMs"), if (mapped) 4 else 3)
+                val result = parseOcrResponse(reply, frame.captureToLogicalX, frame.captureToLogicalY, lines)
+                scales.record(lines.map { line ->
+                    line.words.maxOf { it.bounds.bottom } - line.words.minOf { it.bounds.top }
+                })
+                result to timing
+            }
         }
 
         fun send(command: String, body: OcrFrameBuffer? = null): String {
@@ -232,7 +313,7 @@ class WindowsOcrEngine internal constructor(
     }
 
     @Suppress("UNCHECKED_CAST")
-    private fun parseOcrResponse(root: Map<String, Any?>, scaleX: Float, scaleY: Float): OcrScanResult {
+    private fun parseRawLines(root: Map<String, Any?>): List<OcrRawLine> {
         if (root["ok"] != true) {
             val helperType = (root["errorType"] as? String)
                 ?.takeIf { it.length in 1..80 && it.all { c -> c.isLetterOrDigit() || c == '_' } }
@@ -241,7 +322,6 @@ class WindowsOcrEngine internal constructor(
             ReadingLog.event("event=ocr_helper_error type=$helperType")
             throw IOException("El OCR de Windows no pudo leer el fotograma")
         }
-        val latencyMs = (root["ms"] as? Number)?.toLong() ?: 0L
         val rawLinesList = root["lines"] as? List<Any?> ?: emptyList()
         val parsedLines = ArrayList<OcrRawLine>(rawLinesList.size)
 
@@ -257,18 +337,22 @@ class WindowsOcrEngine internal constructor(
                 val t = (wm["t"] as? Number)?.toFloat() ?: continue
                 val r = (wm["r"] as? Number)?.toFloat() ?: continue
                 val b = (wm["b"] as? Number)?.toFloat() ?: continue
-                words.add(OcrWord(BoundingBox(l, t, r, b), text))
+                val bounds = BoundingBox(l, t, r, b)
+                if (bounds.isValid) words.add(OcrWord(bounds, text))
             }
             if (words.isNotEmpty()) {
                 parsedLines.add(OcrRawLine(words))
             }
         }
 
-        val blocks = OcrLayoutGrouper.groupLines(parsedLines, scaleX = scaleX, scaleY = scaleY)
-        return OcrScanResult(blocks = blocks, ocrLatencyMs = latencyMs)
+        return parsedLines
     }
 
-    private fun resolveHelperExecutable(): File? {
+    private fun parseOcrResponse(
+        root: Map<String, Any?>, scaleX: Float, scaleY: Float, lines: List<OcrRawLine> = parseRawLines(root),
+    ) = OcrScanResult(OcrLayoutGrouper.groupLines(lines, scaleX, scaleY), (root["ms"] as? Number)?.toLong() ?: 0L)
+
+    internal fun resolveHelperExecutable(): File? {
         helperOverride?.takeIf { it.isFile }?.let { return it }
 
         System.getProperty("curtain.ocr.helper")?.let { prop ->
@@ -304,7 +388,10 @@ class WindowsOcrEngine internal constructor(
     private fun detachLocked(): Process? {
         pending?.cancel(true)
         pending = null
-        return worker?.process.also { worker = null }
+        val detached = worker
+        worker = null
+        if (detached != null) io.execute { detached.mapping.close() }
+        return detached?.process
     }
 
     private fun kill(proc: Process?) {
@@ -328,7 +415,6 @@ class WindowsOcrEngine internal constructor(
 
     private companion object {
         const val ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000
-        const val PROTOCOL_VERSION = 3
         val io = Executors.newCachedThreadPool { task ->
             Thread(task, "windows-ocr-io").apply { isDaemon = true }
         }

@@ -13,6 +13,8 @@ import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 data class CapturedFrame(
     val image: BufferedImage,
@@ -188,34 +190,30 @@ internal class OcrFrameBuffer {
     private var row = IntArray(0)
     private var count = 0
 
-    fun pack(image: BufferedImage): String {
-        val width = image.width
-        val height = image.height
-        val stride = width * 4L
-        val size = stride * height
-        require(stride <= MAX_BYTES && size in 4..MAX_BYTES) { "Frame is too large for Windows OCR" }
-        count = size.toInt()
+    fun packPipe(image: BufferedImage, layout: OcrFrameLayout, legacyAlpha: Boolean) {
+        count = layout.count
         if (pixels.size < count) pixels = ByteArray(count)
+        pack(image, ByteBuffer.wrap(pixels))
+        // Only old helpers interpret the fourth byte as premultiplied alpha.
+        if (legacyAlpha) for (a in 3 until count step 4) pixels[a] = -1
+    }
+
+    fun pack(image: BufferedImage, target: ByteBuffer) {
+        val width = image.width
+        val ints = target.order(ByteOrder.LITTLE_ENDIAN).asIntBuffer()
         val packed = IncrementalOcr.packed(image)
-        if (packed == null && row.size < width) row = IntArray(width)
-        var offset = 0
-        for (y in 0 until height) {
-            val rgb = packed ?: image.getRGB(0, y, width, 1, row, 0, width)
-            val start = if (packed == null) 0 else y * width
-            for (x in start until start + width) {
-                val pixel = rgb[x]
-                pixels[offset++] = pixel.toByte()
-                pixels[offset++] = (pixel ushr 8).toByte()
-                pixels[offset++] = (pixel ushr 16).toByte()
-                pixels[offset++] = -1 // The BMP path also discarded source alpha.
-            }
+        if (packed != null) {
+            ints.put(packed, 0, width * image.height)
+            return
         }
-        return "FRAME:$count:$width:$height:$stride:BGRA8"
+        // Raster owns the parent offset/stride on RGB subimages; only foreign formats need conversion.
+        if (row.size < width) row = IntArray(width)
+        for (y in 0 until image.height) {
+            if (image.type == BufferedImage.TYPE_INT_RGB) image.raster.getDataElements(0, y, width, 1, row)
+            else image.getRGB(0, y, width, 1, row, 0, width)
+            ints.put(row, 0, width)
+        }
     }
 
     fun writeTo(output: OutputStream) = output.write(pixels, 0, count)
-
-    private companion object {
-        const val MAX_BYTES = 134217728L
-    }
 }

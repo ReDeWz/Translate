@@ -7,6 +7,9 @@ import java.io.BufferedInputStream
 import java.io.BufferedWriter
 import java.io.File
 import java.io.InputStream
+import java.io.IOException
+import java.awt.image.BufferedImage
+import java.nio.ByteBuffer
 import java.io.PipedInputStream
 import java.io.PipedOutputStream
 import java.io.OutputStream
@@ -25,6 +28,115 @@ import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class WindowsOcrEngineTest {
+    @Test
+    fun mappingCreationFailureFallsBackToPipe() = runBlocking {
+        val fake = FakeOcrProcess(protocol = 4) { input, output ->
+            assertEquals("LANG:en", input.command())
+            output.reply("""{"ok":true,"active":"en-US"}""")
+            repeat(2) {
+                assertEquals("FRAME:24:3:2:12:BGRA8", input.command())
+                assertEquals(24, input.readNBytes(24).size)
+                output.reply(EMPTY_OCR_RESPONSE)
+            }
+        }
+        val attempts = AtomicInteger()
+        WindowsOcrEngine(null, 3000, { _, _ -> true }, { fake }, mappingFactory = {
+            attempts.incrementAndGet()
+            throw IOException("unavailable")
+        }).use { engine ->
+            val frame = ocrFixtureFrame(BufferedImage(3, 2, BufferedImage.TYPE_INT_RGB))
+            repeat(2) { assertEquals(7L, engine.recognizeFrame(frame, "en").ocrLatencyMs) }
+        }
+        assertEquals(1, attempts.get())
+    }
+
+    @Test
+    fun eofReleasesMappingAndReplacementGetsFreshPixels() = runBlocking {
+        val starts = AtomicInteger()
+        val creates = AtomicInteger()
+        val firstReleased = CountDownLatch(1)
+        val lastReleased = CountDownLatch(1)
+        val buffers = java.util.concurrent.ConcurrentHashMap<String, ByteBuffer>()
+        val start = {
+            val attempt = starts.incrementAndGet()
+            FakeOcrProcess(protocol = 4) { input, output ->
+                assertEquals("LANG:en", input.command())
+                output.reply("""{"ok":true,"active":"en-US"}""")
+                val fields = input.command().split(':')
+                assertEquals("view$attempt", fields[6])
+                val bytes = buffers.getValue(fields[6])
+                assertEquals(listOf<Byte>(0x33, 0x22, 0x11), (0..2).map { bytes.get(it) })
+                if (attempt == 2) output.reply(EMPTY_OCR_RESPONSE)
+            }
+        }
+        WindowsOcrEngine(null, 3000, { _, _ -> true }, start, mappingFactory = { size ->
+            val first = creates.incrementAndGet() == 1
+            val name = if (first) "view1" else "view2"
+            val bytes = ByteBuffer.allocate(size)
+            buffers[name] = bytes
+            OcrMappedView(name, bytes) { (if (first) firstReleased else lastReleased).countDown() }
+        }).use { engine ->
+            val image = BufferedImage(1, 1, BufferedImage.TYPE_INT_RGB).apply { setRGB(0, 0, 0x112233) }
+            assertEquals(7L, engine.recognizeFrame(ocrFixtureFrame(image), "en").ocrLatencyMs)
+            assertTrue(firstReleased.await(2, TimeUnit.SECONDS))
+        }
+        assertTrue(lastReleased.await(2, TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun helperOpenFailureRetriesSameFrameAndKeepsAdaptivePipeScale() = runBlocking {
+        val released = CountDownLatch(1)
+        val fake = FakeOcrProcess(protocol = 4) { input, output ->
+            assertEquals("LANG:en", input.command())
+            output.reply("""{"ok":true,"active":"en-US"}""")
+            assertEquals("FRAME4:192:2:24:8:2.0:test:0", input.command())
+            output.reply("""{"ok":false,"mapUnavailable":1}""")
+            for (suffix in listOf("", ":1.0")) {
+                assertEquals("FRAME:192:2:24:8:BGRA8$suffix", input.command())
+                assertEquals(192, input.readNBytes(192).size)
+                output.reply(EMPTY_OCR_RESPONSE.replace("[]",
+                    """[{"words":[{"l":0,"t":1,"r":2,"b":21,"text":"x"}]}]"""))
+            }
+        }
+        WindowsOcrEngine(null, 3000, { _, _ -> true }, { fake }, mappingFactory = { size ->
+            OcrMappedView("test", ByteBuffer.allocate(size)) { released.countDown() }
+        }).use { engine ->
+            val frame = ocrFixtureFrame(BufferedImage(2, 24, BufferedImage.TYPE_INT_RGB))
+            repeat(2) { assertEquals(3, engine.recognizeFrameMeasured(frame, "en").second.transportProtocol) }
+            assertEquals(0L, released.count)
+        }
+    }
+
+    @Test
+    fun frame4HeaderUsesCaptureHeightsAndMappingGrowsOnlyWhenNeeded() = runBlocking {
+        val capacities = mutableListOf<Int>()
+        val releases = CountDownLatch(2)
+        val fake = FakeOcrProcess(protocol = 4) { input, output ->
+            assertEquals("LANG:en", input.command())
+            output.reply("""{"ok":true,"active":"en-US"}""")
+            // The very next command must be a header, not binary bytes.
+            for ((width, scale, name) in listOf(Triple(4, 2.0, "test1"), Triple(3, 1.0, "test1"),
+                    Triple(8, 1.0, "test2"))) {
+                val fields = input.command().split(':')
+                assertEquals(listOf("FRAME4", (width * 96).toString(), width.toString(), "24",
+                    (width * 4).toString(), scale.toString(), name, "0"), fields)
+                output.reply(EMPTY_OCR_RESPONSE.replace("[]",
+                    """[{"words":[{"l":0,"t":1,"r":3,"b":21,"text":"x"}]}]"""))
+            }
+        }
+        WindowsOcrEngine(null, 3000, { _, _ -> true }, { fake }, mappingFactory = { size ->
+            capacities.add(size)
+            OcrMappedView("test${capacities.size}", ByteBuffer.allocate(size)) { releases.countDown() }
+        }).use { engine ->
+            for (width in listOf(4, 3, 8)) {
+                val frame = ocrFixtureFrame(BufferedImage(width, 24, BufferedImage.TYPE_INT_RGB), scaleY = 0.5f)
+                assertEquals(10f, engine.recognizeFrame(frame, "en").blocks.single().bounds.height)
+            }
+        }
+        assertEquals(listOf(384, 768), capacities)
+        assertTrue(releases.await(2, TimeUnit.SECONDS))
+    }
+
     @Test
     fun requestsAboveNormalOncePerHelperBeforeSendingCommands() = runBlocking {
         val applied = AtomicBoolean()
