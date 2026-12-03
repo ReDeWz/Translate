@@ -5,8 +5,12 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import java.awt.Rectangle
 import java.awt.image.BufferedImage
+import java.nio.IntBuffer
 import java.util.BitSet
 import java.util.concurrent.atomic.AtomicLong
+import java.util.function.LongSupplier
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -14,9 +18,8 @@ import kotlin.math.roundToInt
 internal data class StripColumn(val bounds: Rectangle, val x: Int, val width: Int) {
     // Windows Robot uses the monitor's unscaled desktop origin plus scaled local offsets.
     // Using the full frame's pixel offsets avoids rounding the same offset a second time.
-    fun physicalBounds(frame: CapturedFrame) = Rectangle(
-        frame.monitor.logicalBounds.x + x, frame.monitor.logicalBounds.y, width, frame.image.height,
-    )
+    fun physicalX(frame: CapturedFrame) = frame.monitor.logicalBounds.x + x
+    fun physicalBounds(frame: CapturedFrame) = Rectangle(physicalX(frame), frame.monitor.logicalBounds.y, width, frame.image.height)
 
     fun rows(image: BufferedImage, left: Int = x): StripRows {
         val pixels = IncrementalOcr.packed(image)
@@ -28,7 +31,13 @@ internal data class StripColumn(val bounds: Rectangle, val x: Int, val width: In
     fun rows(pixels: IntArray, stride: Int, height: Int): StripRows =
         hashRows(height) { i, y -> pixels[y * stride + i] }
 
-    private inline fun hashRows(height: Int, crossinline pixel: (Int, Int) -> Int): StripRows {
+    fun rows(pixels: IntBuffer, stride: Int, height: Int, left: Int, start: Long, end: Long): StripRows =
+        hashRows(height, start, end) { i, y -> pixels.get(y * stride + left + i) }
+
+    private inline fun hashRows(
+        height: Int, start: Long = Long.MIN_VALUE, end: Long = Long.MIN_VALUE,
+        crossinline pixel: (Int, Int) -> Int,
+    ): StripRows {
         val rows = IntArray(height) { y ->
             var hash = 1
             for (i in 0 until width) {
@@ -36,7 +45,7 @@ internal data class StripColumn(val bounds: Rectangle, val x: Int, val width: In
             }
             hash
         }
-        return StripRows(this,rows)
+        return StripRows(this,rows,start,end)
     }
 
     companion object {
@@ -259,9 +268,46 @@ private class StripEvidence {
     }
 }
 
+/**
+ * One primitive atomic snapshot per reading epoch: monotonic milliseconds and a rolling count.
+ * The hook worker is the sole writer; packing also counts multiple intents in the same millisecond.
+ */
+internal class ScrollIntentSignal(private val clock: LongSupplier = LongSupplier(System::nanoTime)) :
+    AbstractCoroutineContextElement(Key) {
+    private val origin = clock.asLong
+    private val latest = AtomicLong()
+    @Volatile var installed = false
+
+    fun record() {
+        if (!installed) return
+        val tick = (clock.asLong - origin) / NS_PER_MS + 1
+        latest.set((tick shl COUNT_BITS) or ((latest.get() + 1) and COUNT_MASK))
+    }
+
+    fun recent(now: Long): Boolean {
+        if (!installed) return false
+        val tick = latest.get() ushr COUNT_BITS
+        return tick != 0L && now - origin - (tick - 1) * NS_PER_MS < FAST_WINDOW_NS
+    }
+
+    fun count() = latest.get() and COUNT_MASK
+
+    companion object Key : CoroutineContext.Key<ScrollIntentSignal> {
+        private const val COUNT_BITS = 20
+        private const val COUNT_MASK = (1L shl COUNT_BITS) - 1
+        fun since(previous: Long, current: Long) = (current - previous) and COUNT_MASK
+    }
+}
+
+private const val NS_PER_MS = 1_000_000L
+private const val FAST_WINDOW_NS = 1_000 * NS_PER_MS
+private const val FAST_INTERVAL_MS = 10L
+private const val IDLE_INTERVAL_MS = 80L
+
 /** The epoch owns the camera. Absolute rows can be conflated without accumulating displacement.
  * With no visible layout there is no camera or polling timer. */
 internal class StripWatcher(private val scope: CoroutineScope, private val nowNs: () -> Long) {
+    private val scrollIntent = scope.coroutineContext[ScrollIntentSignal]
     val changes = Channel<StripSample>(Channel.CONFLATED)
     // Independent of the paint mailbox: verifying never consumes paint evidence or waits for the EDT.
     val pacingChanges = Channel<Unit>(Channel.CONFLATED)
@@ -277,7 +323,7 @@ internal class StripWatcher(private val scope: CoroutineScope, private val nowNs
     private val evidence = StripEvidence()
     private var cameraId = 0L
     fun stamp(generation: Long) = evidence.stamp(generation)
-    fun metrics() = timings.drain()
+    fun metrics() = timings.drain(scrollIntent?.count() ?: 0L)
 
     fun recheckAfterVerification() { recheck.incrementAndGet() }
 
@@ -377,10 +423,30 @@ internal class StripWatcher(private val scope: CoroutineScope, private val nowNs
             previousCheck = check
             timings.record(observed - start, lastStart?.let { start - it }, wasFast)
             lastStart = start
-            wasFast = observed - lastChange <= 1_000_000_000L
-            val interval = if (wasFast) 10L else 80L
-            delay((interval-(nowNs()-start)/1_000_000).coerceAtLeast(1L))
+            val pixelFast = observed - lastChange <= FAST_WINDOW_NS
+            wasFast = awaitNextBatch(start, pixelFast)
         }
+    }
+
+    private suspend fun awaitNextBatch(start: Long, pixelFast: Boolean): Boolean {
+        val signal = scrollIntent
+        val now = nowNs()
+        val fast = pixelFast || signal?.recent(now) == true
+        val interval = if (fast) FAST_INTERVAL_MS else IDLE_INTERVAL_MS
+        var remaining = (interval - (now - start) / NS_PER_MS).coerceAtLeast(1L)
+        if (fast || signal?.installed != true) {
+            delay(remaining)
+            return fast
+        }
+        // While idle with visible patches, check the atomic within one fast tick.
+        // The native callback never needs to post to a channel or reschedule the camera.
+        while (remaining > 0) {
+            delay(if (signal.installed) minOf(remaining, FAST_INTERVAL_MS) else remaining)
+            val tick = nowNs()
+            if (signal.recent(tick)) return true
+            remaining = IDLE_INTERVAL_MS - (tick - start) / NS_PER_MS
+        }
+        return false
     }
 }
 
@@ -389,6 +455,7 @@ private class StripTimings {
     private data class Timing(val capture: Long, val gap: Long?, val fast: Boolean)
     private val window = ArrayDeque<Timing>()
     private var count = 0L
+    private var lastIntentCount = 0L
 
     @Synchronized fun record(captureNs: Long, gapNs: Long?, fast: Boolean) {
         count++
@@ -396,11 +463,15 @@ private class StripTimings {
         window.addLast(Timing(captureNs, gapNs, fast))
     }
 
-    fun drain(): String {
-        val (samples, reads) = synchronized(this) {
-            (count to window.toList()).also { count = 0; window.clear() }
+    fun drain(intentCount: Long): String {
+        val (samples, reads, intents) = synchronized(this) {
+            Triple(count, window.toList(), ScrollIntentSignal.since(lastIntentCount, intentCount)).also {
+                count = 0
+                window.clear()
+                lastIntentCount = intentCount
+            }
         }
-        return "stripProbes=$samples stripCaptureMs=${medianMs(reads.map { it.capture })} " +
+        return "stripProbes=$samples scrollIntent=$intents stripCaptureMs=${medianMs(reads.map { it.capture })} " +
             "probeCadenceMs=${medianMs(reads.mapNotNull { it.gap })} " +
             "fastProbeCadenceMs=${medianMs(reads.filter { it.fast }.mapNotNull { it.gap })}"
     }

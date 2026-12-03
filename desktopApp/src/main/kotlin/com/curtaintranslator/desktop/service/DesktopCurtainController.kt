@@ -22,6 +22,7 @@ import com.curtaintranslator.desktop.translation.OllamaTranslationProvider
 import com.curtaintranslator.desktop.translation.TranslationEngineType
 import com.curtaintranslator.desktop.win32.GlobalHotkeyAction
 import com.curtaintranslator.desktop.win32.GlobalHotkeyManager
+import com.curtaintranslator.desktop.win32.ScrollIntentHook
 import com.curtaintranslator.desktop.win32.Win32OverlayBridge
 import com.curtaintranslator.shared.geometry.CurtainGeometry
 import com.curtaintranslator.shared.model.CurtainConfig
@@ -136,6 +137,7 @@ class DesktopCurtainController : Closeable {
         _state.update { if (it.isActive && it.route() == route) it.copy(lastTranslateMs = ms) else it }
     })
     @Volatile private var session: DesktopReadingSession? = null
+    private val scrollIntentHook = ScrollIntentHook()
     private var displayed: DisplayUpdate? = null
     private var installedView: ReadingView? = null
     private val closed = AtomicBoolean(false)
@@ -545,7 +547,8 @@ class DesktopCurtainController : Closeable {
         }
         // One native worker across epochs, but no screenshot retained in the controller after stop.
         val epochOcr = IncrementalOcr { frame, source -> nativeOcr.withLock { ocrEngine.recognizeFrame(frame,source) } }
-        val reading = DesktopReadingSession(scope,snap,{ _state.value },DesktopScreenCapture(),epochOcr,
+        val epochScope = CoroutineScope(scope.coroutineContext + scrollIntentHook.start())
+        val reading = DesktopReadingSession(epochScope,snap,{ _state.value },DesktopScreenCapture(),epochOcr,
             { ocrEngine.activeLanguage },patchCache,translations,provider,::isCurrent,::showScene,
             status = { scanning, result ->
                 _state.update {
@@ -590,6 +593,7 @@ class DesktopCurtainController : Closeable {
         val previous = session
         session = null
         previous?.close()
+        scrollIntentHook.stop()
     }
 
     private fun ensureOverlayWindows(monitor: MonitorInfo) {
@@ -701,6 +705,7 @@ class DesktopCurtainController : Closeable {
         recording?.close()
         hotkeyManager.close()
         endSession()
+        scrollIntentHook.close()
         scope.cancel()
         runCatching { ocrEngine.close() }
         val disposeWindows = Runnable {

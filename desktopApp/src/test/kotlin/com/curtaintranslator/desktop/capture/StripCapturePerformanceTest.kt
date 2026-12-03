@@ -1,5 +1,7 @@
 package com.curtaintranslator.desktop.capture
 
+import com.curtaintranslator.desktop.win32.StripGrabber
+import com.sun.jna.Platform
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -15,11 +17,58 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class StripCapturePerformanceTest {
+    @Test fun liveDesktopComparesLegacyRgbAndHashesAndMeasuresBothBitBltModes() {
+        // Run only on a static, unlocked Windows desktop; layered windows may differ in SRCCOPY.
+        if (System.getenv("CURTAIN_BENCH_STRIPS") != "1" || !Platform.isWindows()) return
+        val monitor = MonitorEnumerator.listMonitors().first { it.isPrimary }
+        val frame = DesktopScreenCapture().captureMonitor(monitor)
+        val columns = StripColumn.plan(frame, listOf(1, 2, 3).map {
+            Rectangle(frame.image.width * it / 4, frame.image.height / 2, 1, 1)
+        })
+        assertEquals(3, columns.size)
+        fun snapshot(capture: ((IntArray) -> Unit) -> List<StripRows>): Pair<List<StripRows>, List<IntArray>> {
+            val pixels = mutableListOf<IntArray>()
+            return capture { pixels.add(it) } to pixels
+        }
+        val legacy = snapshot { StripGrabber.readLegacy(frame, columns, it) }
+        val on = snapshot { StripGrabber.read(frame, columns, captureBlt = true, copyRgb = it) }
+        val off = snapshot { StripGrabber.read(frame, columns, captureBlt = false, copyRgb = it) }
+        val after = snapshot { StripGrabber.readLegacy(frame, columns, it) }
+
+        fun samples(iterations: Int) = List(iterations) {
+            val captures = LongArray(3)
+            for (j in captures.indices) {
+                val mode = (j + it) % captures.size
+                val before = System.nanoTime()
+                if (mode == 0) StripGrabber.readLegacy(frame, columns)
+                else StripGrabber.read(frame, columns, captureBlt = mode == 1)
+                captures[mode] = System.nanoTime() - before
+            }
+            captures
+        }
+        samples(30)
+        val durations = samples(100)
+        val modes = listOf("legacy", "captureBlt=true", "captureBlt=false")
+        for ((i, mode) in modes.withIndex()) {
+            val sorted = durations.map { it[i] }.sorted()
+            println("Strip batch ${frame.image.width}x${frame.image.height} $mode " +
+                "p50Ms=${sorted[49] / 1e6} p90Ms=${sorted[89] / 1e6}")
+        }
+        for (i in columns.indices) {
+            assertContentEquals(legacy.second[i], after.second[i], "Desktop changed; rerun on a static screen")
+            for ((captureBlt, now) in listOf(true to on, false to off)) {
+                assertContentEquals(legacy.second[i], now.second[i], "RGB at strip $i, CAPTUREBLT=$captureBlt")
+                assertContentEquals(legacy.first[i].hashes, now.first[i].hashes, "Row hashes at strip $i, CAPTUREBLT=$captureBlt")
+            }
+        }
+    }
+
     @Test fun stripBatchCompletesWhileTrackingAndRecordingFullCapturesAreBlocked() = runBlocking {
         val source = ScriptedScreen.probe().frame
         val trackingCalls = AtomicInteger()
@@ -86,5 +135,14 @@ class StripCapturePerformanceTest {
             if (x >= column.width) -1 else source.image.getRGB(column.x + x, index / stride)
         }
         assertTrue(column.rows(source.image).hashes.contentEquals(column.rows(pixels, stride, rect.height).hashes))
+        // Simulate a later lane in a top-down DIB, including unrelated neighbour pixels.
+        val dib = java.nio.IntBuffer.allocate((stride + 4) * rect.height)
+        for (y in 0 until rect.height) for (x in 0 until column.width) {
+            dib.put(y * (stride + 4) + 4 + x, pixels[y * stride + x] xor (0x7f shl 24))
+        }
+        assertContentEquals(
+            column.rows(pixels, stride, rect.height).hashes,
+            column.rows(dib, stride + 4, rect.height, left = 4, start = 1, end = 2).hashes,
+        )
     }
 }
