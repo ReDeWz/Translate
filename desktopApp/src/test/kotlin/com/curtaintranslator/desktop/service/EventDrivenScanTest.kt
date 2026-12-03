@@ -21,18 +21,27 @@ class EventDrivenScanTest {
         runCurrent()
     }
 
-    @Test fun distinctEditsStartImmediatelyAndInterruptAnimationWait() = runTest {
+    @Test fun nonScrollEditsStartAt350MsAfterThePreviousStartWithTheLatestFrame() = runTest {
+        val starts = mutableListOf<Pair<Long,Long>>() // start time to frame time, both in ms
+        val r = reader { starts += currentTime to it.timeNs/1_000_000; Recognition(emptyList(),1,1) }
+        offer(r) // First frame: immediate.
+        for (row in listOf(120,140,260,300)) { advanceTimeBy(10); offer(r,row) }
+        assertEquals(listOf(0L to 0L,10L to 10L),starts)
+        advanceTimeBy(319); runCurrent()
+        assertEquals(2,starts.size)
+        advanceTimeBy(1); runCurrent()
+        assertEquals(360L to 40L,starts.last())
+    }
+
+    @Test fun threePhaseIndicatorOffThePatchesIsPacedAt350Ms() = runTest {
         val starts = mutableListOf<Long>()
         val r = reader { starts += currentTime; Recognition(emptyList(),1,1) }
-        offer(r); advanceTimeBy(10); offer(r,120)
-        advanceTimeBy(10); offer(r) // repeat the same damaged rows: animation
-        advanceTimeBy(10); offer(r,260)
-        assertEquals(listOf(0L,10L,30L),starts)
-        advanceTimeBy(10); offer(r)
-        advanceTimeBy(339); runCurrent()
-        assertEquals(3,starts.size)
-        advanceTimeBy(1); runCurrent()
-        assertEquals(380L,starts.last())
+        offer(r)
+        // Rows A, B and C light in turn, two at a time: no two consecutive frames damage the same rows.
+        val phases = listOf(intArrayOf(100,300),intArrayOf(300,420),intArrayOf(420,100))
+        for (i in 0 until 24) { advanceTimeBy(45); offer(r,*phases[i%3]) }
+        assertTrue(starts.size >= 3,"OCR must keep running at the paced cadence: $starts")
+        assertTrue(starts.drop(1).zipWithNext { a,b -> b-a }.all { it >= 350 },"OCR starts: $starts")
     }
 
     @Test fun busyWorkerConsumesOnlyLatestChangedFrame() = runTest {

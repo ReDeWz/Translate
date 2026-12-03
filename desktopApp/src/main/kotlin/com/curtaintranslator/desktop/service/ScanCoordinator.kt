@@ -11,7 +11,6 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.selects.onTimeout
 import kotlinx.coroutines.selects.select
 import java.awt.Rectangle
-import java.util.BitSet
 import java.util.concurrent.atomic.AtomicLong
 
 internal data class Candidate(val block: OcrTextBlock, val local: String? = null, val token: Any = Any(),
@@ -58,7 +57,7 @@ internal class ScanCoordinator(
 ) {
     private data class Exposure(val frame: Probe,val number: Long)
     private data class Ticket(val revision: Long,val pageId: Long,val observation: OcrObservation,val paint: ScanPaint,
-                              val animation: Boolean) {
+                              val paced: Boolean) {
         val frame get() = observation.probe
     }
     private data class Prepared(val translation: String, val sprites: List<ReadingPatch>?)
@@ -72,8 +71,6 @@ internal class ScanCoordinator(
     }
     private val frames = Channel<Exposure>(Channel.CONFLATED)
     private var offered = 0L // guarded by offer's monitor, including publication to the mailbox
-    private var previousDamage: BitSet? = null // actor only
-    private var damageNs = 0L
     private val ocr = Channel<Ticket>(Channel.CONFLATED)
     private val viewport = Channel<Unit>(Channel.CONFLATED)
     private val results = Channel<Result>(Channel.UNLIMITED)
@@ -132,10 +129,11 @@ internal class ScanCoordinator(
             for (wakeup in ocr) {
                 var ticket = ocr.tryReceive().getOrNull() ?: wakeup
                 val previous = lastStartNs
-                // Only repeated row damage pays this delay. A different edit or a scroll
-                // replaces the pending animation, even while the worker is in this wait.
-                while (ticket.animation && previous != null) {
-                    val remaining = ANIMATION_INTERVAL_NS - (nowNs()-previous)
+                // The first frame and a verified scroll start at once. Any other change waits until
+                // 350 ms after the previous start; a newer frame replaces it during the wait (latest
+                // wins) and a verified scroll interrupts it.
+                while (ticket.paced && previous != null) {
+                    val remaining = PACED_INTERVAL_NS - (nowNs()-previous)
                     if (remaining <= 0) break
                     @OptIn(ExperimentalCoroutinesApi::class)
                     val newer = select<Ticket?> {
@@ -144,7 +142,7 @@ internal class ScanCoordinator(
                     } ?: break
                     ticket = ocr.tryReceive().getOrNull() ?: newer
                 }
-                lastStartNs = nowNs()
+                if (ticket.paced) lastStartNs = nowNs()
                 val start = System.nanoTime()
                 val page = try { withContext(ticket.observation) { recognize(ticket.frame) } }
                 catch (e: CancellationException) { throw e }
@@ -266,27 +264,6 @@ internal class ScanCoordinator(
         unverified.clear()
     }
 
-    private fun repeatedDamage(motion: FrameMotion?): Boolean {
-        // A full-screen video may have no stationary landmarks. Page invalidation is
-        // independent of pacing: a new page hides stale sprites even during this wait.
-        if (motion==null || !motion.compatible || motion.verifiedScroll) {
-            previousDamage=null
-            return false
-        }
-        val frame=motion.to
-        val image=frame.frame.image
-        val row=Rectangle(0,0,image.width,1)
-        val damaged=BitSet(image.height)
-        for (y in 0 until image.height) {
-            row.y=y
-            if (!FrameMotion.sameRegion(motion.from.frame.image,image,row,0)) damaged.set(y)
-        }
-        val repeat=damaged==previousDamage && frame.timeNs-damageNs in 0L..ANIMATION_EVIDENCE_NS
-        previousDamage=damaged
-        damageNs=frame.timeNs
-        return repeat
-    }
-
     private suspend fun track(exposure: Exposure) {
         val frame=exposure.frame
         probes++
@@ -316,7 +293,7 @@ internal class ScanCoordinator(
         if (motion?.identical == true) {
             exactPair = motion.from to frame
             if (missedDisplay || wasProjected || registration?.changed == true) publish()
-            if (automatic() && frame.timeNs >= retryAt) schedule(exposure,motion,animation = false)
+            if (automatic() && frame.timeNs >= retryAt) schedule(exposure,motion,paced = true)
             return
         }
         revision++
@@ -353,8 +330,8 @@ internal class ScanCoordinator(
         if (!related) { scan = null; pageId++; retryMs = 1000L }
         publication = null
         haveCoverage = haveCoverage && motion?.fullyCovered == true
-        if (!haveCoverage && (old == null || automatic())) schedule(exposure,motion,repeatedDamage(motion))
-        else previousDamage=null
+        if (!haveCoverage && (old == null || automatic()))
+            schedule(exposure,motion,paced = old != null && motion?.verifiedScroll != true)
         arrange(force = lost.any { it in carriedTokens } || retryOccluded)
         publish()
     }
@@ -378,11 +355,11 @@ internal class ScanCoordinator(
         status(busy,page)
     }
 
-    private fun schedule(exposure: Exposure,motion: FrameMotion?,animation: Boolean) {
+    private fun schedule(exposure: Exposure,motion: FrameMotion?,paced: Boolean) {
         retryAt = Long.MAX_VALUE
         reportStatus(true,null)
         ocr.trySend(Ticket(revision,pageId,OcrObservation(exposure.number,exposure.frame,motion),
-            ScanPaint(ids.incrementAndGet(),exposure.frame.timeNs),animation))
+            ScanPaint(ids.incrementAndGet(),exposure.frame.timeNs),paced))
     }
 
     private suspend fun accept(result: Result) {
@@ -661,8 +638,7 @@ internal class ScanCoordinator(
         private val ids = AtomicLong()
         private const val INITIAL_LAYOUT_RETRY_MS = 250L
         private val TAIL_TIER = Any()
-        private const val ANIMATION_INTERVAL_NS = 350_000_000L
-        private const val ANIMATION_EVIDENCE_NS = 500_000_000L
+        private const val PACED_INTERVAL_NS = 350_000_000L
         private const val PREDICTION_NS = 150_000_000L
         private const val FULL_VERIFY_INTERVAL_NS = 45_000_000L
         // Popups outside the strip columns are noticed by this check until dirty regions replace it.
