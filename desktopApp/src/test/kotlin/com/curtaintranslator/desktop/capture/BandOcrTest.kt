@@ -180,6 +180,21 @@ class BandOcrTest {
         assertFalse(witness.accepts(f,result(w,other.copy(text="different"))))
     }
 
+    @Test fun witnessRejectsTheSameWordsAndBoxesRegroupedIntoOtherLines() {
+        val left=OcrWord(BoundingBox(6f,100f,14f,114f),"left")
+        val right=OcrWord(BoundingBox(60f,100f,80f,114f),"right")
+        fun block(vararg line: OcrWord) = OcrTextBlock(
+            BoundingBox(line.minOf { it.bounds.left },100f,line.maxOf { it.bounds.right },114f),
+            line.joinToString(" ") { it.text },1,14f,listOf(line.toList()))
+        val full=OcrScanResult(listOf(block(left,right)),3)
+        val split=OcrScanResult(listOf(block(left),block(right)),3)
+        assertNotEquals(full.blocks,split.blocks)
+        val witness=BandWitness.from(base,full)
+        assertTrue(witness.accepts(base,OcrScanResult(listOf(block(left,right)),5)))
+        assertFalse(witness.accepts(base,split),"One native row became two translation blocks")
+        assertFalse(witness.accepts(base,OcrScanResult(listOf(block(right,left)),3)),"Word order within the line changed")
+    }
+
     @Test fun partialCacheHitOnlyReadsTheMissingRunWithContext() = runTest {
         val frame=base.copy(image=image(-150))
         val previous=result(word(220))

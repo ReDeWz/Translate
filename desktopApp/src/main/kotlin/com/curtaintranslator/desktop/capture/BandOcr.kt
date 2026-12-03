@@ -46,14 +46,19 @@ internal fun Rectangle.sameWordArea(other: Rectangle): Boolean {
 /** A full-page reference certificate, not a second cache of OCR strings or screen images.
  * Crop OCR is context-sensitive. Motion alone cannot authorize an unknown native layout.
  * Compare the MULTISET of spellings, and require a distinct reference box for each word.
- * The certificate stores only coordinates and a digest, not a second copy of text. */
+ * The words must also share lines exactly as in the reference, in the same order: a regrouped
+ * row would become a different translation block. The certificate stores only coordinates,
+ * word indices and a digest, not a second copy of text. */
 internal class BandWitness private constructor(val lines: List<Rectangle>,private val reference: Signature) {
-    private class Signature(val spellings: ByteArray,val ends: IntArray,val boxes: FloatArray)
+    /** [rows] lists each line's words, in line order, as indices into the signature order. */
+    private class Signature(val spellings: ByteArray,val ends: IntArray,val boxes: FloatArray,val rows: List<IntArray>)
 
     fun accepts(frame: CapturedFrame,result: OcrScanResult): Boolean {
         val candidate=signature(result)
         if (!reference.spellings.contentEquals(candidate.spellings)) return false
+        if (reference.rows.size!=candidate.rows.size) return false
         val matched=BooleanArray(reference.boxes.size/4)
+        val pairedWith=IntArray(candidate.boxes.size/4)
         var first=0
         for (end in reference.ends) {
             for (i in first until end) {
@@ -82,10 +87,14 @@ internal class BandWitness private constructor(val lines: List<Rectangle>,privat
                 // Ambiguous near-collisions may cause an unnecessary full pass, never an unsafe hit.
                 if (best<0) return false
                 matched[best]=true
+                pairedWith[i]=best
             }
             first=end
         }
-        return true
+        // Words are paired one to one, so equal line counts plus every candidate line mapping
+        // onto a reference line, word for word and in order, means identical line membership.
+        val rows=reference.rows.mapTo(HashSet()) { it.asList() }
+        return candidate.rows.all { row -> row.map { pairedWith[it] } in rows }
     }
 
     companion object {
@@ -93,7 +102,8 @@ internal class BandWitness private constructor(val lines: List<Rectangle>,privat
             result.blocks.flatMap { it.lines }.mapNotNull { LineOcrCache.crop(frame,it) },signature(result))
 
         private fun signature(result: OcrScanResult): Signature {
-            val words=result.blocks.flatMap { it.lines.flatten() }
+            val lines=result.blocks.flatMap { it.lines }.filter { it.isNotEmpty() }
+            val words=lines.flatten()
             val groups=words.groupBy { it.text }.toSortedMap()
             val digest=MessageDigest.getInstance("SHA-256")
             val out=DataOutputStream(DigestOutputStream(OutputStream.nullOutputStream(),digest))
@@ -108,7 +118,13 @@ internal class BandWitness private constructor(val lines: List<Rectangle>,privat
                 }
                 ends[g]=i/4
             }
-            return Signature(digest.digest(),ends,boxes)
+            // Same order as the boxes: by spelling, then by top, ties in reading order.
+            val position=IntArray(words.size)
+            words.indices.sortedWith(compareBy({ words[it].text },{ words[it].bounds.top }))
+                .forEachIndexed { index,ordinal -> position[ordinal]=index }
+            var ordinal=0
+            val rows=lines.map { line -> IntArray(line.size) { position[ordinal++] } }
+            return Signature(digest.digest(),ends,boxes,rows)
         }
     }
 }
