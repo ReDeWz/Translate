@@ -144,7 +144,8 @@ internal fun rawColdStart(exe: File, frame: BufferedImage, protocol: Int, scale:
             protocol, scale, steps.entries.joinToString(" ") { (k, v) -> String.format(Locale.ROOT, "%s=%.1f", k, v) },
             stage("convertMs"), stage("scaleMs"), stage("recognizeMs"), words, hello["active"], lang["active"])
     } finally {
-        process.destroyForcibly()
+        // Wait for the exit, so the copied executable can be deleted afterwards.
+        process.destroyForcibly().waitFor(5, java.util.concurrent.TimeUnit.SECONDS)
     }
 }
 
@@ -196,7 +197,7 @@ internal fun coldStartReport(runs: Int): List<String> = buildList {
             add(rawColdStart(exe, image, protocol, scale) + " run=$run")
         }
         // The production path: a new engine, first frame, adaptive scale (no history -> width default).
-        for (run in 1..runs) WindowsOcrEngine(copy).use { engine ->
+        for (run in 1..runs) WindowsOcrEngine(exe).use { engine ->
             val start = System.nanoTime()
             val (result, timing) = runBlocking { engine.recognizeFrameMeasured(ocrFixtureFrame(image), "es") }
             val total = (System.nanoTime() - start) / 1_000_000.0
