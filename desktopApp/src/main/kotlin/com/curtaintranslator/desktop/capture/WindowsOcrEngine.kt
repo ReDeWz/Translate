@@ -40,23 +40,24 @@ internal data class OcrStageTimings(
     val transportProtocol: Int,
 )
 
-internal data class OcrScaleChoice(val scale: Double, val medianPx: Float?)
+internal data class OcrScaleChoice(val scale: Double, val p10Px: Float?)
 
 internal fun defaultOcrScale(width: Int) = if (width <= 1400) 2.0 else 1.5
 
-/** Heights belong to the last nonempty result, before logical/DPI scaling or layout grouping. */
+/** Heights belong to the last nonempty result, before logical/DPI scaling or layout grouping.
+ * The small-text end of the page decides, so large headings cannot hide small body text. */
 internal class OcrScaleHistory {
     private var monitor: String? = null
     private var language: String? = null
-    private var median: Float? = null
+    private var p10: Float? = null
 
-    fun clear() { median = null }
+    fun clear() { p10 = null }
 
     fun choose(monitorId: String, source: String, width: Int): OcrScaleChoice {
         if (monitor != monitorId || language != source) clear()
         monitor = monitorId
         language = source
-        val height = median
+        val height = p10
         return OcrScaleChoice(when {
             height == null -> defaultOcrScale(width)
             height >= 20f -> 1.0
@@ -68,7 +69,8 @@ internal class OcrScaleHistory {
     fun record(heights: List<Float>) {
         if (heights.isEmpty()) return
         val sorted = heights.sorted()
-        median = (sorted[(sorted.size - 1) / 2] + sorted[sorted.size / 2]) / 2f
+        // Nearest-rank 10th percentile of the raw line heights in capture pixels.
+        p10 = sorted[(sorted.size + 9) / 10 - 1]
     }
 }
 
@@ -254,7 +256,7 @@ class WindowsOcrEngine internal constructor(
             val reason = when {
                 protocol == 3 -> 2
                 fixedScale != null -> 3
-                choice.medianPx != null -> 1
+                choice.p10Px != null -> 1
                 else -> 0
             }
             var start = System.nanoTime()
@@ -271,7 +273,7 @@ class WindowsOcrEngine internal constructor(
                 root = SimpleJson.parseObject(send(layout.pipeHeader(scale.takeIf { it != default }), frameBuffer))
             }
             val reply = checkNotNull(root)
-            ReadingLog.event("event=ocr_scale scale=$scale reason=$reason medianPx=${choice.medianPx ?: -1f}")
+            ReadingLog.event("event=ocr_scale scale=$scale reason=$reason p10Px=${choice.p10Px ?: -1f}")
             // A helper-declared recognition error is not broken transport; do not retry/retire it.
             return runCatching {
                 fun ms(key: String) = (reply[key] as? Number)?.toDouble()

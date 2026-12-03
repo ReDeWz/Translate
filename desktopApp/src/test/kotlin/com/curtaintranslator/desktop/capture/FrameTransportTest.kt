@@ -67,13 +67,17 @@ class FrameTransportTest {
     }
 
     @Test
-    fun choosesScaleFromPreviousRawLineMedianForSameMonitorAndLanguage() {
+    fun choosesScaleFromPreviousRawLineTenthPercentileForSameMonitorAndLanguage() {
         val state = OcrScaleHistory()
         assertEquals(2.0, state.choose("a", "en", 1400).scale)
         assertEquals(1.5, state.choose("a", "en", 1401).scale)
         for ((heights, expected) in listOf(
             listOf(14f, 13f) to 2.0, listOf(14f) to 1.5, listOf(19.9f) to 1.5,
-            listOf(18f, 22f) to 1.0, listOf(28f, 10f, 20f) to 1.0,
+            listOf(18f, 22f) to 1.5, listOf(28f, 10f, 20f) to 2.0, listOf(20f, 24f, 30f) to 1.0,
+            // Small body text under large headings: the median (30 px) would wrongly pick 1.0.
+            List(9) { 30f } + 12f to 2.0, List(8) { 30f } + listOf(16f, 15f) to 1.5,
+            // Nearest rank: one stray small line in twenty does not force an upscale.
+            List(19) { 30f } + 10f to 1.0,
         )) {
             state.record(heights)
             assertEquals(expected, state.choose("a", "en", 900).scale)
@@ -158,7 +162,7 @@ class FrameTransportTest {
             logger.removeHandler(handler)
         }
         assertEquals(3, events.count { it.startsWith("event=ocr_stages ") })
-        assertEquals(3, events.count { it == "event=ocr_scale scale=2.0 reason=2 medianPx=-1.0" })
+        assertEquals(3, events.count { it == "event=ocr_scale scale=2.0 reason=2 p10Px=-1.0" })
         assertTrue(events.any { "receiveMs=1.25 convertMs=2.5 scaleMs=3.75 recognizeMs=1.0" in it })
         val (largeHeader, largePayload) = seen.remove()
         val (smallHeader, smallPayload) = seen.remove()
