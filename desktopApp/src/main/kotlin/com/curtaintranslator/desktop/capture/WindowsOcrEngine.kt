@@ -9,6 +9,7 @@ import com.sun.jna.Pointer
 import com.sun.jna.win32.StdCallLibrary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.awt.image.BufferedImage
 import java.io.BufferedReader
 import java.io.BufferedOutputStream
 import java.io.Closeable
@@ -38,26 +39,35 @@ internal data class OcrStageTimings(
     val scaleMs: Double,
     val recognizeMs: Double,
     val transportProtocol: Int,
+    /** Scale of the full-frame pass. */
+    val scale: Double = 0.0,
+    /** Small-text regions re-read at 2.0x after the full-frame pass, and that pass's wall time. */
+    val regions: Int = 0,
+    val regionMs: Double = 0.0,
 )
 
-internal data class OcrScaleChoice(val scale: Double, val p10Px: Float?)
+private class OcrExchange(val reply: Map<String, Any?>, val mapped: Boolean, val packNs: Long)
+
+internal data class OcrScaleChoice(val scale: Double, val readingPx: Float?)
 
 internal fun defaultOcrScale(width: Int) = if (width <= 1400) 2.0 else 1.5
 
 /** Heights belong to the last nonempty result, before logical/DPI scaling or layout grouping.
- * The small-text end of the page decides, so large headings cannot hide small body text. */
+ * Reading text decides: the lower quartile of line heights weighted by characters, over lines of at
+ * least [READING_MIN_CHARS] characters. Tiny labels (timestamps, counters, buttons) cannot upscale a
+ * whole page; they and any smaller reading lines are re-read at 2.0x by [OcrUpscaleRegions]. */
 internal class OcrScaleHistory {
     private var monitor: String? = null
     private var language: String? = null
-    private var p10: Float? = null
+    private var readingPx: Float? = null
 
-    fun clear() { p10 = null }
+    fun clear() { readingPx = null }
 
     fun choose(monitorId: String, source: String, width: Int): OcrScaleChoice {
         if (monitor != monitorId || language != source) clear()
         monitor = monitorId
         language = source
-        val height = p10
+        val height = readingPx
         return OcrScaleChoice(when {
             height == null -> defaultOcrScale(width)
             height >= 20f -> 1.0
@@ -66,13 +76,27 @@ internal class OcrScaleHistory {
         }, height)
     }
 
-    fun record(heights: List<Float>) {
-        if (heights.isEmpty()) return
-        val sorted = heights.sorted()
-        // Nearest-rank 10th percentile of the raw line heights in capture pixels.
-        p10 = sorted[(sorted.size + 9) / 10 - 1]
+    fun record(lines: List<OcrLineSample>) {
+        if (lines.isEmpty()) return
+        // A screen of short labels only still decides from what it has.
+        val reading = lines.filter { it.chars >= READING_MIN_CHARS }.ifEmpty { lines }.sortedBy { it.heightPx }
+        val weights = reading.map { it.chars.coerceAtLeast(1).toLong() }
+        // Nearest rank over characters: the line holding the ceil(q)-th character, in capture pixels.
+        val rank = (weights.sum() * READING_PERCENTILE + 99) / 100
+        var seen = 0L
+        readingPx = reading[weights.indexOfFirst { seen += it; seen >= rank }].heightPx
+    }
+
+    companion object {
+        const val READING_MIN_CHARS = 12
+        /** Lower quartile: at most a quarter of the reading text, plus the short labels, falls below the base
+         * scale's comfort height and is re-read at 2.0x by [OcrUpscaleRegions]. */
+        const val READING_PERCENTILE = 25
     }
 }
+
+/** One raw OCR line: its height in capture pixels and its number of characters. */
+internal data class OcrLineSample(val heightPx: Float, val chars: Int)
 
 /**
  * Persistent stdio bridge to the native `win-ocr-helper.exe` (Windows.Media.Ocr.OcrEngine).
@@ -294,44 +318,74 @@ class WindowsOcrEngine internal constructor(
         fun recognize(frame: CapturedFrame, source: String, forcePipe: Boolean, fixedScale: Double?):
             Result<Pair<OcrScanResult, OcrStageTimings>> {
             val image = frame.image
-            val layout = OcrFrameLayout(image.width, image.height)
             val choice = scales.choose(frame.monitor.id, source, image.width)
             val default = defaultOcrScale(image.width)
             val scale = if (protocol == 3) default else fixedScale ?: choice.scale
             val reason = when {
                 protocol == 3 -> 2
                 fixedScale != null -> 3
-                choice.p10Px != null -> 1
+                choice.readingPx != null -> 1
                 else -> 0
             }
-            var start = System.nanoTime()
-            val header = if (protocol == 4 && !forcePipe) mapping.pack(image, layout, frameBuffer, scale) else null
-            var packNs = System.nanoTime() - start
-            var root = header?.let { SimpleJson.parseObject(send(it)) }
-            val mapped = root != null && (root["mapUnavailable"] as? Number)?.toInt() != 1
-            if (!mapped) {
-                if (header != null) mapping.close()
-                start = System.nanoTime()
-                frameBuffer.packPipe(image, layout, legacyAlpha = protocol == 3)
-                packNs += System.nanoTime() - start
-                // A v3 binary gets exactly the old header. V4 also accepts a non-default pipe scale.
-                root = SimpleJson.parseObject(send(layout.pipeHeader(scale.takeIf { it != default }), frameBuffer))
-            }
-            val reply = checkNotNull(root)
-            ReadingLog.event("event=ocr_scale scale=$scale reason=$reason p10Px=${choice.p10Px ?: -1f}")
+            val base = exchange(image, scale, forcePipe)
+            val reply = base.reply
             // A helper-declared recognition error is not broken transport; do not retry/retire it.
+            val lines = try { parseRawLines(reply) } catch (e: IOException) {
+                ReadingLog.event("event=ocr_scale scale=$scale reason=$reason readingPx=${choice.readingPx ?: -1f} regions=0")
+                return Result.failure(e)
+            }
+            // Hybrid: small lines found at the base scale are re-read together at 2.0x. A fixed scale and
+            // the old helper (no scale parameter) keep the single pass.
+            val comfort = if (protocol == 4 && fixedScale == null) OcrUpscaleRegions.comfortPx(scale) else null
+            val tiles = comfort?.let { OcrUpscaleRegions.plan(lines, it, image.width, image.height) }.orEmpty()
+            var merged = lines
+            var extraMs = 0L
+            val regionStart = System.nanoTime()
+            if (tiles.isNotEmpty()) {
+                val upscaled = ArrayList<OcrRawLine>()
+                var complete = true
+                for (mosaic in OcrUpscaleRegions.mosaics(image, tiles)) {
+                    val read = exchange(mosaic.image, OcrUpscaleRegions.SCALE, forcePipe).reply
+                    val found = try { parseRawLines(read) } catch (_: IOException) { complete = false; break }
+                    upscaled += mosaic.mapBack(found)
+                    extraMs += (read["ms"] as? Number)?.toLong() ?: 0L
+                }
+                // A failed region read keeps the base words rather than dropping them.
+                if (complete) merged = OcrUpscaleRegions.merge(lines, tiles, upscaled)
+            }
+            val regionMs = if (tiles.isEmpty()) 0.0 else (System.nanoTime() - regionStart) / 1_000_000.0
+            ReadingLog.event("event=ocr_scale scale=$scale reason=$reason readingPx=${choice.readingPx ?: -1f} " +
+                "regions=${tiles.size} regionMs=${regionMs.toLong()}")
             return runCatching {
                 fun ms(key: String) = (reply[key] as? Number)?.toDouble()
                     ?: throw IOException("Windows OCR response is missing $key")
-                val lines = parseRawLines(reply)
-                val timing = OcrStageTimings(packNs / 1_000_000.0, ms("receiveMs"), ms("convertMs"),
-                    ms("scaleMs"), ms("recognizeMs"), if (mapped) 4 else 3)
-                val result = parseOcrResponse(reply, frame.captureToLogicalX, frame.captureToLogicalY, lines)
-                scales.record(lines.map { line ->
-                    line.words.maxOf { it.bounds.bottom } - line.words.minOf { it.bounds.top }
+                val timing = OcrStageTimings(base.packNs / 1_000_000.0, ms("receiveMs"), ms("convertMs"),
+                    ms("scaleMs"), ms("recognizeMs"), if (base.mapped) 4 else 3, scale, tiles.size, regionMs)
+                val result = OcrScanResult(OcrLayoutGrouper.groupLines(merged, frame.captureToLogicalX,
+                    frame.captureToLogicalY), ((reply["ms"] as? Number)?.toLong() ?: 0L) + extraMs)
+                scales.record(merged.map { line ->
+                    OcrLineSample(line.words.maxOf { it.bounds.bottom } - line.words.minOf { it.bounds.top },
+                        line.words.sumOf { it.text.length } + line.words.size - 1)
                 })
                 result to timing
             }
+        }
+
+        /** One image through shared memory, or the pipe when the mapping is unavailable (helper-side too). */
+        private fun exchange(image: BufferedImage, scale: Double, forcePipe: Boolean): OcrExchange {
+            val layout = OcrFrameLayout(image.width, image.height)
+            var start = System.nanoTime()
+            val header = if (protocol == 4 && !forcePipe) mapping.pack(image, layout, frameBuffer, scale) else null
+            var packNs = System.nanoTime() - start
+            val root = header?.let { SimpleJson.parseObject(send(it)) }
+            if (root != null && (root["mapUnavailable"] as? Number)?.toInt() != 1) return OcrExchange(root, true, packNs)
+            if (header != null) mapping.close()
+            start = System.nanoTime()
+            frameBuffer.packPipe(image, layout, legacyAlpha = protocol == 3)
+            packNs += System.nanoTime() - start
+            // A v3 binary gets exactly the old header. V4 also accepts a non-default pipe scale.
+            val pipeScale = scale.takeIf { it != defaultOcrScale(image.width) }
+            return OcrExchange(SimpleJson.parseObject(send(layout.pipeHeader(pipeScale), frameBuffer)), false, packNs)
         }
 
         fun send(command: String, body: OcrFrameBuffer? = null): String {

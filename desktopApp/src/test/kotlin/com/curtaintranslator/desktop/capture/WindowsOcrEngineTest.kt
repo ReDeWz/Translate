@@ -1,5 +1,6 @@
 package com.curtaintranslator.desktop.capture
 
+import com.curtaintranslator.shared.model.BoundingBox
 import com.sun.jna.Memory
 import com.sun.jna.Pointer
 import com.sun.jna.platform.win32.Kernel32
@@ -256,6 +257,45 @@ class WindowsOcrEngineTest {
         } finally {
             hung.destroyForcibly()
             fresh.destroyForcibly()
+        }
+    }
+
+    @Test
+    fun smallLinesAreReReadAt2xInOneStackedImageAndMappedBackExactly() = runBlocking {
+        val reading = """{"l":10,"t":10,"r":150,"b":35,"text":"lectura"},{"l":160,"t":10,"r":190,"b":35,"text":"larga"}"""
+        val tiny = """{"l":20,"t":60,"r":50,"b":68,"text":"l2:4S"}"""
+        val base = EMPTY_OCR_RESPONSE.replace("[]", """[{"words":[$reading]},{"words":[$tiny]}]""")
+        val buffers = java.util.concurrent.ConcurrentHashMap<String, ByteBuffer>()
+        val fake = FakeOcrProcess(protocol = 4) { input, output ->
+            assertEquals("LANG:es", input.command())
+            output.reply("""{"ok":true,"active":"es-ES"}""")
+            // First frame: the width default (2.0x) needs no second pass; it teaches a 25 px reading line.
+            assertEquals("2.0", input.command().split(':')[5])
+            output.reply(base)
+            // Second frame at 1.0x: the 8 px line is re-read in a 46x56 stack (16 px gutters, 8 px pad).
+            assertEquals("1.0", input.command().split(':')[5])
+            output.reply(base)
+            val fields = input.command().split(':')
+            assertEquals(listOf("FRAME4", (46 * 56 * 4).toString(), "46", "56", "184", "2.0"), fields.take(6))
+            // Frame pixel (20, 60) lands at (8, 24) in the stack.
+            val pixel = buffers.getValue(fields[6]).let { b -> (0..2).map { b.get(4 * (24 * 46 + 8) + it) } }
+            assertEquals(listOf<Byte>(0x56, 0x34, 0x12), pixel)
+            output.reply(EMPTY_OCR_RESPONSE.replace("[]",
+                """[{"words":[{"l":8,"t":24,"r":38,"b":32,"text":"12:45"},{"l":0,"t":44,"r":40,"b":52,"text":"pad"}]}]"""))
+        }
+        WindowsOcrEngine(null, 3000, { _, _ -> true }, { fake }, mappingFactory = { size ->
+            OcrMappedView("map$size", ByteBuffer.allocate(size).also { buffers["map$size"] = it }) {}
+        }).use { engine ->
+            val image = BufferedImage(200, 100, BufferedImage.TYPE_INT_RGB).apply { setRGB(20, 60, 0x123456) }
+            val frame = ocrFixtureFrame(image)
+            engine.recognizeFrame(frame, "es")
+            val (result, timing) = engine.recognizeFrameMeasured(frame, "es")
+            val words = result.blocks.flatMap { it.lines.flatten() }
+            assertEquals(listOf("lectura", "larga", "12:45"), words.map { it.text })
+            assertEquals(BoundingBox(20f, 60f, 50f, 68f), words.last().bounds)
+            assertEquals(1.0, timing.scale)
+            assertEquals(1, timing.regions)
+            assertEquals(14L, result.ocrLatencyMs) // Both passes.
         }
     }
 

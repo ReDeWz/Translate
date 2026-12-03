@@ -15,17 +15,20 @@ import kotlin.math.ceil
 
 private const val WARMUP_FRAMES = 5
 
-/** Positional arguments: [output-directory] [seed]. Windows OCR only; no provider or desktop capture. */
+/** Positional arguments: [output-directory] [seed] [fixed-scale]. A fixed scale (1.0, 1.5 or 2.0) replaces
+ * the adaptive choice, e.g. 1.5 reproduces the pre-v3 policy for a same-session reference. Windows OCR
+ * only; no provider or desktop capture. */
 fun main(args: Array<String>) {
-    require(args.size <= 2) { "benchReading [output-directory] [seed]" }
+    require(args.size <= 3) { "benchReading [output-directory] [seed] [fixed-scale]" }
     val root = File(System.getProperty("curtain.bench.root", "build/bench"))
     val output = args.firstOrNull()?.let(::File) ?: File(root, Instant.now().toString().replace(':', '-'))
     val seed = args.getOrNull(1)?.toLong() ?: BenchCorpus.DEFAULT_SEED
     check(Win32OverlayBridge.isWindows()) { "benchReading requires the Windows OCR helper" }
-    runBlocking { runBench(output, seed) }
+    val fixedScale = args.getOrNull(2)?.toDouble()
+    runBlocking { runBench(output, seed, fixedScale) }
 }
 
-private suspend fun runBench(output: File, seed: Long) {
+private suspend fun runBench(output: File, seed: Long, fixedScale: Double?) {
     val families = BenchCorpus.installedFamilies
     check(families.isNotEmpty()) { "No benchmark fonts installed" }
     check(output.isDirectory || output.mkdirs()) { "Cannot create benchmark output directory: $output" }
@@ -36,6 +39,7 @@ private suspend fun runBench(output: File, seed: Long) {
     val bySize = linkedMapOf<String, WordStats>()
     val stageStats = linkedMapOf<String, MutableList<Double>>()
     val stagesByDy = linkedMapOf<Int, MutableMap<String, MutableList<Double>>>()
+    val layouts = linkedMapOf<String, LayoutStats>()
     val activeLanguages = linkedMapOf<String, MutableSet<String>>()
     var availableLanguages = emptyList<String>()
     var frameCount = 0
@@ -44,7 +48,7 @@ private suspend fun runBench(output: File, seed: Long) {
         csv.appendLine("page,frame,seed,widthPx,heightPx,dpi,background,requestedLanguage,activeLanguage," +
             "scrollOffsetPx,dyPx,revealedTopPx,imageSha256,ocrMode,packMs,receiveMs,convertMs,scaleMs,recognizeMs,totalMs," +
             "expected,recognized,matched,recall,precision,meanBoxErrorPx,maxEdgeErrorPx,boxesWithin2Px,clippedExpected," +
-            "typographyDetected,familyAccuracy,styleAccuracy,meanSizeErrorPx,meanIou")
+            "typographyDetected,familyAccuracy,styleAccuracy,meanSizeErrorPx,meanIou,layout,baseScale,regions,regionMs")
         WindowsOcrEngine().use { engine ->
             val pages = BenchCorpus.pages.withIndex().groupBy { it.value.language }
             for ((language, cases) in pages) {
@@ -66,7 +70,7 @@ private suspend fun runBench(output: File, seed: Long) {
                             }
                         }
                         val start = System.nanoTime()
-                        val (result, timing) = engine.recognizeFrameMeasured(frame, language)
+                        val (result, timing) = engine.recognizeFrameMeasured(frame, language, fixedScale = fixedScale)
                         val elapsedMs = (System.nanoTime() - start) / 1_000_000.0
                         val active = engine.activeLanguage
                         activeLanguages.getOrPut(language) { linkedSetOf() }.add(active)
@@ -78,6 +82,8 @@ private suspend fun runBench(output: File, seed: Long) {
                             "recognize" to timing.recognizeMs,
                             "total" to elapsedMs,
                         )
+                        val layoutStats = layouts.getOrPut(page.layout.name.lowercase(Locale.ROOT)) { LayoutStats() }
+                        layoutStats.frame(elapsedMs, timing.scale, timing.regions)
                         val scrollStages = stagesByDy.getOrPut(dy) { linkedMapOf() }
                         for ((stage, duration) in times) {
                             stageStats.getOrPut(stage) { mutableListOf() }.add(duration)
@@ -98,13 +104,15 @@ private suspend fun runBench(output: File, seed: Long) {
                             total.words.record(matched, detected)
                             byFamily.getOrPut(word.family) { WordStats() }.record(matched, detected)
                             bySize.getOrPut(sizeBucket(word.pixelSize)) { WordStats() }.record(matched, detected)
+                            layoutStats.word(sizeBucket(word.pixelSize), matched, detected)
                             bgStats.record(matched, detected)
                             byFamilyAndBackground.getOrPut(word.family) { linkedMapOf() }
                                 .getOrPut(background) { WordStats() }.record(matched, detected)
                         }
                         val fields = listOf(pageIndex, stepIndex, pageSeed, page.width, page.height, page.dpi,
                             background, language, active, offset, dy, view.revealedTop, benchImageHash(view.image),
-                            result.mode) + times.values + local.csv()
+                            result.mode) + times.values + local.csv() +
+                            listOf(page.layout.name.lowercase(Locale.ROOT), timing.scale, timing.regions, timing.regionMs)
                         csv.appendLine(fields.joinToString(",", transform = ::csvField))
                         frameCount++
                     }
@@ -117,6 +125,7 @@ private suspend fun runBench(output: File, seed: Long) {
     val summary = linkedMapOf(
         "schema" to 1,
         "seed" to seed,
+        "fixedScale" to fixedScale,
         "pageCount" to BenchCorpus.pages.size,
         "frameCount" to frameCount,
         "warmupFramesPerLanguage" to WARMUP_FRAMES,
@@ -139,6 +148,7 @@ private suspend fun runBench(output: File, seed: Long) {
             backgrounds.toSortedMap().mapValues { it.value.summary() }
         },
         "bySizeBucketPx" to bySize.toSortedMap().mapValues { it.value.summary() },
+        "byLayout" to layouts.mapValues { it.value.summary() },
     )
     File(output, "summary.json").writeText(benchJson(summary) + "\n")
     check(total.words.matched > 0) { "OCR matched no corpus words; check the helper and installed language packs" }
@@ -146,6 +156,7 @@ private suspend fun runBench(output: File, seed: Long) {
 }
 
 private fun sizeBucket(px: Float) = when {
+    px < 11 -> "9-<11"
     px < 16 -> "11-<16"
     px < 24 -> "16-<24"
     px < 32 -> "24-<32"
@@ -165,6 +176,37 @@ private fun ratio(numerator: Int, denominator: Int) =
     if (denominator == 0) null else numerator.toDouble() / denominator
 
 private fun mean(sum: Double, count: Int) = if (count == 0) null else sum / count
+
+/** Per page layout: recall by size bucket, total time, base scale per frame, upscaled regions per frame. */
+private class LayoutStats {
+    private val words = WordStats()
+    private val bySize = linkedMapOf<String, WordStats>()
+    private val totals = mutableListOf<Double>()
+    private val scales = sortedMapOf<String, Int>()
+    private val regions = mutableListOf<Double>()
+
+    fun frame(totalMs: Double, scale: Double, regionCount: Int) {
+        totals += totalMs
+        scales.merge(scale.toString(), 1, Int::plus)
+        regions += regionCount.toDouble()
+    }
+
+    fun word(bucket: String, matched: Boolean, font: TypographyScore) {
+        words.record(matched, font)
+        bySize.getOrPut(bucket) { WordStats() }.record(matched, font)
+    }
+
+    fun summary() = linkedMapOf(
+        "frames" to totals.size,
+        "recall" to words.recall,
+        "bySizeBucketPx" to bySize.toSortedMap().mapValues { mapOf("expected" to it.value.expected,
+            "matched" to it.value.matched, "recall" to it.value.recall) },
+        "total" to stageSummary(mapOf("total" to totals)).getValue("total"),
+        "baseScaleFrames" to scales,
+        "upscaledRegionsPerFrame" to stageSummary(mapOf("regions" to regions)).getValue("regions") +
+            mapOf("mean" to regions.average().takeIf { regions.isNotEmpty() }, "max" to regions.maxOrNull()),
+    )
+}
 
 private class WordStats {
     var expected = 0

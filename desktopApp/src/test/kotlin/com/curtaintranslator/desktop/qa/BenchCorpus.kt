@@ -18,12 +18,17 @@ import kotlin.random.Random
 
 internal enum class BenchBackground { LIGHT, DARK, GRADIENT, NOISE, BLOCKS }
 
+/** PAGE: two columns of prose rows, 11-40 px. READING_UI: a feed of posts, 13-16 px reading text
+ * between tiny 9-10 px UI labels (author, timestamp, counters, buttons). */
+internal enum class BenchLayout { PAGE, READING_UI }
+
 internal data class BenchPage(
     val width: Int,
     val height: Int,
     val dpi: Float,
     val language: String,
     val background: BenchBackground,
+    val layout: BenchLayout = BenchLayout.PAGE,
 )
 
 internal data class BenchBox(val x: Int, val y: Int, val width: Int, val height: Int) {
@@ -105,6 +110,10 @@ internal object BenchCorpus {
                 }
             }
         }
+        // Appended, so every earlier page keeps its index and therefore its seed.
+        for (language in listOf("es", "en")) for (background in listOf(BenchBackground.LIGHT, BenchBackground.DARK)) {
+            add(BenchPage(2560, 1440, 1f, language, background, BenchLayout.READING_UI))
+        }
     }
 
     fun render(page: BenchPage, seed: Long, families: List<String> = installedFamilies): BenchDocument {
@@ -138,6 +147,10 @@ internal object BenchCorpus {
         rgb.copyInto(image.rgbData)
         val prose = if (page.language == "es") spanish else english
         val words = mutableListOf<BenchWord>()
+        if (page.layout == BenchLayout.READING_UI) {
+            drawReadingUi(page, image, paper, height, prose, random, families, words)
+            return BenchDocument(page, image, paper, words)
+        }
         val familyStart = random.nextInt(families.size)
         val sizeStart = random.nextInt(30)
         val styleStart = random.nextInt(styles.size)
@@ -191,6 +204,101 @@ internal object BenchCorpus {
         }
         return BenchDocument(page, image, paper, words)
     }
+
+    private fun drawReadingUi(page: BenchPage, image: BufferedImage, paper: BufferedImage, height: Int,
+                              prose: List<String>, random: Random, families: List<String>, words: MutableList<BenchWord>) {
+        val dark = page.background == BenchBackground.DARK
+        val labels = if (page.language == "es") spanishLabels else englishLabels
+        val authors = listOf("Lucía Pérez", "Andrés Gil", "Iris Moore", "Tom Hale", "Marta Ruiz", "Noah Kent")
+        val g = image.createGraphics()
+        try {
+            configureBenchText(g)
+            val frc = g.fontRenderContext
+            // Draws tokens left to right from x; returns the x after the run, or -1 if it does not fit.
+            fun run(tokens: List<String>, font: Font, x0: Int, baseline: Int, right: Int, ink: Int): Int {
+                var x = x0
+                val gap = maxOf(3, (font.size2D * 0.30f).roundToInt())
+                val boxes = tokens.map { text ->
+                    val layout = TextLayout(text, font, frc)
+                    val origin = x - minOf(0, layout.getPixelBounds(frc, 0f, baseline.toFloat()).x)
+                    val box = BenchBox(layout.getPixelBounds(frc, origin.toFloat(), baseline.toFloat()))
+                    if (box.right > right) return -1
+                    x = maxOf(box.right, origin + ceil(layout.advance).toInt()) + gap
+                    Triple(layout, origin, box)
+                }
+                g.color = Color(ink)
+                for ((i, entry) in boxes.withIndex()) {
+                    val (layout, origin, box) = entry
+                    layout.draw(g, origin.toFloat(), baseline.toFloat())
+                    words += BenchWord(words.size, tokens[i], box, font.getFamily(Locale.ROOT), font.style,
+                        font.size2D.roundToInt(), font.size2D, ink,
+                        paper.getRGB(box.x + box.width / 2, box.y + box.height / 2) and 0xffffff)
+                }
+                return x
+            }
+            val margin = 40
+            val columns = 3
+            val columnWidth = page.width / columns
+            var post = random.nextInt(families.size)
+            var token = random.nextInt(prose.size)
+            for (column in 0 until columns) {
+                val left = column * columnWidth + margin
+                val right = (column + 1) * columnWidth - margin
+                var top = margin + random.nextInt(24)
+                while (true) {
+                    val family = families[post % families.size]
+                    val readingPx = 13 + random.nextInt(4)
+                    val labelPx = 9 + random.nextInt(2)
+                    val reading = Font(family, Font.PLAIN, 12).deriveFont(readingPx.toFloat())
+                    val label = Font(family, Font.PLAIN, 12).deriveFont(labelPx.toFloat())
+                    val strong = Font(family, Font.BOLD, 12).deriveFont(labelPx.toFloat())
+                    val readingLine = ceil(reading.getLineMetrics("Ágj", frc).run { ascent + descent }).toInt() + 5
+                    val labelLine = ceil(label.getLineMetrics("Ágj", frc).run { ascent + descent }).toInt() + 4
+                    val bodyLines = 2 + random.nextInt(4)
+                    if (top + 2 * labelLine + bodyLines * readingLine + 20 >= height - margin) break
+                    val muted = if (dark) 0xa9b4c2 else 0x5f6b7a
+                    val ink = if (dark) darkInks[post % darkInks.size] else lightInks[post % lightInks.size]
+                    fun labelBaseline() = top + ceil(label.getLineMetrics("Ágj", frc).ascent).toInt()
+                    // Header: author and timestamp.
+                    var x = run(authors[post % authors.size].split(' '), strong, left, labelBaseline(), right, ink)
+                    val stamp = labels[random.nextInt(4)].split(' ')
+                    if (x > 0) run(stamp, label, x + 18, labelBaseline(), right, muted)
+                    top += labelLine + 3
+                    // Body: wrapped prose at the reading size.
+                    repeat(bodyLines) {
+                        val baseline = top + ceil(reading.getLineMetrics("Ágj", frc).ascent).toInt()
+                        var lineX = left
+                        while (true) {
+                            val next = run(listOf(prose[token]), reading, lineX, baseline, right, ink)
+                            if (next < 0) break
+                            lineX = next
+                            token = (token + 1) % prose.size
+                        }
+                        top += readingLine
+                    }
+                    // Footer: three actions and counters, widely spaced like a toolbar.
+                    top += 2
+                    x = left
+                    for (action in listOf(labels[4 + random.nextInt(3)], labels[7 + random.nextInt(3)],
+                        labels[10 + random.nextInt(2)])) {
+                        val counted = action.replace("#", (2 + random.nextInt(240)).toString())
+                        val end = run(counted.split(' '), label, x, labelBaseline(), right, muted)
+                        if (end < 0) break
+                        x = end + 22
+                    }
+                    top += labelLine + 18 + random.nextInt(14)
+                    post++
+                }
+            }
+        } finally {
+            g.dispose()
+        }
+    }
+
+    private val spanishLabels = listOf("hace 2 h", "hace 15 min", "12:45", "ayer", "Responder", "Compartir",
+        "Guardar", "# me gusta", "# respuestas", "# vistas", "Seguir", "Ver más")
+    private val englishLabels = listOf("2h ago", "15 min ago", "12:45", "yesterday", "Reply", "Share",
+        "Save", "# likes", "# replies", "# views", "Follow", "See more")
 
     private fun shade(rgb: Int, delta: Int): Int {
         fun channel(shift: Int) = (((rgb ushr shift and 255) + delta).coerceIn(0, 255)) shl shift

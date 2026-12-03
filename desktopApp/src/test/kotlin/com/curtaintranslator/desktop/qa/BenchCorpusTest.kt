@@ -27,6 +27,21 @@ class BenchCorpusTest {
     }
 
     @Test
+    fun readingUiPagesMixReadingTextWithTinyLabelsDeterministically() {
+        val ui = BenchPage(900, 360, 1f, "es", BenchBackground.DARK, BenchLayout.READING_UI)
+        val first = BenchCorpus.render(ui, seed = 7, families = fonts).viewport()
+        val again = BenchCorpus.render(ui, seed = 7, families = fonts).viewport()
+        assertEquals(first.words, again.words)
+        assertEquals(benchImageHash(first.image), benchImageHash(again.image))
+        val sizes = first.words.map { it.pixelSize }.toSet()
+        assertTrue(sizes.any { it in 9f..10f } && sizes.any { it in 13f..16f } && sizes.all { it in 9f..16f }, "$sizes")
+        assertTrue(first.words.all { it.ink != it.paper })
+        // The earlier pages keep their indices (and seeds); the family is appended for both languages.
+        assertEquals(BenchLayout.PAGE, BenchCorpus.pages.take(30).map { it.layout }.distinct().single())
+        assertEquals(setOf("es", "en"), BenchCorpus.pages.drop(30).map { it.language }.toSet())
+    }
+
+    @Test
     fun scrollRevealsExactlyTheRequestedDocumentRows() {
         val document = BenchCorpus.render(page, seed = 42, families = fonts)
         var old = document.viewport()

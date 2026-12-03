@@ -67,24 +67,43 @@ class FrameTransportTest {
     }
 
     @Test
-    fun choosesScaleFromPreviousRawLineTenthPercentileForSameMonitorAndLanguage() {
+    fun choosesScaleFromPreviousReadingLineLowerQuartileForSameMonitorAndLanguage() {
         val state = OcrScaleHistory()
         assertEquals(2.0, state.choose("a", "en", 1400).scale)
         assertEquals(1.5, state.choose("a", "en", 1401).scale)
         for ((heights, expected) in listOf(
             listOf(14f, 13f) to 2.0, listOf(14f) to 1.5, listOf(19.9f) to 1.5,
             listOf(18f, 22f) to 1.5, listOf(28f, 10f, 20f) to 2.0, listOf(20f, 24f, 30f) to 1.0,
-            // Small body text under large headings: the median (30 px) would wrongly pick 1.0.
-            List(9) { 30f } + 12f to 2.0, List(8) { 30f } + listOf(16f, 15f) to 1.5,
-            // Nearest rank: one stray small line in twenty does not force an upscale.
-            List(19) { 30f } + 10f to 1.0,
+            // A few small lines under large ones no longer upscale the page: they are re-read as regions.
+            List(9) { 30f } + 12f to 1.0, List(8) { 30f } + listOf(16f, 15f) to 1.0,
+            List(19) { 30f } + 10f to 1.0, List(6) { 13f } + List(4) { 30f } to 2.0,
         )) {
-            state.record(heights)
+            // Equal character counts: the character-weighted rank is the plain nearest rank.
+            state.record(heights.map { OcrLineSample(it, 40) })
             assertEquals(expected, state.choose("a", "en", 900).scale)
         }
         assertEquals(2.0, state.choose("b", "en", 900).scale)
-        state.record(listOf(22f))
+        state.record(listOf(OcrLineSample(22f, 40)))
         assertEquals(2.0, state.choose("b", "es", 900).scale)
+    }
+
+    @Test
+    fun readingTextWeightedByCharactersChoosesTheScaleAndShortLabelsDoNot() {
+        val state = OcrScaleHistory()
+        fun lines(count: Int, height: Float, chars: Int) = List(count) { OcrLineSample(height, chars) }
+        for ((sample, expected) in listOf(
+            // Live page: 13-16 px reading text and 9 px timestamps, counters and buttons.
+            lines(30, 15f, 60) + lines(12, 9f, 6) to 1.5,
+            lines(30, 22f, 70) + lines(20, 10f, 11) to 1.0,
+            // Body text decides by its characters, not by how many short large lines (navigation) there are.
+            lines(10, 24f, 14) + lines(4, 13f, 90) to 2.0,
+            // A screen of labels only still decides from what it has.
+            lines(5, 10f, 5) to 2.0,
+            lines(5, 21f, 5) to 1.0,
+        )) {
+            state.record(sample)
+            assertEquals(expected, state.choose("a", "es", 2560).scale, "$sample")
+        }
     }
 
     @Test
@@ -162,7 +181,7 @@ class FrameTransportTest {
             logger.removeHandler(handler)
         }
         assertEquals(3, events.count { it.startsWith("event=ocr_stages ") })
-        assertEquals(3, events.count { it == "event=ocr_scale scale=2.0 reason=2 p10Px=-1.0" })
+        assertEquals(3, events.count { it == "event=ocr_scale scale=2.0 reason=2 readingPx=-1.0 regions=0 regionMs=0" })
         assertTrue(events.any { "receiveMs=1.25 convertMs=2.5 scaleMs=3.75 recognizeMs=1.0" in it })
         val (largeHeader, largePayload) = seen.remove()
         val (smallHeader, smallPayload) = seen.remove()
