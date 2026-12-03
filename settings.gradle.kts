@@ -31,8 +31,14 @@ val androidSdkDir: java.io.File? = run {
     (props.getProperty("sdk.dir") ?: System.getenv("ANDROID_HOME") ?: System.getenv("ANDROID_SDK_ROOT"))
         ?.let { java.io.File(it) }
 }
-val androidEnabled: Boolean = providers.gradleProperty("curtain.android").orNull?.toBoolean()
-    ?: (androidSdkDir?.isDirectory == true)
+val androidOverride: Boolean? = providers.gradleProperty("curtain.android").orNull?.let { value ->
+    when (value) {
+        "true" -> true
+        "false" -> false
+        else -> throw GradleException("Invalid -Pcurtain.android=\"$value\": use true or false.")
+    }
+}
+val androidEnabled: Boolean = androidOverride ?: (androidSdkDir?.isDirectory == true)
 if (!androidEnabled) {
     logger.warn("Android SDK not found (or curtain.android=false): configuring the desktop app and shared JVM target only.")
 }
