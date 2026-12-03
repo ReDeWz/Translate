@@ -7,6 +7,11 @@ import com.curtaintranslator.desktop.translation.TranslationEngineType.*
 import com.curtaintranslator.shared.model.BoundingBox
 import com.curtaintranslator.shared.model.CurtainDirection.*
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.*
@@ -90,8 +95,9 @@ class FullScreenDemandTest {
         val next = launch { second.collect {} }
         free.complete(Unit)
         runCurrent()
-        assertEquals(newViewport, calls[1].take(2))
-        assertEquals(40, calls[1].size)
+        // The viewport request carries visible keys only; tail follows ten keys at a time.
+        assertEquals(newViewport, calls[1])
+        assertTrue(calls.drop(2).all { it.size <= 10 }, "${calls.drop(2).map { it.size }}")
         assertEquals(visible + newViewport + tail.dropLast(1), calls.flatten())
         next.join()
     }
@@ -122,6 +128,63 @@ class FullScreenDemandTest {
         val painted = updates.flatMap { u -> u.scene.patches.flatMap { it.lines } }
         assertTrue("T:visible" in painted, "Viewport translation must be painted: $painted")
         assertTrue(painted.none { it == "T:near" || it == "T:far" }, "Tail must never be painted: $painted")
+    }
+
+    @Test fun viewportNeverWaitsBehindTailWorkAndCancelledTailIsNeverCached() = runTest {
+        for ((engine, lanes) in listOf(FAST_WEB to 3, DEEPL_API to 1)) {
+            class Call(val start: Long, val keys: List<String>) {
+                var cancelled = false
+                var end = Long.MAX_VALUE
+            }
+            val queue = TranslationQueue(backgroundScope, nowMs = { testScheduler.currentTime })
+            val calls = mutableListOf<Call>()
+            val r = route.copy(engine = engine)
+            // A provider that finishes its HTTP exchange even when cancelled, so a cancelled request has
+            // a reply in hand: the queue must still drop it.
+            val p = provider { keys ->
+                val call = Call(testScheduler.currentTime, keys).also { calls += it }
+                withContext(NonCancellable) { delay(600) }
+                call.end = testScheduler.currentTime
+                call.cancelled = !currentCoroutineContext().isActive
+                keys.associateWith { "${calls.indexOf(call)}|$it" }
+            }
+            val tail = List(100) { "tail paragraph $it" }
+            // Every lane but one is busy with visible text; the last one carries tail work.
+            val visible = List(25 * (lanes - 1)) { "visible line $it" }
+            val first = queue.replaceViewport(null, r, p, visible, backgroundScope, 1, tail)
+            backgroundScope.launch { first.collect {} }
+            advanceTimeBy(26); runCurrent()
+            assertEquals(lanes, calls.size, "$engine")
+            val tailCall = calls.last()
+            assertTrue(tailCall.keys.all { it in tail } && tailCall.keys.size <= 10, "$engine ${tailCall.keys}")
+
+            advanceTimeBy(74); runCurrent()
+            val arrival = testScheduler.currentTime
+            val newViewport = listOf("new visible line a", "new visible line b")
+            val delivered = linkedMapOf<String, String>()
+            val second = queue.replaceViewport(first, r, p, newViewport, backgroundScope, 1, tail)
+            backgroundScope.launch { second.collect { delivered += it } }
+            advanceTimeBy(30); runCurrent()
+            val viewportCall = calls.single { "new visible line a" in it.keys }
+            assertTrue(viewportCall.start - arrival in 25L..30L,
+                "$engine viewport started ${viewportCall.start - arrival} ms after arriving")
+            assertEquals(newViewport, viewportCall.keys)
+
+            // Provider work runs in the background scope: advance past every remaining request.
+            advanceTimeBy(30_000); runCurrent()
+            assertTrue(tailCall.cancelled, "$engine: the in-flight tail request frees its lane")
+            val cancelled = calls.indices.filter { calls[it].cancelled }.toSet()
+            assertEquals(setOf(calls.indexOf(tailCall)), cancelled)
+            for (key in tail + newViewport) {
+                val value = assertNotNull(delivered[key], "$engine $key")
+                assertTrue(value.substringBefore('|').toInt() !in cancelled, "$engine cached a cancelled reply: $value")
+            }
+            // Tail work: at most ten keys per request and one request at a time.
+            val tailCalls = calls.filter { call -> call.keys.all { it in tail } && !call.cancelled }
+            assertTrue(tailCalls.all { it.keys.size <= 10 }, "$engine ${tailCalls.map { it.keys.size }}")
+            for (a in tailCalls) for (b in tailCalls) if (a !== b)
+                assertTrue(a.end <= b.start || b.end <= a.start, "$engine overlapping tail requests")
+        }
     }
 
     @Test fun queuedTailCannotTakeTheSlotWhileAnotherViewportCoalesces() = runTest {

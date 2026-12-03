@@ -199,8 +199,9 @@ class WaveThreeRegressionTest {
         }
         assertTrue(calls.isEmpty())
         advanceTimeBy(1); runCurrent()
-        // "antes" left the viewport but is still on the page: it stays as tail, after the viewport keys.
-        assertEquals(listOf(25L to listOf("comun","despues","antes")),calls)
+        // "antes" left the viewport but is still on the page: it stays as tail, after the viewport keys,
+        // in its own request (a viewport request never carries tail keys).
+        assertEquals(listOf(25L to listOf("comun","despues"),25L to listOf("antes")),calls)
         advanceTimeBy(5_000); runCurrent()
         assertTrue(calls.none { "fuera" in it.second },"Off-screen key must be dropped: $calls")
     }

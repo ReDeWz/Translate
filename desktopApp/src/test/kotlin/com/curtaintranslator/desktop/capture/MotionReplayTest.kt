@@ -447,18 +447,18 @@ class MotionReplayTest {
             view = { curtain },show = { displays += it })
         coordinator.offer(s.probe()); runCurrent()
         advanceTranslationWindow()
-        // One mixed batch: viewport keys first, then row 470, which is on screen below the lookahead.
-        assertEquals(listOf(listOf("row 185","row 100","row 225","row 470")),calls)
+        // Viewport keys first, then row 470 (on screen below the lookahead) in its own tail request.
+        assertEquals(listOf(listOf("row 185","row 100","row 225"),listOf("row 470")),calls)
         assertTrue(displays.last().scene.patches.any { it.box.y == 225 })
         assertTrue(displays.last().scene.patches.none { it.box.y == 470 },"Tail must not be painted")
         curtain = curtain.copy(y=240f)
         coordinator.viewportChanged(); runCurrent()
         advanceTranslationWindow() // Give an unexpected miss time to dispatch, too.
-        assertEquals(1,calls.size)
+        assertEquals(2,calls.size)
         curtain = curtain.copy(y=480f)
         coordinator.viewportChanged(); runCurrent()
         advanceTranslationWindow()
-        assertEquals(1,calls.size,"Row 470 was prefetched as tail: a cache hit, not a new request")
+        assertEquals(2,calls.size,"Row 470 was prefetched as tail: a cache hit, not a new request")
         assertTrue(displays.last().scene.patches.any { it.box.y == 470 })
         assertEquals(1,scans)
     }
