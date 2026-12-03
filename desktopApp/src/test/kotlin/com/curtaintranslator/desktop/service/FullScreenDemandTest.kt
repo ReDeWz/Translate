@@ -1,6 +1,8 @@
 package com.curtaintranslator.desktop.service
 
 import com.curtaintranslator.desktop.capture.OcrTextBlock
+import com.curtaintranslator.desktop.capture.Probe
+import com.curtaintranslator.desktop.capture.ScriptedScreen
 import com.curtaintranslator.desktop.translation.TranslationEngineType.*
 import com.curtaintranslator.shared.model.BoundingBox
 import com.curtaintranslator.shared.model.CurtainDirection.*
@@ -92,6 +94,34 @@ class FullScreenDemandTest {
         assertEquals(40, calls[1].size)
         assertEquals(visible + newViewport + tail.dropLast(1), calls.flatten())
         next.join()
+    }
+
+    @Test fun coordinatorRequestsTailAfterViewportButPaintsOnlyViewportBlocks() = runTest {
+        val s = ScriptedScreen
+        val calls = mutableListOf<List<String>>()
+        val prepared = mutableListOf<String>()
+        val updates = mutableListOf<DisplayUpdate>()
+        // Clip [0, 100] plus 60 px lookahead: "visible" is viewport, "near" and "far" are tail.
+        val view = ReadingView(100f, 500f, ABOVE_TRANSLATED, 80f)
+        val coordinator = ScanCoordinator(backgroundScope, route, TranslationQueue(backgroundScope,
+            nowMs = { testScheduler.currentTime }),
+            provider { keys -> calls += keys; keys.associateWith { "T:$it" } },
+            recognize = {
+                val words = listOf(Candidate(s.block(420, "far")), Candidate(s.block(50, "visible")),
+                    Candidate(s.block(300, "near")))
+                Recognition(words, words.size, 1)
+            },
+            prepare = { _, c, value -> prepared += c.block.text; listOf(s.patch(c.block.bounds.top.toInt(), value)) },
+            view = { view }, automatic = { false }, show = { updates += it },
+            nowNs = { testScheduler.currentTime * 1_000_000L })
+        coordinator.offer(Probe(s.probe().frame, 0L)); runCurrent()
+        advanceTimeBy(10_000); runCurrent()
+
+        assertEquals(listOf("visible", "near", "far"), calls.flatten())
+        assertEquals(listOf("visible"), prepared)
+        val painted = updates.flatMap { u -> u.scene.patches.flatMap { it.lines } }
+        assertTrue("T:visible" in painted, "Viewport translation must be painted: $painted")
+        assertTrue(painted.none { it == "T:near" || it == "T:far" }, "Tail must never be painted: $painted")
     }
 
     @Test fun queuedTailCannotTakeTheSlotWhileAnotherViewportCoalesces() = runTest {

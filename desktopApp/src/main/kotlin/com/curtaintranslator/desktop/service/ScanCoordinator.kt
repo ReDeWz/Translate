@@ -540,19 +540,25 @@ internal class ScanCoordinator(
         val currentView = view()
         readingView = currentView
         val pending = candidates.filterNot { it.token in finished || it.token in occluded }.associateBy { it.block }
-        val wanted = currentView.prioritize(pending.keys.toList()).map { pending.getValue(it) }
-        val plan = wanted.map { it.token }
+        val demandTiers = currentView.fullScreenDemand(pending.keys.toList(),route.engine)
+        val wanted = demandTiers.viewport.map { pending.getValue(it) }
+        val tail = demandTiers.tail.map { pending.getValue(it) }
+        // Both tiers rank the subscription, so a priority change in either replaces it.
+        val plan = wanted.map { it.token } + if (tail.isEmpty()) emptyList() else listOf(TAIL_TIER) + tail.map { it.token }
         if (!force && plan == layoutPlan) return
         layoutPlan = plan
         val gen = ++generation
         val known = wanted.mapNotNull { c -> (c.local ?: translations[c.token])?.let { c to it } }
         val remote = wanted.filter { it.local == null && it.token !in translations }
-        val demand = queue.replaceViewport(viewportDemand,route,provider,remote.map { it.block.text },scope)
+        val speculative = tail.filter { it.local == null && it.token !in translations }.map { it.block.text }
+        val demand = queue.replaceViewport(viewportDemand,route,provider,remote.map { it.block.text },scope,
+            pageId,speculative)
         viewportDemand = demand
         layout?.cancel()
         layoutRetry?.cancel()
         if (!retry) layoutRetryMs = INITIAL_LAYOUT_RETRY_MS
-        if (wanted.isEmpty()) return
+        // Tail-only demand is still collected; overlays are built only for viewport blocks.
+        if (wanted.isEmpty() && speculative.isEmpty()) return
         val origin = scan
         val page = inventory
         val family = pageFamily
@@ -654,6 +660,7 @@ internal class ScanCoordinator(
     companion object {
         private val ids = AtomicLong()
         private const val INITIAL_LAYOUT_RETRY_MS = 250L
+        private val TAIL_TIER = Any()
         private const val ANIMATION_INTERVAL_NS = 350_000_000L
         private const val ANIMATION_EVIDENCE_NS = 500_000_000L
         private const val PREDICTION_NS = 150_000_000L

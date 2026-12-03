@@ -180,15 +180,16 @@ class WaveThreeRegressionTest {
         assertTrue(intervals.isNotEmpty() && intervals.all { it in 60L..100L },"poll intervals: $intervals")
     }
 
-    @Test fun replacingViewportDemandKeepsCommonDeadlineButDropsObsoleteKeys() = runTest {
-        val calls = mutableListOf<Pair<Long,Set<String>>>()
+    @Test fun replacingViewportDemandKeepsCommonDeadlineAndOnScreenTailKeys() = runTest {
+        val calls = mutableListOf<Pair<Long,List<String>>>()
         var view = all.copy(y=180f,direction=BAND_ONLY,band=110f)
         val queue = TranslationQueue(backgroundScope,nowMs={ testScheduler.currentTime },coalescingWindowMs=25)
         val r = ScanCoordinator(backgroundScope,route,queue,provider { keys ->
-            calls += testScheduler.currentTime to keys.toSet()
+            calls += testScheduler.currentTime to keys
             keys.associateWith { "ok" }
         },recognize = { Recognition(listOf(Candidate(s.block(220,"comun")),Candidate(s.block(100,"antes")),
-            Candidate(s.block(340,"despues"))),3,1) },prepare = { _,_,_ -> emptyList() },
+            // A block tracked past the bottom edge (screen height 500) is not on screen at all.
+            Candidate(s.block(340,"despues")),Candidate(s.block(520,"fuera"))),4,1) },prepare = { _,_,_ -> emptyList() },
             view = { view },show = {},nowNs = { ns() })
         r.offer(Probe(s.probe().frame,ns())); runCurrent()
         repeat(3) { i ->
@@ -198,6 +199,9 @@ class WaveThreeRegressionTest {
         }
         assertTrue(calls.isEmpty())
         advanceTimeBy(1); runCurrent()
-        assertEquals(listOf(25L to setOf("comun","despues")),calls)
+        // "antes" left the viewport but is still on the page: it stays as tail, after the viewport keys.
+        assertEquals(listOf(25L to listOf("comun","despues","antes")),calls)
+        advanceTimeBy(5_000); runCurrent()
+        assertTrue(calls.none { "fuera" in it.second },"Off-screen key must be dropped: $calls")
     }
 }
