@@ -7,6 +7,7 @@ import java.awt.Rectangle
 import java.awt.image.BufferedImage
 import kotlin.random.Random
 import kotlin.test.*
+import org.junit.Assume.assumeFalse
 
 class ReadingPatchTest {
     @Test fun inlineLinkStaysBlueBetweenTwoWhitePhrasesAndLowContrastGraySurvives() {
@@ -105,7 +106,7 @@ class ReadingPatchTest {
     }
 
     @Test fun partialScanKeepsOnlyIdenticalPatchesOfTheSameLanguage() {
-        if (java.awt.GraphicsEnvironment.isHeadless()) return
+        assumeFalse("needs a desktop session", java.awt.GraphicsEnvironment.isHeadless())
         val monitor = MonitorEnumerator.listMonitors().first()
         fun probe(img: BufferedImage) = Probe(CapturedFrame(img, monitor, 1f, 1f), System.nanoTime())
         val image = BufferedImage(150, 100, BufferedImage.TYPE_INT_RGB)
@@ -196,7 +197,7 @@ class ReadingPatchTest {
     }
 
     @Test fun movingPatchIsClippedAtTheCurtainAndStalePixelsAreCleared() {
-        if (java.awt.GraphicsEnvironment.isHeadless()) return
+        assumeFalse("needs a desktop session", java.awt.GraphicsEnvironment.isHeadless())
         javax.swing.SwingUtilities.invokeAndWait {
             val monitor = MonitorEnumerator.listMonitors().first()
             val win = DesktopCurtainCanvasWindow(monitor)

@@ -13,6 +13,7 @@ import javax.imageio.ImageIO
 import kotlin.math.ceil
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import org.junit.Assume.assumeTrue
 
 class OcrBenchmarkPercentileTest {
     @Test
@@ -27,7 +28,7 @@ class OcrBenchmarkPercentileTest {
 class OcrBenchmark {
     @Test
     fun reportSynthetic1440pStagePercentiles() = runBlocking {
-        if (System.getenv("CURTAIN_OCR_BENCH") != "1" || !Win32OverlayBridge.isWindows()) return@runBlocking
+        assumeTrue("opt in with CURTAIN_OCR_BENCH=1 on Windows", System.getenv("CURTAIN_OCR_BENCH") == "1" && Win32OverlayBridge.isWindows())
         val image = BufferedImage(2560, 1440, BufferedImage.TYPE_INT_RGB)
         val g = image.createGraphics()
         try {

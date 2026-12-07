@@ -5,6 +5,7 @@ import kotlinx.coroutines.test.runTest
 import java.awt.GraphicsEnvironment
 import java.awt.image.BufferedImage
 import kotlin.test.*
+import org.junit.Assume.assumeFalse
 
 class IncrementalOcrTest {
     @Test fun fullPassReasonCodesAndConflatedFrameAge() = runTest {
@@ -55,7 +56,7 @@ class IncrementalOcrTest {
         return OcrTextBlock(r,text,1,10f,listOf(listOf(OcrWord(r,text))))
     }
     @Test fun exactReuseForcesFullScanForSinglePixelEditDeletionLanguageAndManualRefresh() = runTest {
-        if (GraphicsEnvironment.isHeadless()) return@runTest
+        assumeFalse("needs a desktop session", GraphicsEnvironment.isHeadless())
         val base = CapturedFrame(screen(),MonitorEnumerator.listMonitors().first(),0.8f,0.8f)
         val edited = base.copy(image = screen().apply { setRGB(20,300,0xffffff) })
         val stable = block(30f,"title")

@@ -9,6 +9,7 @@ import java.awt.image.BufferedImage
 import kotlin.math.abs
 import kotlin.test.Test
 import kotlin.test.assertTrue
+import org.junit.Assume.assumeTrue
 
 /** Runs against the installed language pack; never captures a monitor or contacts a provider. */
 class BandOcrValidation {
@@ -86,7 +87,7 @@ class BandOcrValidation {
     }
 
     @Test fun compareNativeBandToFull() = runBlocking {
-        if (System.getenv("CURTAIN_OCR_BENCH")!="1") return@runBlocking
+        assumeTrue("opt in with CURTAIN_OCR_BENCH=1", System.getenv("CURTAIN_OCR_BENCH") == "1")
         WindowsOcrEngine().use { engine ->
             var cases=0; var unsafe=0; var warmBands=0
             val fullTimes=mutableListOf<Long>()
