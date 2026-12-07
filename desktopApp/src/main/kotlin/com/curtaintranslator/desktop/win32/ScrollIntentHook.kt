@@ -89,8 +89,8 @@ internal class ScrollIntentHook(
         if (!closed && (newLoop != null || Platform.isWindows())) {
             try {
                 loop = (newLoop?.invoke(created) ?: Loop(created)).also { it.thread.start() }
-            } catch (_: RuntimeException) {
-                unavailable()
+            } catch (e: RuntimeException) {
+                unavailable(e)
             }
         }
         signal = created
@@ -110,8 +110,10 @@ internal class ScrollIntentHook(
         stop()
     }
 
-    private fun unavailable() {
+    /** Logged once per hook: the camera falls back to its idle cadence without intents. */
+    private fun unavailable(e: Throwable) {
         if (failureLogged.compareAndSet(false, true)) {
+            ReadingLog.error("scroll_hook", e)
             ReadingLog.event("event=scroll_hook available=false")
         }
     }
@@ -135,10 +137,10 @@ internal class ScrollIntentHook(
                     threadId = kernel.GetCurrentThreadId()
                 }
                 pump(user, kernel, msg)
-            } catch (_: RuntimeException) {
-                unavailable()
-            } catch (_: LinkageError) {
-                unavailable()
+            } catch (e: RuntimeException) {
+                unavailable(e)
+            } catch (e: LinkageError) {
+                unavailable(e)
             } finally {
                 synchronized(lifecycle) {
                     signal.installed = false
@@ -162,10 +164,14 @@ internal class ScrollIntentHook(
                 }
                 user.CallNextHookEx(null, code, wParam, lParam)
             }
-            val mouseHook = user.SetWindowsHookEx(WinUser.WH_MOUSE_LL, mouse, module, 0)
+            val mouseHook = Win32Errors.call("SetWindowsHookEx", { it?.pointer == null }) {
+                user.SetWindowsHookEx(WinUser.WH_MOUSE_LL, mouse, module, 0)
+            }
             try {
                 check(mouseHook?.pointer != null)
-                val keyHook = user.SetWindowsHookEx(WinUser.WH_KEYBOARD_LL, keyboard, module, 0)
+                val keyHook = Win32Errors.call("SetWindowsHookEx", { it?.pointer == null }) {
+                    user.SetWindowsHookEx(WinUser.WH_KEYBOARD_LL, keyboard, module, 0)
+                }
                 try {
                     check(keyHook?.pointer != null)
                     synchronized(lifecycle) {
@@ -174,12 +180,16 @@ internal class ScrollIntentHook(
                         signal.installed = true
                     }
                     // A thread timer (no window) posts WM_TIMER to this queue once per second.
-                    val timer = Timers.INSTANCE.SetTimer(null, BaseTSD.ULONG_PTR(0), LIVENESS_CHECK_MS, null)
+                    // Without it no dead hook is ever detected; the intents themselves still work.
+                    val timer = Win32Errors.call("SetTimer", { it.toLong() == 0L }) {
+                        Timers.INSTANCE.SetTimer(null, BaseTSD.ULONG_PTR(0), LIVENESS_CHECK_MS, null)
+                    }
+                    if (timer.toLong() == 0L) ReadingLog.event("event=scroll_hook liveness=false")
                     val input = WinUser.LASTINPUTINFO()
                     try {
                         // The thread owns no windows; GetMessage itself dispatches the sent hook callbacks.
                         while (true) {
-                            val result = user.GetMessage(msg, null, 0, 0)
+                            val result = Win32Errors.call("GetMessage", { it < 0 }) { user.GetMessage(msg, null, 0, 0) }
                             if (result == 0) break
                             check(result > 0)
                             if (msg.message == WM_TIMER && user.GetLastInputInfo(input)) liveness.check(input.dwTime)

@@ -172,9 +172,10 @@ internal object StripGrabber {
 
         fun blit(frame: CapturedFrame, column: StripColumn, lane: Int, operation: Int) {
             starts[lane] = System.nanoTime()
-            check(gdi.BitBlt(destination, lane * laneWidth, 0, column.width, height, screen,
-                column.physicalX(frame), bounds.y, operation)) {
-                "Strip BitBlt failed (Win32 ${Native.getLastError()})"
+            if (!gdi.BitBlt(destination, lane * laneWidth, 0, column.width, height, screen,
+                    column.physicalX(frame), bounds.y, operation)) {
+                // The thrown message is never logged; the code goes to the Win32 error log.
+                throw IllegalStateException("Strip BitBlt failed (Win32 ${Win32Errors.failed("BitBlt")})")
             }
         }
 

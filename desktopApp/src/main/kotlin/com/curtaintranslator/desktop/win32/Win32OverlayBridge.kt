@@ -49,10 +49,9 @@ object Win32OverlayBridge {
 
     fun getHwnd(window: Window): HWND? {
         if (!isWindows() || !window.isDisplayable) return null
-        return runCatching {
-            val ptr = Native.getComponentPointer(window) ?: return null
-            HWND(ptr)
-        }.getOrNull()
+        return guarded("overlay_hwnd", null) {
+            Native.getComponentPointer(window)?.let(::HWND)
+        }
     }
 
     // EDT-owned. Delayed Swing restyling must not silently hide a window during a snip.
@@ -63,7 +62,39 @@ object Win32OverlayBridge {
     fun setSnipVisible(window: Window, visible: Boolean): Boolean {
         val hwnd = getHwnd(window) ?: return false
         if (visible) snipWindows[window] = true else snipWindows.remove(window)
-        return runCatching { User32Ext.INSTANCE.SetWindowDisplayAffinity(hwnd, affinity(window)) }.getOrDefault(false)
+        return guarded("overlay_affinity", false) { setAffinity(hwnd, window) }
+    }
+
+    // Every failure below logs its GetLastError (rate-limited); the Boolean results keep their
+    // meaning, so callers that ignore them still leave a trace.
+    private fun setAffinity(hwnd: HWND, window: Window): Boolean =
+        Win32Errors.call("SetWindowDisplayAffinity", { !it }) {
+            User32Ext.INSTANCE.SetWindowDisplayAffinity(hwnd, affinity(window))
+        }
+
+    private fun setExtendedStyle(hwnd: HWND, style: (Int) -> Int) {
+        val current = Win32Errors.callZeroAmbiguous("GetWindowLong") {
+            User32.INSTANCE.GetWindowLong(hwnd, WinUser.GWL_EXSTYLE)
+        }
+        Win32Errors.callZeroAmbiguous("SetWindowLong") {
+            User32.INSTANCE.SetWindowLong(hwnd, WinUser.GWL_EXSTYLE, style(current))
+        }
+    }
+
+    private fun setTopmost(hwnd: HWND, flags: Int): Boolean =
+        Win32Errors.call("SetWindowPos", { !it }) {
+            User32.INSTANCE.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags)
+        }
+
+    /** A missing export or JNA failure is logged by stage instead of vanishing. */
+    private inline fun <T> guarded(stage: String, fallback: T, block: () -> T): T = try {
+        block()
+    } catch (e: RuntimeException) {
+        Win32Errors.exception(stage, e)
+        fallback
+    } catch (e: LinkageError) {
+        Win32Errors.exception(stage, e)
+        fallback
     }
 
     /**
@@ -80,25 +111,17 @@ object Win32OverlayBridge {
      */
     fun applyClickThroughOverlay(window: Window): Boolean {
         val hwnd = getHwnd(window) ?: return false
-        return runCatching {
-            val currentStyle = User32.INSTANCE.GetWindowLong(hwnd, WinUser.GWL_EXSTYLE)
-            val desiredStyle = currentStyle or
-                WS_EX_LAYERED or
-                WS_EX_TRANSPARENT or
-                WS_EX_NOACTIVATE or
-                WS_EX_TOOLWINDOW
-            User32.INSTANCE.SetWindowLong(hwnd, WinUser.GWL_EXSTYLE, desiredStyle)
-            User32.INSTANCE.SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE or SWP_NOSIZE or SWP_NOACTIVATE or SWP_FRAMECHANGED,
-            )
-            User32Ext.INSTANCE.SetWindowDisplayAffinity(hwnd, affinity(window))
-        }.getOrDefault(false)
+        return guarded("overlay_style", false) {
+            setExtendedStyle(hwnd) { currentStyle ->
+                currentStyle or
+                    WS_EX_LAYERED or
+                    WS_EX_TRANSPARENT or
+                    WS_EX_NOACTIVATE or
+                    WS_EX_TOOLWINDOW
+            }
+            setTopmost(hwnd, SWP_NOMOVE or SWP_NOSIZE or SWP_NOACTIVATE or SWP_FRAMECHANGED)
+            setAffinity(hwnd, window)
+        }
     }
 
     /**
@@ -107,38 +130,21 @@ object Win32OverlayBridge {
      */
     fun applyFloatingInteractiveWindow(window: Window, noActivate: Boolean = true): Boolean {
         val hwnd = getHwnd(window) ?: return false
-        return runCatching {
-            val currentStyle = User32.INSTANCE.GetWindowLong(hwnd, WinUser.GWL_EXSTYLE)
-            var desiredStyle = (currentStyle and WS_EX_TRANSPARENT.inv()) or WS_EX_TOOLWINDOW
-            if (noActivate) {
-                desiredStyle = desiredStyle or WS_EX_NOACTIVATE
+        return guarded("overlay_style", false) {
+            setExtendedStyle(hwnd) { currentStyle ->
+                var desiredStyle = (currentStyle and WS_EX_TRANSPARENT.inv()) or WS_EX_TOOLWINDOW
+                if (noActivate) {
+                    desiredStyle = desiredStyle or WS_EX_NOACTIVATE
+                }
+                desiredStyle
             }
-            User32.INSTANCE.SetWindowLong(hwnd, WinUser.GWL_EXSTYLE, desiredStyle)
-            User32.INSTANCE.SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE or SWP_NOSIZE or SWP_NOACTIVATE or SWP_FRAMECHANGED,
-            )
-            User32Ext.INSTANCE.SetWindowDisplayAffinity(hwnd, affinity(window))
-        }.getOrDefault(false)
+            setTopmost(hwnd, SWP_NOMOVE or SWP_NOSIZE or SWP_NOACTIVATE or SWP_FRAMECHANGED)
+            setAffinity(hwnd, window)
+        }
     }
 
     fun raiseTopmost(window: Window) {
         val hwnd = getHwnd(window) ?: return
-        runCatching {
-            User32.INSTANCE.SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE or SWP_NOSIZE or SWP_NOACTIVATE,
-            )
-        }
+        guarded("overlay_raise", false) { setTopmost(hwnd, SWP_NOMOVE or SWP_NOSIZE or SWP_NOACTIVATE) }
     }
 }
