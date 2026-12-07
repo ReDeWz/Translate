@@ -3,6 +3,9 @@ package com.curtaintranslator.desktop.qa
 import com.curtaintranslator.desktop.capture.OcrWord
 import com.curtaintranslator.desktop.capture.WindowsOcrEngine
 import com.curtaintranslator.desktop.capture.ocrFixtureFrame
+import com.curtaintranslator.desktop.overlay.FontFamilyVote
+import com.curtaintranslator.desktop.overlay.TypographyWarmup
+import com.curtaintranslator.desktop.overlay.awaitFamily
 import com.curtaintranslator.desktop.util.SimpleJson
 import com.curtaintranslator.desktop.win32.Win32OverlayBridge
 import kotlinx.coroutines.runBlocking
@@ -10,6 +13,7 @@ import java.io.File
 import java.text.Normalizer
 import java.time.Instant
 import java.util.Locale
+import java.util.concurrent.CompletableFuture
 import kotlin.math.abs
 import kotlin.math.ceil
 
@@ -43,6 +47,8 @@ private suspend fun runBench(output: File, seed: Long, fixedScale: Double?) {
     val activeLanguages = linkedMapOf<String, MutableSet<String>>()
     var availableLanguages = emptyList<String>()
     var frameCount = 0
+    // Like a reading session: the glyph warm-up starts with the run and overlaps the OCR warm-up frames.
+    val votes = VoteStats(TypographyWarmup.start())
 
     File(output, "frames.csv").bufferedWriter().use { csv ->
         csv.appendLine("page,frame,seed,widthPx,heightPx,dpi,background,requestedLanguage,activeLanguage," +
@@ -57,6 +63,7 @@ private suspend fun runBench(output: File, seed: Long, fixedScale: Double?) {
                     val pageSeed = seed + pageIndex
                     val document = BenchCorpus.render(page, pageSeed, families)
                     val scale = 1f / page.dpi
+                    val voter = FontFamilyVote() // one page document: its scroll steps continue or restyle it
                     var offset = 0
                     for ((stepIndex, dy) in BenchCorpus.scrollSteps.withIndex()) {
                         offset += dy
@@ -89,6 +96,15 @@ private suspend fun runBench(output: File, seed: Long, fixedScale: Double?) {
                             stageStats.getOrPut(stage) { mutableListOf() }.add(duration)
                             scrollStages.getOrPut(stage) { mutableListOf() }.add(duration)
                         }
+
+                        // The production page vote on this frame's OCR blocks, awaited to its final family.
+                        // Outside OCR timing, and the per-word typography below never uses it.
+                        val voteStart = System.nanoTime()
+                        val typography = voter.forPage(frame.image, result.blocks, frame.captureToLogicalX,
+                            frame.captureToLogicalY)
+                        val forPageNs = System.nanoTime() - voteStart
+                        votes.frame(typography.family, forPageNs, typography.family.awaitFamily(),
+                            System.nanoTime() - voteStart)
 
                         val quality = scoreOcr(view, result.blocks.flatMap { it.lines.flatten() }, scale)
                         val local = FrameStats()
@@ -149,6 +165,7 @@ private suspend fun runBench(output: File, seed: Long, fixedScale: Double?) {
         },
         "bySizeBucketPx" to bySize.toSortedMap().mapValues { it.value.summary() },
         "byLayout" to layouts.mapValues { it.value.summary() },
+        "pageVote" to votes.summary(),
     )
     File(output, "summary.json").writeText(benchJson(summary) + "\n")
     check(total.words.matched > 0) { "OCR matched no corpus words; check the helper and installed language packs" }
@@ -176,6 +193,53 @@ private fun ratio(numerator: Int, denominator: Int) =
     if (denominator == 0) null else numerator.toDouble() / denominator
 
 private fun mean(sum: Double, count: Int) = if (count == 0) null else sum / count
+
+/** The production page font vote per frame: time on the recognition path and until its family is known. */
+private class VoteStats(private val warmup: CompletableFuture<Int>) {
+    private val warmupStartNs = System.nanoTime()
+    @Volatile private var warmupEndNs = 0L
+    private var seen: Lazy<String>? = null
+    private var votes = 0
+    private var warmupDoneAtFirstVote: Boolean? = null
+    private var firstSettleMs: Double? = null
+    private val forPage = mutableListOf<Double>()
+    private val settle = mutableListOf<Double>()
+    private val families = sortedMapOf<String, Int>()
+
+    init { warmup.whenComplete { _, _ -> warmupEndNs = System.nanoTime() } }
+
+    fun frame(vote: Lazy<String>, forPageNs: Long, family: String, settleNs: Long) {
+        forPage += forPageNs / 1e6
+        families.merge(family, 1, Int::plus)
+        if (vote === seen) return
+        seen = vote
+        votes++
+        settle += settleNs / 1e6
+        if (warmupDoneAtFirstVote == null) {
+            warmupDoneAtFirstVote = warmup.isDone
+            firstSettleMs = settleNs / 1e6
+        }
+    }
+
+    fun summary() = linkedMapOf(
+        "mode" to "production FontFamilyVote per page document, background vote awaited per frame; " +
+            "not used by the per-word typography scores",
+        "warmupMasks" to warmup.getNow(null),
+        "warmupMs" to warmupEndNs.takeIf { it != 0L }?.let { (it - warmupStartNs) / 1e6 },
+        "warmupDoneAtFirstVote" to warmupDoneAtFirstVote,
+        "votes" to votes,
+        "firstVoteSettleMs" to firstSettleMs,
+        "forPageMs" to percentiles(forPage),
+        "settleMsPerVote" to percentiles(settle),
+        "familyFrames" to families,
+    )
+
+    private fun percentiles(values: List<Double>): Map<String, Any?> {
+        val sorted = values.sorted()
+        return mapOf("count" to sorted.size, "p50Ms" to nearestRank(sorted, 0.50),
+            "p95Ms" to nearestRank(sorted, 0.95), "maxMs" to sorted.lastOrNull())
+    }
+}
 
 /** Per page layout: recall by size bucket, total time, base scale per frame, upscaled regions per frame. */
 private class LayoutStats {
@@ -343,6 +407,7 @@ private fun csvField(value: Any?): String {
 
 private fun benchJson(value: Any?, indent: String = ""): String = when (value) {
     null -> "null"
+    is Boolean -> value.toString()
     is Number -> if (value is Double && !value.isFinite()) "null" else value.toString()
     is String -> SimpleJson.quote(value)
     is Map<*, *> -> {
