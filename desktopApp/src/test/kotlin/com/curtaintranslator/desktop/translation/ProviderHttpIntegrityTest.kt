@@ -105,6 +105,60 @@ class ProviderHttpIntegrityTest {
         }
     }
 
+    @Test fun ollamaAsksForJsonSizedToTheBatchAndReadsAnItemsObject() = runBlocking {
+        val bodies = CopyOnWriteArrayList<String>()
+        loopback({ exchange ->
+            bodies.add(exchange.requestBody.reader().readText())
+            exchange.reply(200, Engine.OLLAMA.content("""{"items":[{"id":1,"text":"Ordenar"},{"id":0,"text":"Filtro"}]}"""))
+        }) { server ->
+            val provider = OllamaTranslationProvider(server, { "fake-model" })
+            assertEquals(mapOf("Filter" to "Filtro", "Sort" to "Ordenar"),
+                provider.translateBatch(listOf("Filter", "Sort"), "en", "es"))
+            provider.translateBatch(listOf("long ".repeat(600), "Sort"), "en", "es")
+        }
+        val (short, long) = bodies.map { SimpleJson.parseObject(it) }
+        assertEquals("json", short["format"])
+        fun predict(body: Map<String, Any?>) = ((body["options"] as Map<*, *>)["num_predict"] as Double).toInt()
+        assertTrue(predict(short) >= 256, "${predict(short)}")
+        assertTrue(predict(long) >= 3_000 && predict(long) > predict(short), "${predict(short)} -> ${predict(long)}")
+    }
+
+    @Test fun ollamaProviderAndQueueShareOneBatchSize() = runBlocking {
+        val sizes = CopyOnWriteArrayList<Int>()
+        loopback({ exchange ->
+            val body = SimpleJson.parseObject(exchange.requestBody.reader().readText())
+            val items = SimpleJson.parseArray(((body["messages"] as List<*>).last() as Map<*, *>)["content"] as String)
+            sizes.add(items.size)
+            exchange.reply(200, Engine.OLLAMA.body(List(items.size) { "ok $it" }))
+        }) { server ->
+            OllamaTranslationProvider(server, { "fake-model" }).translateBatch(List(25) { "item $it" }, "en", "es")
+        }
+        assertEquals(listOf(12, 12, 1), sizes)
+    }
+
+    @Test fun ollamaModelListingLogsFailuresInsteadOfHidingThem() = runBlocking {
+        LogCapture().use { log ->
+            loopback({ it.reply(500, "") }) { server ->
+                assertEquals(emptyList(), OllamaTranslationProvider.listInstalledModels(server))
+            }
+            loopback({ it.reply(200, "not json") }) { server ->
+                assertEquals(emptyList(), OllamaTranslationProvider.listInstalledModels(server))
+            }
+            droppingServer { port ->
+                assertEquals(emptyList(), OllamaTranslationProvider.listInstalledModels("http://127.0.0.1:$port"))
+            }
+            loopback({ it.reply(200, """{"models":[{"name":"qwen"},{"name":"gemma"}]}""") }) { server ->
+                assertEquals(listOf("qwen", "gemma"), OllamaTranslationProvider.listInstalledModels(server))
+            }
+            val lines = log.named("provider_models")
+            assertEquals(4, lines.size, "$lines")
+            assertTrue(lines[0].matches(Regex("event=provider_models engine=OLLAMA_LOCAL ok=false kind=SERVER status=500 ms=\\d+")), lines[0])
+            assertTrue(lines[1].matches(Regex("event=provider_models engine=OLLAMA_LOCAL ok=false kind=PARSE status=200 ms=\\d+")), lines[1])
+            assertTrue(lines[2].matches(Regex("event=provider_models engine=OLLAMA_LOCAL ok=false kind=NETWORK status=none ms=\\d+ type=\\w+")), lines[2])
+            assertTrue(lines[3].matches(Regex("event=provider_models engine=OLLAMA_LOCAL ok=true count=2 ms=\\d+")), lines[3])
+        }
+    }
+
     @Test fun deepLWithoutAKeyReportsAuthWithoutARequest() = runBlocking {
         val reply = DeepLTranslationProvider { "  " }.translateReporting(listOf("Filter"), "en", "es")
         assertEquals(listOf(ProviderError(ProviderErrorKind.AUTH)), reply.errors)

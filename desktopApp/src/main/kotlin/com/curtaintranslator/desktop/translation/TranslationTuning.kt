@@ -34,7 +34,16 @@ internal object TranslationTuning {
     const val FIRST_VIEWPORT_BATCH = 8
 
     const val DEEPL_BATCH_SIZE = 40
+
+    /** Items per Ollama request, for both the queue's batches and the provider's own chunks. */
     const val OLLAMA_BATCH_SIZE = 12
+
+    /** Ollama num_predict: a base for the JSON wrapper, tokens per item for its id, plus one token per
+     * input character (an upper bound even for scripts with one token per character). */
+    const val OLLAMA_PREDICT_BASE = 64
+    const val OLLAMA_PREDICT_PER_ITEM = 16
+    const val OLLAMA_PREDICT_MIN = 256
+    const val OLLAMA_PREDICT_MAX = 8_192
 
     /** While the disk cache loads, a key waits at most this long (from its arrival) before going out. */
     const val DISK_LOAD_WAIT_MS = 300L
