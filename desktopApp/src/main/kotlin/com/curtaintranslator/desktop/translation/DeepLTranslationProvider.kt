@@ -7,7 +7,6 @@ import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.nio.charset.StandardCharsets
-import java.time.Duration
 
 /**
  * Optional BYOK DeepL API translation provider supporting both Free (`:fx`) and Pro keys.
@@ -20,8 +19,15 @@ class DeepLTranslationProvider private constructor(
     constructor(apiKeyProvider: () -> String) : this(apiKeyProvider, Companion::endpointForKey)
 
     private val client: HttpClient = HttpClient.newBuilder()
-        .connectTimeout(Duration.ofSeconds(6))
+        .connectTimeout(TranslationTuning.DEEPL_CONNECT_TIMEOUT)
         .build()
+
+    /** Opens the connection to the key's endpoint host (HEAD /, without the key). */
+    override suspend fun warmUp() = withContext(Dispatchers.IO) {
+        val key = apiKeyProvider().trim()
+        if (key.isNotEmpty()) warmUpConnection(client, TranslationEngineType.DEEPL_API, hostHead(endpointProvider(key)))
+        Unit
+    }
 
     override suspend fun translateReporting(
         texts: List<String>,
@@ -59,7 +65,7 @@ class DeepLTranslationProvider private constructor(
 
         return HttpRequest.newBuilder()
             .uri(URI.create(endpointProvider(apiKey)))
-            .timeout(Duration.ofSeconds(15))
+            .timeout(TranslationTuning.DEEPL_REQUEST_TIMEOUT)
             .header("Authorization", "DeepL-Auth-Key $apiKey")
             .header("Content-Type", "application/json; charset=UTF-8")
             .POST(HttpRequest.BodyPublishers.ofString(payload, StandardCharsets.UTF_8))

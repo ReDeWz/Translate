@@ -73,13 +73,12 @@ class ProviderHttpIntegrityTest {
         }
     }
 
-    @Test fun unreachableServerIsANetworkErrorWithoutStatus() = runBlocking {
-        val closed = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        val port = closed.address.port
-        closed.stop(0)
+    @Test fun droppedConnectionIsANetworkErrorWithoutStatus() = runBlocking {
         LogCapture().use { log ->
-            val reply = DeepLTranslationProvider.withEndpoint({ "fake-key" }, "http://127.0.0.1:$port/deepl")
-                .translateReporting(listOf("Filter"), "en", "es")
+            val reply = droppingServer { port ->
+                DeepLTranslationProvider.withEndpoint({ "fake-key" }, "http://127.0.0.1:$port/deepl")
+                    .translateReporting(listOf("Filter"), "en", "es")
+            }
             assertEquals(listOf(ProviderError(ProviderErrorKind.NETWORK)), reply.errors)
             val line = log.named("provider_error").single()
             assertTrue(line.matches(Regex("event=provider_error engine=DEEPL_API kind=NETWORK status=none " +

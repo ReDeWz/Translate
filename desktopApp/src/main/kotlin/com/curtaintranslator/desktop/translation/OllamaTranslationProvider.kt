@@ -9,7 +9,6 @@ import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.nio.charset.StandardCharsets
-import java.time.Duration
 
 /**
  * Local LLM translation provider backed by Ollama (`http://127.0.0.1:11434`).
@@ -23,8 +22,24 @@ class OllamaTranslationProvider(
 ) : ReportingTranslationProvider {
 
     private val client: HttpClient = HttpClient.newBuilder()
-        .connectTimeout(Duration.ofSeconds(4))
+        .connectTimeout(TranslationTuning.OLLAMA_CONNECT_TIMEOUT)
         .build()
+
+    /** Loads the selected model into memory (a generate request without a prompt), so the first batch
+     * does not pay for the model load. */
+    override suspend fun warmUp() = withContext(Dispatchers.IO) {
+        val model = modelNameProvider().trim()
+        if (model.isEmpty()) return@withContext
+        val body = "{\"model\":${SimpleJson.quote(model)},\"keep_alive\":\"$KEEP_ALIVE\"}"
+        val request = HttpRequest.newBuilder()
+            .uri(URI.create("${baseUrl.trimEnd('/')}/api/generate"))
+            .timeout(TranslationTuning.OLLAMA_REQUEST_TIMEOUT)
+            .header("Content-Type", "application/json; charset=UTF-8")
+            .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))
+            .build()
+        warmUpConnection(client, TranslationEngineType.OLLAMA_LOCAL, request) { it in 200..299 }
+        Unit
+    }
 
     override suspend fun translateReporting(
         texts: List<String>,
@@ -69,7 +84,7 @@ class OllamaTranslationProvider(
             append("\"model\":").append(SimpleJson.quote(model)).append(',')
             append("\"stream\":false,")
             append("\"think\":false,")
-            append("\"keep_alive\":\"15m\",")
+            append("\"keep_alive\":\"$KEEP_ALIVE\",")
             append("\"options\":{\"temperature\":0.1,\"num_predict\":1200},")
             append("\"messages\":[")
             append("{\"role\":\"system\",\"content\":").append(SimpleJson.quote(systemPrompt)).append("},")
@@ -79,7 +94,7 @@ class OllamaTranslationProvider(
 
         return HttpRequest.newBuilder()
             .uri(URI.create("${baseUrl.trimEnd('/')}/api/chat"))
-            .timeout(Duration.ofSeconds(45))
+            .timeout(TranslationTuning.OLLAMA_REQUEST_TIMEOUT)
             .header("Content-Type", "application/json; charset=UTF-8")
             .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))
             .build()
@@ -88,14 +103,15 @@ class OllamaTranslationProvider(
     companion object {
         private val THINK_BLOCK_REGEX = Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE)
         private val CODE_FENCE_REGEX = Regex("^```(?:json)?\\s*|\\s*```$", RegexOption.IGNORE_CASE)
+        private const val KEEP_ALIVE = "15m"
         private val sharedTagsClient: HttpClient by lazy {
-            HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build()
+            HttpClient.newBuilder().connectTimeout(TranslationTuning.OLLAMA_MODELS_CONNECT_TIMEOUT).build()
         }
 
         fun listInstalledModels(baseUrl: String = "http://127.0.0.1:11434"): List<String> = runCatching {
             val req = HttpRequest.newBuilder()
                 .uri(URI.create("${baseUrl.trimEnd('/')}/api/tags"))
-                .timeout(Duration.ofSeconds(3))
+                .timeout(TranslationTuning.OLLAMA_MODELS_REQUEST_TIMEOUT)
                 .GET()
                 .build()
             val resp = sharedTagsClient.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))

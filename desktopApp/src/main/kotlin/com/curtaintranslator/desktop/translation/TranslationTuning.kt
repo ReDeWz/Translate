@@ -1,7 +1,26 @@
 package com.curtaintranslator.desktop.translation
 
+import java.time.Duration
+
 /** Every timing and size knob of the translation path, in one place. */
 internal object TranslationTuning {
+    val FAST_WEB_CONNECT_TIMEOUT: Duration = Duration.ofMillis(2_000)
+    val FAST_WEB_REQUEST_TIMEOUT: Duration = Duration.ofMillis(2_500)
+
+    /** A Fast Web chunk the primary endpoint has not answered by then also goes to the backup endpoint. */
+    const val FAST_WEB_HEDGE_AFTER_MS = 800L
+
+    val DEEPL_CONNECT_TIMEOUT: Duration = Duration.ofSeconds(6)
+    val DEEPL_REQUEST_TIMEOUT: Duration = Duration.ofSeconds(15)
+
+    val OLLAMA_CONNECT_TIMEOUT: Duration = Duration.ofSeconds(4)
+    val OLLAMA_REQUEST_TIMEOUT: Duration = Duration.ofSeconds(45)
+    val OLLAMA_MODELS_CONNECT_TIMEOUT: Duration = Duration.ofSeconds(2)
+    val OLLAMA_MODELS_REQUEST_TIMEOUT: Duration = Duration.ofSeconds(3)
+
+    /** A connection warm-up may wait longer than a translation: nobody is waiting for its answer. */
+    val WARM_UP_TIMEOUT: Duration = Duration.ofSeconds(5)
+
     /** Requests each engine may run at once for keys that some viewport still wants. */
     const val FAST_WEB_LANES = 3
     const val DEEPL_LANES = 1

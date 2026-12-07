@@ -2,18 +2,21 @@ package com.curtaintranslator.desktop.translation
 
 import com.curtaintranslator.desktop.util.SimpleJson
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.withContext
 import java.net.URI
 import java.net.URLEncoder
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.nio.charset.StandardCharsets
-import java.time.Duration
 
 /**
  * Zero-cost, ultra-fast batched web translator for Windows PC.
  * Sends up to 25 screen blocks in a SINGLE `POST /translate_a/t` request (eliminating per-block
- * burst HTTP 429 rate-limits) with automatic failover across endpoints.
+ * burst HTTP 429 rate-limits) with automatic failover across endpoints. A chunk the primary
+ * endpoint has not answered after [TranslationTuning.FAST_WEB_HEDGE_AFTER_MS] also goes to the
+ * backup endpoint; the first answer wins.
  */
 class FastWebTranslationProvider private constructor(
     private val maxBlocksPerRequest: Int,
@@ -32,9 +35,18 @@ class FastWebTranslationProvider private constructor(
         })
 
     private val client: HttpClient = HttpClient.newBuilder()
-        .connectTimeout(Duration.ofSeconds(6))
+        .connectTimeout(TranslationTuning.FAST_WEB_CONNECT_TIMEOUT)
         .followRedirects(HttpClient.Redirect.NORMAL)
         .build()
+
+    /** Opens the connection to each endpoint host (HEAD /) so the first chunk skips the handshake. */
+    override suspend fun warmUp() = withContext(Dispatchers.IO) {
+        val hosts = endpointsFor("en", "es").map(::hostHead).distinctBy { it.uri() }
+        hosts.mapIndexed { endpoint, request ->
+            async { warmUpConnection(client, TranslationEngineType.FAST_WEB, request, endpoint) }
+        }.awaitAll()
+        Unit
+    }
 
     override suspend fun translateReporting(
         texts: List<String>,
@@ -49,6 +61,7 @@ class FastWebTranslationProvider private constructor(
         val chunks = partitionIntoBatches(fragments, maxBlocksPerRequest, maxEncodedCharsPerRequest)
         val translated = translateProviderChunks(
             chunks, TranslationEngineType.FAST_WEB, hasFallback = endpoints.size == 2,
+            hedgeAfterMs = TranslationTuning.FAST_WEB_HEDGE_AFTER_MS,
         ) { endpoint, pending ->
             requestTranslations(client, pending, { buildRequest(endpoints[endpoint], pending) }, Companion::parseBatchStrict)
         }
@@ -59,7 +72,7 @@ class FastWebTranslationProvider private constructor(
         val formBody = pending.joinToString("&") { "q=" + URLEncoder.encode(it, StandardCharsets.UTF_8) }
         return HttpRequest.newBuilder()
             .uri(URI.create(endpoint))
-            .timeout(Duration.ofSeconds(10))
+            .timeout(TranslationTuning.FAST_WEB_REQUEST_TIMEOUT)
             .header("User-Agent", CHROME_UA)
             .header("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
             .POST(HttpRequest.BodyPublishers.ofString(formBody, StandardCharsets.UTF_8))
