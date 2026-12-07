@@ -20,10 +20,11 @@ internal object TypographyTuning {
 
     /**
      * Warmed first to last: lowercase and uppercase letters roughly by frequency in English and Spanish
-     * text, digits, then the accented letters of the Latin source languages.
+     * text, digits, the accented letters of the Latin source languages, then the punctuation that sticks
+     * to sampled words.
      */
     const val WARM_GLYPHS = "eaosrnidltcumphgbfyvqwkjxz" + "ESACTDPMLRIBNOGHFUVWYJKQXZ" + "0123456789" +
-        "áéíóúñüàèìòùâêîôûçäöëïãõœ" + "ÁÉÍÓÚÑ"
+        "áéíóúñüàèìòùâêîôûçäöëïãõœ" + "ÁÉÍÓÚÑ" + ".,:;!?¿¡'\"()-/@#%&+"
 
     const val WARMUP_THREAD = "curtain-typography-warmup"
 }
