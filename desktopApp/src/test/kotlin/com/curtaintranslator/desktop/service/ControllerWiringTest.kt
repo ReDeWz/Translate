@@ -1,6 +1,12 @@
 package com.curtaintranslator.desktop.service
 
 import com.curtaintranslator.desktop.shutdownHook
+import com.curtaintranslator.desktop.translation.ProviderErrorKind
+import com.curtaintranslator.desktop.translation.ProviderHealth
+import com.curtaintranslator.desktop.translation.ProviderReply
+import com.curtaintranslator.desktop.translation.ReportingTranslationProvider
+import com.curtaintranslator.desktop.translation.TranslationEngineType.DEEPL_API
+import com.curtaintranslator.desktop.translation.TranslationEngineType.FAST_WEB
 import com.curtaintranslator.desktop.ui.controlWindowScope
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.LinkedBlockingQueue
@@ -12,13 +18,21 @@ import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotSame
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.test.fail
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 
 /**
  * Waits for lines on the `curtain.reading` listener logger, which the logging thread publishes synchronously
@@ -52,7 +66,88 @@ internal class LogWatch : AutoCloseable {
     override fun close() = logger.removeHandler(handler)
 }
 
+/** Stands in for the one Fast Web instance the app keeps: refuses with [refusing] until it is cleared. */
+private class LifetimeProvider : ReportingTranslationProvider {
+    @Volatile var refusing: ProviderErrorKind? = ProviderErrorKind.AUTH
+    val calls = CopyOnWriteArrayList<List<String>>()
+    val warmUps = CopyOnWriteArrayList<String>()
+
+    override suspend fun translateReporting(texts: List<String>, sourceLang: String, targetLang: String): ProviderReply {
+        calls += texts
+        return refusing?.let { refusal(it, 403) } ?: ProviderReply(texts.associateWith { "en:$it" })
+    }
+
+    override suspend fun warmUp() { warmUps += Thread.currentThread().name }
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
 class ControllerWiringTest {
+    private val route = TranslationRoute("es", "en", FAST_WEB)
+
+    /** A queue whose Fast Web provider stopped on a final failure, with the demand it keeps queued. */
+    private fun TestScope.stoppedFastWeb(): Triple<TranslationQueue, LifetimeProvider, MutableMap<String, String>> {
+        val queue = TranslationQueue(backgroundScope, nowMs = { testScheduler.currentTime }, coalescingWindowMs = 0)
+        val fastWeb = LifetimeProvider()
+        val values = mutableMapOf<String, String>()
+        backgroundScope.launch { queue.resolve(route, fastWeb, listOf("hola")) { values += it } }
+        runCurrent()
+        assertEquals(ProviderHealth.Failed(ProviderErrorKind.AUTH), queue.health.value[FAST_WEB])
+        fastWeb.refusing = null
+        return Triple(queue, fastWeb, values)
+    }
+
+    @Test
+    fun aCurtainStartLetsTheLifetimeFastWebProviderRecoverAndWarmsTheFirstSessionOnly() = runTest {
+        val (queue, fastWeb, values) = stoppedFastWeb()
+        val providers = SessionProviders(backgroundScope, queue, fastWeb, warmContext = EmptyCoroutineContext)
+
+        providers.curtainStarted()
+        runCurrent()
+        assertEquals(ProviderHealth.Ok, queue.health.value[FAST_WEB])
+        assertEquals(mapOf("hola" to "en:hola"), values, "the stopped demand was not retried")
+
+        val first = providers.forSession(DesktopCurtainState())
+        assertSame(fastWeb, first)
+        assertTrue(fastWeb.warmUps.isEmpty(), "the warm-up ran on the caller (the EDT)")
+        runCurrent()
+        assertEquals(1, fastWeb.warmUps.size)
+        assertSame(fastWeb, providers.forSession(DesktopCurtainState()))
+        runCurrent()
+        assertEquals(1, fastWeb.warmUps.size, "a rescan warmed the provider again")
+    }
+
+    @Test
+    fun aForcedRescanOrANewKeyOrModelLetsAStoppedProviderTryAgainWithoutAWarmUp() = runTest {
+        val (queue, fastWeb, values) = stoppedFastWeb()
+        val providers = SessionProviders(backgroundScope, queue, fastWeb, warmContext = EmptyCoroutineContext)
+
+        providers.retryStopped()
+        runCurrent()
+        assertEquals(ProviderHealth.Ok, queue.health.value[FAST_WEB])
+        assertEquals(mapOf("hola" to "en:hola"), values)
+        assertSame(fastWeb, providers.forSession(DesktopCurtainState()))
+        runCurrent()
+        assertTrue(fastWeb.warmUps.isEmpty())
+        // Keyed engines still get a new instance per session, as before.
+        val deepL = DesktopCurtainState(engineType = DEEPL_API, deepLApiKey = "k")
+        assertNotSame(providers.forSession(deepL), providers.forSession(deepL))
+    }
+
+    @Test
+    fun warmStartsRunOffTheCallerAndEachStepRunsEvenWhenAnotherFails() = runTest {
+        val ran = CopyOnWriteArrayList<String>()
+        val scope = CoroutineScope(backgroundScope.coroutineContext + SupervisorJob() +
+            CoroutineExceptionHandler { _, _ -> ran += "failure logged" })
+        launchWarmStarts(scope, EmptyCoroutineContext,
+            { ran += "cache" },
+            { throw IllegalStateException("typography") },
+            { ran += "ocr" },
+        )
+        assertTrue(ran.isEmpty(), "a warm start ran on the caller (the EDT)")
+        runCurrent()
+        assertEquals(setOf("cache", "failure logged", "ocr"), ran.toSet())
+    }
+
     @Test
     fun everyScopeTheAppCreatesLogsAnEscapedFailureUnderItsStageAndKeepsRunning() = runBlocking {
         val controller = controllerScope()

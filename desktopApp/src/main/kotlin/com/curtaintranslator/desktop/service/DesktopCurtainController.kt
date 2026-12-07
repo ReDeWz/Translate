@@ -10,6 +10,7 @@ import com.curtaintranslator.desktop.capture.WindowsOcrEngine
 import com.curtaintranslator.desktop.overlay.DesktopCurtainCanvasWindow
 import com.curtaintranslator.desktop.overlay.DesktopHandleWindow
 import com.curtaintranslator.desktop.overlay.DesktopLanguagePopup
+import com.curtaintranslator.desktop.overlay.TypographyWarmup
 import com.curtaintranslator.desktop.recording.OverlayCompositor
 import com.curtaintranslator.desktop.recording.RecordingComposition
 import com.curtaintranslator.desktop.recording.RecordingMetadata
@@ -22,6 +23,7 @@ import com.curtaintranslator.desktop.translation.FastWebTranslationProvider
 import com.curtaintranslator.desktop.translation.OllamaTranslationProvider
 import com.curtaintranslator.desktop.translation.PersistentTranslationCache
 import com.curtaintranslator.desktop.translation.TranslationEngineType
+import com.curtaintranslator.desktop.translation.warmUp
 import com.curtaintranslator.desktop.ui.ControlTuning
 import com.curtaintranslator.desktop.win32.GlobalHotkeyAction
 import com.curtaintranslator.desktop.win32.GlobalHotkeyManager
@@ -32,8 +34,10 @@ import com.curtaintranslator.shared.model.CurtainConfig
 import com.curtaintranslator.shared.model.CurtainDirection
 import com.curtaintranslator.shared.model.LineThickness
 import com.curtaintranslator.shared.model.ToolbarIconsConfig
+import com.curtaintranslator.shared.translation.TranslationProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -135,6 +139,51 @@ internal fun curtainEpochScope(controller: CoroutineScope, scroll: CoroutineCont
     CoroutineScope(controller.coroutineContext + scroll + CrashReporter.coroutineHandler(ControlTuning.STAGE_CURTAIN_EPOCH))
 
 /**
+ * App-launch warm starts (S2): each step is its own coroutine on [scope] in [context], so none runs on the caller
+ * (the EDT) or delays showing the window, and a step that fails is logged by the scope's crash handler without
+ * stopping the others. The steps log their own outcome.
+ */
+internal fun launchWarmStarts(scope: CoroutineScope, context: CoroutineContext, vararg steps: suspend () -> Unit): List<Job> =
+    steps.map { step -> scope.launch(context) { step() } }
+
+/**
+ * Picks each reading session's provider and decides when a provider stopped by a final failure (auth, quota,
+ * missing model) may try again (L8 F2): Fast Web is one instance for the app's lifetime, so without these resets
+ * such a failure would last until a restart. The first session after a curtain start warms its provider's
+ * connection (S2); DeepL and Ollama keep their per-session instances, so the warm-up targets the instance in use.
+ * Threading: callable from any thread (the controller calls it on the EDT); the warm-up runs on [scope] in
+ * [warmContext] (Dispatchers.IO), never on the caller.
+ */
+internal class SessionProviders(
+    private val scope: CoroutineScope,
+    private val queue: TranslationQueue,
+    private val fastWeb: TranslationProvider = FastWebTranslationProvider(),
+    private val warmContext: CoroutineContext = Dispatchers.IO,
+) {
+    private val warmNext = AtomicBoolean(false)
+
+    /** The curtain started: stopped providers may try again, and the next session's provider is warmed. */
+    fun curtainStarted() {
+        queue.resetHealth()
+        warmNext.set(true)
+    }
+
+    /** The user forced a rescan or changed the DeepL key or the Ollama model: stopped providers may try again. */
+    fun retryStopped() = queue.resetHealth()
+
+    /** The provider of a new reading session for [state]'s engine. */
+    fun forSession(state: DesktopCurtainState): TranslationProvider {
+        val provider = when (state.engineType) {
+            TranslationEngineType.FAST_WEB -> fastWeb
+            TranslationEngineType.OLLAMA_LOCAL -> OllamaTranslationProvider(modelNameProvider = { state.selectedOllamaModel })
+            TranslationEngineType.DEEPL_API -> DeepLTranslationProvider(apiKeyProvider = { state.deepLApiKey })
+        }
+        if (warmNext.getAndSet(false)) scope.launch(warmContext) { provider.warmUp() }
+        return provider
+    }
+}
+
+/**
  * Coordinates screen capture, native Windows OCR, `:shared` geometry/caching/filtering,
  * Win32 overlay windows (A/B/C), and global hotkeys on Windows 11.
  */
@@ -144,7 +193,6 @@ class DesktopCurtainController : Closeable {
     @Volatile private var patchCache = PatchReuse()
     private val ocrEngine = WindowsOcrEngine()
     private val nativeOcr = Mutex()
-    private val fastWebProvider = FastWebTranslationProvider()
 
     private val _state = MutableStateFlow(DesktopCurtainState(config = DesktopReadingLanguages.load()))
     val state: StateFlow<DesktopCurtainState> = _state.asStateFlow()
@@ -159,6 +207,7 @@ class DesktopCurtainController : Closeable {
     private val translations = TranslationQueue(scope, batchTime = { route, ms ->
         _state.update { if (it.isActive && it.route() == route) it.copy(lastTranslateMs = ms) else it }
     }, diskCache = diskTranslations)
+    private val providers = SessionProviders(scope, translations)
     @Volatile private var session: DesktopReadingSession? = null
     private val scrollIntentHook = ScrollIntentHook()
     private var displayed: DisplayUpdate? = null
@@ -192,6 +241,19 @@ class DesktopCurtainController : Closeable {
         refreshMonitors()
         refreshOllamaModelsAsync()
         hotkeyManager.start()
+    }
+
+    /**
+     * App-launch warm starts (S2), off the EDT; call once the control window is visible. The disk translation cache
+     * starts loading, the glyph masks start rendering and the OCR helper starts with the source language, so the
+     * first curtain start pays none of them. Each logs its own outcome; none throws a helper or disk failure.
+     */
+    fun startWarmUps() {
+        launchWarmStarts(scope, Dispatchers.IO,
+            { diskTranslations.preload() },
+            { TypographyWarmup.start() },
+            { ocrEngine.warmUp(_state.value.config.sourceLang) },
+        )
     }
 
     fun refreshMonitors() {
@@ -243,27 +305,29 @@ class DesktopCurtainController : Closeable {
             languagePopup?.attachToMonitor(monitor)
             clearOverlayBlocks()
             syncOverlayWindowsOnEdt()
-            triggerScan(force = true)
+            scan(force = true)
         }
     }
 
     fun setEngineType(engine: TranslationEngineType) {
         if (_state.value.engineType == engine) return
         _state.update { it.copy(engineType = engine) }
-        if (_state.value.isActive) triggerScan()
+        if (_state.value.isActive) scan(force = true)
     }
 
     fun setSelectedOllamaModel(model: String) {
         if (model.startsWith("(") || model == _state.value.selectedOllamaModel) return
         _state.update { it.copy(selectedOllamaModel = model) }
-        if (_state.value.isActive && _state.value.engineType == TranslationEngineType.OLLAMA_LOCAL) triggerScan()
+        providers.retryStopped()
+        if (_state.value.isActive && _state.value.engineType == TranslationEngineType.OLLAMA_LOCAL) scan(force = true)
     }
 
     fun setDeepLApiKey(key: String) {
         val trimmed = key.trim()
         if (_state.value.deepLApiKey == trimmed) return
         _state.update { it.copy(deepLApiKey = trimmed,deepLRevision = it.deepLRevision+1) }
-        if (_state.value.isActive && _state.value.engineType == TranslationEngineType.DEEPL_API) triggerScan()
+        providers.retryStopped()
+        if (_state.value.isActive && _state.value.engineType == TranslationEngineType.DEEPL_API) scan(force = true)
     }
 
     private var snipTimer: javax.swing.Timer? = null
@@ -418,7 +482,7 @@ class DesktopCurtainController : Closeable {
             // The user may have scrolled behind the frozen curtain. Invalidate it before showing new results.
             clearOverlayBlocks()
             _state.update { it.copy(snipMode = false, excludeFromCaptureVerified = true, statusText = "Lectura reanudada") }
-            triggerScan(force = true)
+            scan(force = true)
         }
     }
 
@@ -430,6 +494,9 @@ class DesktopCurtainController : Closeable {
 
         scope.launch(Dispatchers.Swing) {
             if (_state.value.isActive) return@launch
+            // A new curtain gives providers stopped by a final failure another chance; its first session warms
+            // its provider's connection off the EDT.
+            providers.curtainStarted()
             ensureOverlayWindows(monitor)
             curtainYLocal = CurtainGeometry.clampCurtainY(
                 rawY = CurtainGeometry.fractionToY(0.48f, monitor.logicalHeight.toFloat()),
@@ -467,7 +534,7 @@ class DesktopCurtainController : Closeable {
             }
 
             syncOverlayWindowsOnEdt()
-            triggerScan(force = true)
+            scan(force = true)
         }
     }
 
@@ -525,7 +592,7 @@ class DesktopCurtainController : Closeable {
         updateConfig { it.copy(sourceLang = sourceLang, targetLang = targetLang) }
         if (changed && _state.value.isActive) {
             clearOverlayBlocks()
-            triggerScan(force = true)
+            scan(force = true)
         }
     }
 
@@ -536,7 +603,7 @@ class DesktopCurtainController : Closeable {
 
     fun setAutoScanEnabled(enabled: Boolean) {
         updateConfig { it.copy(autoScanEnabled = enabled) }
-        if (enabled && _state.value.isActive) triggerScan()
+        if (enabled && _state.value.isActive) scan(force = true)
     }
 
     fun setMinimalLineOnly(enabled: Boolean) {
@@ -558,18 +625,24 @@ class DesktopCurtainController : Closeable {
         updateConfig { it.copy(toolbarIcons = transform(it.toolbarIcons)) }
     }
 
+    /**
+     * A scan the user asked for: the panel's "Escanear ya", the curtain's scan button or Alt+Shift+R. A forced one
+     * also lets a provider stopped by a final failure (auth, quota, missing model) try again (L8 F2).
+     */
     fun triggerScan(force: Boolean = true) {
-        if (!SwingUtilities.isEventDispatchThread()) { SwingUtilities.invokeLater { triggerScan(force) }; return }
+        if (force) providers.retryStopped()
+        scan(force)
+    }
+
+    /** Starts a new reading session (or, unforced, restarts the running session's capture loop). EDT. */
+    private fun scan(force: Boolean) {
+        if (!SwingUtilities.isEventDispatchThread()) { SwingUtilities.invokeLater { scan(force) }; return }
         val snap = _state.value
         if (!snap.isActive || snap.snipMode || !snap.excludeFromCaptureVerified || snap.selectedMonitor == null) return
         if (!force && session != null) { session?.captureFrames(); return }
         endSession()
         clearOverlayBlocks()
-        val provider = when (snap.engineType) {
-            TranslationEngineType.FAST_WEB -> fastWebProvider
-            TranslationEngineType.OLLAMA_LOCAL -> OllamaTranslationProvider(modelNameProvider = { snap.selectedOllamaModel })
-            TranslationEngineType.DEEPL_API -> DeepLTranslationProvider(apiKeyProvider = { snap.deepLApiKey })
-        }
+        val provider = providers.forSession(snap)
         // One native worker across epochs, but no screenshot retained in the controller after stop.
         val epochOcr = IncrementalOcr { frame, source -> nativeOcr.withLock { ocrEngine.recognizeFrame(frame,source) } }
         // Installed on the first scan of an active curtain; a rescan reuses the same hook.

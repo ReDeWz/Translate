@@ -22,6 +22,8 @@ fun main() {
         val window = DesktopControlWindow(controller)
         Runtime.getRuntime().addShutdownHook(shutdownHook(controller::close))
         window.isVisible = true
+        // Launched after the window is shown and run off the EDT: the panel appears without waiting for them.
+        controller.startWarmUps()
     }
 }
 
