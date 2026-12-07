@@ -51,15 +51,19 @@ class PersistentTranslationCacheTest {
         original.flushAndClose()
         val file = directory.resolve("translations.bin")
         val bytes = Files.readAllBytes(file)
-        for (broken in listOf(bytes.copyOf().apply {
+        for ((broken, reason) in listOf(bytes.copyOf().apply {
             this[lastIndex - 4] = (this[lastIndex - 4].toInt() xor 1).toByte()
-        }, bytes.copyOf(bytes.size - 1))) {
+        } to "checksum", bytes.copyOf(bytes.size - 1) to "row")) {
             Files.write(file, broken)
-            val repaired = PersistentTranslationCache(directory, dispatcher)
-            assertNull(repaired.get(route, "hola"))
-            runCurrent()
-            assertNull(repaired.get(route, "hola"))
-            repaired.flushAndClose()
+            LogCapture().use { log ->
+                val repaired = PersistentTranslationCache(directory, dispatcher)
+                assertNull(repaired.get(route, "hola"))
+                runCurrent()
+                assertNull(repaired.get(route, "hola"))
+                repaired.flushAndClose()
+                assertEquals(listOf("event=translation_disk_cache_reset reason=$reason"), log.named("translation_disk_cache_reset"))
+                assertTrue(log.named("translation_disk_cache_load").single().endsWith(" ok=false"))
+            }
             val replacement = Files.readAllBytes(file)
             assertFalse(broken.contentEquals(replacement))
             assertTrue(replacement.size < bytes.size)
@@ -111,7 +115,7 @@ class PersistentTranslationCacheTest {
         second.flushAndClose()
     }
 
-    @Test fun firstScanFinishesBeforeSlowLoadAndItsWriteWins() = runTest {
+    @Test fun scanWaitsAtMostThreeHundredMsForASlowLoadAndItsWriteWins() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val first = PersistentTranslationCache(directory, dispatcher)
         first.put(route, "hola", "stale")
@@ -124,13 +128,20 @@ class PersistentTranslationCacheTest {
             entered.complete(Unit)
             release.await()
         })
-        val queue = TranslationQueue(backgroundScope, coalescingWindowMs = 0, diskCache = slow)
+        val queue = TranslationQueue(backgroundScope, nowMs = { testScheduler.currentTime }, coalescingWindowMs = 0,
+            diskCache = slow)
         val reads = mutableListOf<Map<String, String>>()
+        val sent = mutableListOf<Long>()
         val scan = launch {
-            queue.resolve(route, provider { keys -> keys.associateWith { "fresh" } }, listOf("hola")) { reads += it }
+            queue.resolve(route, provider { keys -> sent += testScheduler.currentTime; keys.associateWith { "fresh" } },
+                listOf("hola")) { reads += it }
         }
         runCurrent()
         assertTrue(entered.isCompleted)
+        advanceTimeBy(299); runCurrent()
+        assertTrue(sent.isEmpty(), "sent while the disk was still loading")
+        advanceTimeBy(1); runCurrent()
+        assertEquals(listOf(300L), sent)
         assertTrue(scan.isCompleted)
         assertEquals(listOf(mapOf("hola" to "fresh")), reads)
         release.complete(Unit)
@@ -142,6 +153,67 @@ class PersistentTranslationCacheTest {
         runCurrent()
         assertEquals("fresh", reopened.get(route, "hola"))
         reopened.flushAndClose()
+    }
+
+    @Test fun preloadReadsTheSnapshotBeforeTheFirstLookupAndLogsTheLoad() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val first = PersistentTranslationCache(directory, dispatcher)
+        first.put(route, "hola", "hello")
+        first.put(route, "adios", "goodbye")
+        first.flushAndClose()
+        val bytes = Files.size(directory.resolve("translations.bin"))
+
+        LogCapture().use { log ->
+            val cache = PersistentTranslationCache(directory, dispatcher)
+            assertFalse(cache.isLoading)
+            cache.preload()
+            assertTrue(cache.isLoading)
+            runCurrent()
+            assertFalse(cache.isLoading)
+            assertEquals("hello", cache.get(route, "hola"))
+            val line = log.named("translation_disk_cache_load").single()
+            assertTrue(line.matches(Regex("event=translation_disk_cache_load entries=2 bytes=$bytes ms=\\d+ ok=true")), line)
+            cache.flushAndClose()
+        }
+    }
+
+    @Test fun queueWaitsForTheLoadInsteadOfSendingDiskHitsToTheNetwork() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val first = PersistentTranslationCache(directory, dispatcher)
+        first.put(route, "hola", "hello")
+        first.flushAndClose()
+
+        val disk = PersistentTranslationCache(directory, dispatcher, beforeLoad = { kotlinx.coroutines.delay(120) })
+        disk.preload()
+        val queue = TranslationQueue(backgroundScope, nowMs = { testScheduler.currentTime }, diskCache = disk)
+        val calls = mutableListOf<Pair<Long, List<String>>>()
+        val values = linkedMapOf<String, String>()
+        launch {
+            queue.resolve(route, provider { keys -> calls += testScheduler.currentTime to keys; keys.associateWith { "new" } },
+                listOf("hola", "nuevo")) { values += it }
+        }
+        advanceTimeBy(119); runCurrent()
+        assertTrue(calls.isEmpty(), "$calls")
+        advanceTimeBy(1); runCurrent()
+        // Only the key the disk could not answer reaches the provider, as soon as the load is done.
+        assertEquals(listOf(120L to listOf("nuevo")), calls)
+        assertEquals(mapOf("hola" to "hello", "nuevo" to "new"), values)
+        disk.flushAndClose()
+    }
+
+    @Test fun writeFailuresAreLoggedAndKeepTheCacheDirty() = runTest {
+        val blocked = directory.resolve("not-a-directory")
+        Files.writeString(blocked, "file")
+        LogCapture().use { log ->
+            val cache = PersistentTranslationCache(blocked, StandardTestDispatcher(testScheduler))
+            cache.put(route, "hola", "hello")
+            advanceTimeBy(1_000); runCurrent()
+            val line = log.named("translation_disk_cache_write_failed").first()
+            assertTrue(line.matches(Regex("event=translation_disk_cache_write_failed type=\\w+")), line)
+            assertEquals("hello", cache.get(route, "hola"))
+            cache.flushAndClose()
+            assertTrue(log.named("translation_disk_cache_write_failed").size >= 2, "a dirty cache retries at shutdown")
+        }
     }
 
     @Test fun loadingCompactsToBothBoundsInLeastRecentlyUsedOrder() = runTest {

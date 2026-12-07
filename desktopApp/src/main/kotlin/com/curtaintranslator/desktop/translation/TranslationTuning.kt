@@ -36,6 +36,9 @@ internal object TranslationTuning {
     const val DEEPL_BATCH_SIZE = 40
     const val OLLAMA_BATCH_SIZE = 12
 
+    /** While the disk cache loads, a key waits at most this long (from its arrival) before going out. */
+    const val DISK_LOAD_WAIT_MS = 300L
+
     /** Longest provider-side wait honoured for a Retry-After header. */
     const val MAX_RETRY_AFTER_MS = 2_000L
 

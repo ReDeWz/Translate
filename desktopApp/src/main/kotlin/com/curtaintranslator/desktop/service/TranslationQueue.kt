@@ -24,7 +24,11 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
 
 internal data class ReadingView(val y: Float, val height: Float, val direction: CurtainDirection, val band: Float) {
     val clip get() = CurtainGeometry.computeTranslatedClip(y, height, direction, band)
@@ -295,6 +299,7 @@ internal class TranslationQueue(
         val route = group.route
         while (currentCoroutineContext().isActive) {
             var wakeAt = Long.MAX_VALUE
+            var diskLoading = false
             val batches = mutableListOf<Batch>()
             val preempted = mutableListOf<Job>()
             val seen = synchronized(lock) {
@@ -317,6 +322,9 @@ internal class TranslationQueue(
                         Key(route, text) in flights || cached(route, text, wakeCollectors = true) != null
                     }
                     pending.queuedAt.keys.retainAll(wanted)
+                    // The lookups above start the disk load. While it runs, an empty disk index is no
+                    // evidence of a miss: hold keys for the load, at most DISK_LOAD_WAIT_MS each.
+                    diskLoading = diskCache?.isLoading == true
                     val readyViewport = mutableListOf<String>()
                     val readyTail = mutableListOf<String>()
                     var viewportFlush = Long.MAX_VALUE
@@ -329,7 +337,8 @@ internal class TranslationQueue(
                             wakeAt = minOf(wakeAt, due)
                         } else {
                             // Backoff already held these keys; do not extend it with another window.
-                            val flush = if (due > queuedAt) due else queuedAt + coalescingWindowMs
+                            val window = if (due > queuedAt) due else queuedAt + coalescingWindowMs
+                            val flush = if (diskLoading) maxOf(window, queuedAt + TranslationTuning.DISK_LOAD_WAIT_MS) else window
                             if (text in viewport) {
                                 readyViewport += text
                                 viewportFlush = minOf(viewportFlush, flush)
@@ -385,9 +394,16 @@ internal class TranslationQueue(
                 val abandoned = synchronized(lock) { batch.job = job; batch.abandoned || batch.preempted }
                 if (abandoned) job.cancel()
             }
-            if (wakeAt == Long.MAX_VALUE) version.first { it != seen }
-            else withTimeoutOrNull((wakeAt - nowMs()).coerceAtLeast(1L)) { version.first { it != seen } }
+            if (wakeAt == Long.MAX_VALUE) awaitChange(seen, diskLoading)
+            else withTimeoutOrNull((wakeAt - nowMs()).coerceAtLeast(1L)) { awaitChange(seen, diskLoading) }
         }
+    }
+
+    /** Returns on the next queue change or, while [diskLoading], when the disk load completes. */
+    private suspend fun awaitChange(seen: Long, diskLoading: Boolean) {
+        val disk = diskCache
+        if (!diskLoading || disk == null) version.first { it != seen }
+        else merge(version.filter { it != seen }.map { }, flow { disk.awaitLoaded(); emit(Unit) }).first()
     }
 
     // Called with the queue lock held. Another group's viewport of this engine has a key ready to send.
