@@ -95,6 +95,29 @@ class DebugPanelWindowTest {
     }
 
     @Test
+    fun aClosedPanelRefreshesAgainWhenItIsShownAgain() {
+        assumeFalse("Needs a desktop session", GraphicsEnvironment.isHeadless())
+        val panel = DebugPanelWindow(sources, excludeFromCapture = { true })
+        fun awaitReadsAbove(count: Int) {
+            val end = System.nanoTime() + 5_000_000_000L
+            while (reads.get() <= count) {
+                check(System.nanoTime() < end) { "the panel's reader never read the sources" }
+                Thread.sleep(10)
+            }
+        }
+        try {
+            onEdt { panel.show() }
+            awaitReadsAbove(0)
+            onEdt { panel.close() }
+            val closed = reads.get()
+            onEdt { panel.show() }
+            awaitReadsAbove(closed)
+        } finally {
+            onEdt { panel.close() }
+        }
+    }
+
+    @Test
     fun atMostOneReadIsInFlight() {
         assumeFalse("Needs a desktop session", GraphicsEnvironment.isHeadless())
         val queued = CopyOnWriteArrayList<Runnable>()

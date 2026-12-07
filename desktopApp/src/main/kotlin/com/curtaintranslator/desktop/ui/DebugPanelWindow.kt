@@ -137,12 +137,11 @@ internal class DebugPanelWindow(
         frame?.isVisible = false
     }
 
-    /** Hides and disposes the window and stops the reader it owns; [show] opens a new window. */
+    /** Hides and disposes the window; [show] opens a new one. The default reader thread ends on its own when idle. */
     fun close() {
         timer.stop()
         frame?.dispose()
         frame = null
-        if (reader is OwnReader) reader.shutdown()
     }
 
     /** Starts one read of the sources unless the panel is hidden or a read is still in flight. */
@@ -155,20 +154,28 @@ internal class DebugPanelWindow(
         }
     }
 
-    /** Reader thread: everything but painting happens here, so the EDT never waits on a source's lock. */
+    /**
+     * Reader thread: everything but painting happens here, so the EDT never waits on a source's lock. The next
+     * read is allowed once the EDT got this one, even when an `Error` escapes to the thread's crash handler.
+     */
     private fun readAndPost() {
-        val view = try {
-            DebugPanelModel.view(DebugPanelModel.read(sources), zone)
-        } catch (e: Exception) {
-            if (!failureLogged) {
-                failureLogged = true
-                Telemetry.error("debug_panel", e)
+        var view: DebugView? = null
+        try {
+            view = try {
+                DebugPanelModel.view(DebugPanelModel.read(sources), zone)
+            } catch (e: Exception) {
+                if (!failureLogged) {
+                    failureLogged = true
+                    Telemetry.error("debug_panel", e)
+                }
+                DebugPanelModel.failure(e)
             }
-            DebugPanelModel.failure(e)
-        }
-        SwingUtilities.invokeLater {
-            reading.set(false)
-            if (isVisible) content.render(view)
+        } finally {
+            val read = view
+            SwingUtilities.invokeLater {
+                reading.set(false)
+                if (read != null && isVisible) content.render(read)
+            }
         }
     }
 
