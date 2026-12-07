@@ -14,6 +14,7 @@ import com.curtaintranslator.desktop.translation.FormLabels
 import com.curtaintranslator.desktop.translation.TranslationEngineType
 import com.curtaintranslator.desktop.ui.ControlTuning
 import com.curtaintranslator.desktop.util.ReadingLog
+import com.curtaintranslator.desktop.win32.HighResolutionTimer
 import com.curtaintranslator.shared.translation.LanguageFilter
 import com.curtaintranslator.shared.translation.TranslationProvider
 import kotlinx.coroutines.*
@@ -97,6 +98,7 @@ internal class DesktopReadingSession(
     display: (DisplayUpdate) -> Unit,
     status: (Boolean, Recognition?) -> Unit,
     private val captureFailed: () -> Unit,
+    acquireTimer: () -> AutoCloseable = { HighResolutionTimer.acquire() },
 ) {
     // Threading: the parent's dispatcher (Dispatchers.Default); Swing work names Dispatchers.Swing. A failure that
     // escapes one of its coroutines is logged as `event=crash stage=reading_session`; the others keep running.
@@ -148,6 +150,11 @@ internal class DesktopReadingSession(
         automatic = { state().config.autoScanEnabled },
     )
 
+    // The 1 ms timer period that lets the strip camera keep its ~17 ms cadence (S2), held for exactly this session's
+    // life. Acquired last, so a failure earlier in the constructor cannot leak it; [close] releases it, and every way a
+    // session ends (stop, rescan, snip, capture failure, controller close) goes through the controller's endSession.
+    private val timer: AutoCloseable = acquireTimer()
+
     private fun installIfFresh(update: DisplayUpdate, display: (DisplayUpdate) -> Unit) {
         val live = state()
         if (live.snipMode || !current(this)) return // Snip can freeze an installed update, never install a new one.
@@ -175,5 +182,8 @@ internal class DesktopReadingSession(
         }
     }
 
-    fun close() { scope.cancel() }
+    /** Ends the session: its coroutines are cancelled and its timer handle is released, even if cancelling throws. */
+    fun close() {
+        try { scope.cancel() } finally { timer.close() }
+    }
 }

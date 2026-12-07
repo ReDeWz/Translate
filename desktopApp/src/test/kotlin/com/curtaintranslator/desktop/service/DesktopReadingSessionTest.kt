@@ -10,6 +10,7 @@ import java.awt.Rectangle
 import java.awt.image.BufferedImage
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.test.assertFailsWith
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -35,10 +36,21 @@ class DesktopReadingSessionTest {
 
     @AfterTest fun cancelParent() = parent.cancel()
 
+    /** Counts acquisitions and every close of the handles it gave out. */
+    private class CountingTimer {
+        val acquired = AtomicInteger()
+        val released = AtomicInteger()
+        fun acquire(): AutoCloseable {
+            acquired.incrementAndGet()
+            return AutoCloseable { released.incrementAndGet() }
+        }
+    }
+
     private fun session(
         captureImage: () -> BufferedImage,
         captureFailed: () -> Unit,
         monitor: MonitorInfo? = this.monitor,
+        timer: CountingTimer = CountingTimer(),
     ): DesktopReadingSession {
         val snapshot = DesktopCurtainState(isActive = true, excludeFromCaptureVerified = true, monitors = listOfNotNull(monitor))
         return DesktopReadingSession(
@@ -55,6 +67,7 @@ class DesktopReadingSessionTest {
             display = {},
             status = { _, _ -> },
             captureFailed = captureFailed,
+            acquireTimer = timer::acquire,
         )
     }
 
@@ -80,5 +93,41 @@ class DesktopReadingSessionTest {
             assertEquals(1, log.lines.count { it.startsWith("event=crash ") }, log.lines.toString())
             assertEquals(2, log.lines.count { it.startsWith("event=error stage=capture type=IOException") }, log.lines.toString())
         }
+    }
+
+    @Test
+    fun aSessionHoldsOneHighResolutionTimerHandleUntilItIsClosed() {
+        val timer = CountingTimer()
+        val reading = session(captureImage = { BufferedImage(64, 48, BufferedImage.TYPE_INT_RGB) }, captureFailed = {}, timer = timer)
+        assertEquals(1, timer.acquired.get())
+        assertEquals(0, timer.released.get())
+        reading.close()
+        assertEquals(1, timer.acquired.get())
+        assertEquals(1, timer.released.get())
+    }
+
+    @Test
+    fun aSessionWhoseCaptureFailsReleasesItsTimerWhenTheCurtainStops() = runBlocking {
+        val timer = CountingTimer()
+        val stopped = CompletableDeferred<Unit>()
+        lateinit var reading: DesktopReadingSession
+        // The controller answers a capture failure by stopping the curtain, which closes the session.
+        reading = session(captureImage = { throw IOException() }, captureFailed = {
+            reading.close()
+            stopped.complete(Unit)
+        }, timer = timer)
+        reading.captureFrames()
+        withTimeout(5_000) { stopped.await() }
+        assertEquals(1, timer.acquired.get())
+        assertEquals(1, timer.released.get())
+    }
+
+    @Test
+    fun aSessionThatCannotStartTakesNoTimerHandle() {
+        val timer = CountingTimer()
+        assertFailsWith<IllegalStateException> {
+            session(captureImage = { error("never captured") }, captureFailed = {}, monitor = null, timer = timer)
+        }
+        assertEquals(0, timer.acquired.get())
     }
 }
