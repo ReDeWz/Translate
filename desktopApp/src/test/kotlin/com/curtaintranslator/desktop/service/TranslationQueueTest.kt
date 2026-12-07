@@ -297,5 +297,85 @@ class TranslationQueueTest {
         queue.resolve(deepL, p, listOf("answered")) {}
         assertEquals(listOf(deepL), times)
     }
-}
 
+    // A provider stopped by a final failure must not be shown as Ok while it stays stopped.
+    @Test fun healthStaysFailedWhileTheProviderIsBlocked() = runTest {
+        val queue = TranslationQueue(backgroundScope, nowMs = { testScheduler.currentTime }, coalescingWindowMs = 0)
+        val gate = CompletableDeferred<Unit>()
+        val calls = mutableListOf<List<String>>()
+        val p = reporting { keys ->
+            calls += keys
+            if ("word 0" in keys) refusal(ProviderErrorKind.QUOTA, 456)
+            else { gate.await(); ProviderReply(keys.associateWith { "translated $it" }) }
+        }
+        backgroundScope.launch { queue.resolve(route, p, (0 until 30).map { "word $it" }) {} }
+        runCurrent()
+        assertEquals(2, calls.size, "two concurrent batches expected: $calls")
+        assertEquals(ProviderHealth.Failed(ProviderErrorKind.QUOTA), queue.health.value[FAST_WEB])
+
+        gate.complete(Unit) // the other in-flight batch of the same provider answers after the final failure
+        runCurrent()
+        backgroundScope.launch { queue.resolve(route, p, listOf("word nueva")) {} }
+        advanceTimeBy(60_000); runCurrent()
+        val blocked = calls.size == 2
+        assertTrue(blocked, "provider no longer blocked: $calls")
+        assertEquals(ProviderHealth.Failed(ProviderErrorKind.QUOTA), queue.health.value[FAST_WEB],
+            "health says the engine is fine while the provider stays stopped until resetHealth()")
+    }
+
+    // Lane releases and preemption must never leak or double-free a lane.
+    @Test fun laneAccountingSurvivesReleaseAbandonAndCompletion() = runTest {
+        val queue = TranslationQueue(backgroundScope, nowMs = { testScheduler.currentTime })
+        val r = route.copy(engine = DEEPL_API)
+        var current = 0
+        var peak = 0
+        val gates = mutableMapOf<String, CompletableDeferred<Unit>>()
+        val p = provider { keys ->
+            current++; peak = maxOf(peak, current)
+            try {
+                gates.getOrPut(keys.first()) { CompletableDeferred() }.await()
+                keys.associateWith { "t $it" }
+            } finally { current-- }
+        }
+        var view = queue.replaceViewport(null, r, p, listOf("uno"), backgroundScope)
+        advanceTimeBy(30); runCurrent()
+        for (text in listOf("dos", "tres", "cuatro", "cinco")) {
+            view = queue.replaceViewport(view, r, p, listOf(text), backgroundScope)
+            advanceTimeBy(30); runCurrent()
+        }
+        assertEquals(3, peak, "lanes + 2 in flight at most")
+        gates.values.toList().forEach { it.complete(Unit) }
+        runCurrent()
+        advanceTimeBy(100); runCurrent()
+        gates.values.toList().forEach { it.complete(Unit) }
+        runCurrent()
+        view.close()
+        runCurrent()
+        assertEquals(0, current)
+
+        // After everything settled, the engine is back to exactly one lane.
+        peak = 0
+        val hold = CompletableDeferred<Unit>()
+        val q = provider { keys -> current++; peak = maxOf(peak, current); try { hold.await(); keys.associateWith { "x" } } finally { current-- } }
+        repeat(4) { i -> backgroundScope.launch { queue.resolve(r, q, listOf("palabra $i")) {} }; runCurrent() }
+        advanceTimeBy(100); runCurrent()
+        assertEquals(1, peak, "a leaked or double-freed lane changes DeepL's concurrency")
+        hold.complete(Unit); runCurrent()
+    }
+
+    // One key whose Fast Web reply is unreadable (typed PARSE, nothing answered) is not evidence that
+    // unrelated requests should stop: only a thrown request or a multi-key batch with no answer cools the lane down.
+    @Test fun singleKeyTypedFailureDoesNotDelayAnUnrelatedNewKey() = runTest {
+        val queue = TranslationQueue(backgroundScope, nowMs = { testScheduler.currentTime }, coalescingWindowMs = 0)
+        val calls = mutableListOf<Pair<Long, List<String>>>()
+        val p = reporting { keys ->
+            calls += testScheduler.currentTime to keys
+            if (keys == listOf("malo")) refusal(ProviderErrorKind.PARSE, 200) else ProviderReply(keys.associateWith { "ok" })
+        }
+        backgroundScope.launch { queue.resolve(route, p, listOf("malo")) {} }
+        runCurrent()
+        backgroundScope.launch { queue.resolve(route, p, listOf("nuevo")) {} }
+        runCurrent()
+        assertEquals(listOf(0L to listOf("malo"), 0L to listOf("nuevo")), calls)
+    }
+}

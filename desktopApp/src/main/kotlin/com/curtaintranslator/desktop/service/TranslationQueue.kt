@@ -512,8 +512,10 @@ internal class TranslationQueue(
             val final = failure?.kind?.isFinal == true
             var released = false
             // Providers handle HTTP 429/Retry-After themselves. A single omitted entry,
-            // including a retry of one bad key, is not evidence that unrelated requests should stop.
-            val stopWebLane = route.engine == FAST_WEB && !final && (failure != null ||
+            // including a retry of one bad key with a typed error, is not evidence that
+            // unrelated requests should stop: only a thrown request or a multi-key batch
+            // with no answer cools the lane down.
+            val stopWebLane = route.engine == FAST_WEB && !final && (thrown != null ||
                 (keys.size > 1 && !answered))
             // A preempted request already gave its lane and keys back (they may be in flight again).
             val preempted = synchronized(lock) {
@@ -561,6 +563,10 @@ internal class TranslationQueue(
     /** Called with the queue lock held after every completed request. */
     private fun recordHealth(engine: TranslationEngineType, provider: TranslationProvider, answered: Boolean,
                              failure: ProviderError?, now: Long) {
+        // A provider stopped by a final failure stays Failed until resetHealth(), even when an
+        // older request of the same instance answers afterwards: the panel must not say Ok while
+        // nothing more is sent.
+        if (provider in blocked && failure?.kind?.isFinal != true) return
         val before = _health.value.getValue(engine)
         val after = when {
             failure == null -> if (answered) ProviderHealth.Ok else return
