@@ -83,21 +83,54 @@ Referencia sintética (página de 2560 × 1440 llena de texto, OCR `en-GB`): emp
 
 ## Leer los registros
 
-En PowerShell, también si el lanzador abrió la app sin consola:
+Cada ejecución de la app escribe **un fichero propio** en `%LOCALAPPDATA%\CurtainTranslator\logs` (si esa variable no existe, en la carpeta temporal de Java). El nombre lleva la hora de inicio y el número de proceso: `reading-<aaaaMMdd-HHmmss>-<pid>.log`. Si el fichero llega a unos 20 MB, la sesión sigue en `reading-<…>-<pid>.2.log`, `.3.log`, etc. Solo se conservan las sesiones más recientes, como mucho 20 ficheros y 100 MB en total: los más antiguos se borran al abrir uno nuevo. Los `reading-0.log`, `reading-1.log` y `reading-2.log` de versiones anteriores no se tocan; se pueden borrar a mano.
+
+Para seguir la sesión actual en PowerShell, también si el lanzador abrió la app sin consola:
 
 ```powershell
-Get-Content "$env:LOCALAPPDATA\CurtainTranslator\logs\reading-0.log" -Tail 30 -Wait
+$log = Get-ChildItem "$env:LOCALAPPDATA\CurtainTranslator\logs\reading-*.log" | Sort-Object LastWriteTime | Select-Object -Last 1
+Get-Content $log.FullName -Tail 30 -Wait
 ```
 
-Se conservan tres ficheros rotatorios de aproximadamente 500 KB cada uno por instancia. Los nuevos registros guardan **recuentos, estados y tiempos**, no texto leído, traducciones, respuestas HTTP, imágenes ni claves. Las capturas en vivo pasan al proceso OCR por un canal binario local: no se escribe un BMP temporal. La elección del motor sigue determinando si los textos salen del equipo.
+Para ver solo errores y avisos: `Get-Content $log.FullName -Wait | Select-String ' (ERROR|WARN) '`.
+
+Cada registro ocupa **una sola línea**:
+
+```text
+2026-12-07T20:15:03.123+01:00 INFO thread=DefaultDispatcher-worker-3 session=k3f9 scan=42 event=ocr_stages recognizeMs=301.2 ...
+```
+
+- Hora local ISO-8601 con milisegundos y diferencia con UTC.
+- Nivel: `ERROR`, `WARN`, `INFO`, `DEBUG` o `TRACE`.
+- `thread=`: hilo que emitió el registro; los espacios del nombre se cambian por `_`.
+- `session=`: identificador corto de esta ejecución.
+- `scan=`: solo si el registro pertenece a un escaneo identificado.
+- Después, los campos `clave=valor` del evento, empezando por `event=`. Un salto de línea dentro de un campo se escribe como espacio.
+
+La primera línea de cada sesión es `event=session_start`, con `pid`, versión de Java, sistema operativo, arquitectura y nivel de registro, sin rutas.
+
+**Niveles.** Por defecto se escribe `INFO` y lo más grave (`WARN`, `ERROR`). Para arrancar con más detalle, define la propiedad `curtain.log.level` (`debug` o `trace`) antes de abrir la app desde la misma ventana de PowerShell:
+
+```powershell
+$env:JAVA_TOOL_OPTIONS = '-Dcurtain.log.level=debug'
+.\Abrir-Translator-PC.cmd
+```
+
+La variable solo afecta a esa ventana; para volver a `INFO`, ejecuta `Remove-Item Env:JAVA_TOOL_OPTIONS` y reinicia la app. Un valor desconocido deja `INFO`. Cada cambio de nivel con la app en marcha queda escrito como `event=log_level level=<nivel>`. `-Dcurtain.log.dir=<carpeta>` cambia la carpeta de los registros. Las pruebas (`:desktopApp:test`), `benchReading` y `replayReading` escriben siempre en `desktopApp\build\logs\test`, `…\bench` y `…\replay`, nunca en los registros del usuario.
+
+**Escritura sin esperas.** La app nunca espera al disco: los registros pasan por una cola de 8.192 entradas que vacía un hilo propio (`curtain-log-writer`); el fichero se vuelca cuando la cola se vacía y, con actividad continua, al menos cada 250 ms. Si la cola se llena, los registros sobrantes se descartan y, en cuanto hay sitio, aparece `event=log_dropped count=<descartados>`. Al cerrar la app se escriben los pendientes, con una espera máxima de 1 s. Si la carpeta no se puede abrir, el registro sigue por la salida de errores y en memoria, y anota `event=log_open_failed type=<excepción>`; un fallo de escritura posterior anota `event=log_write_failed`. `event=log_continued part=<n>` abre cada fichero de continuación.
+
+**Errores.** Un error se escribe como `event=error stage=<etapa> type=<excepción> at=<marcos> cause=<excepción de la causa o none>`. `at=` lista hasta cinco marcos del propio código (`Clase.método:línea`, del más interno al más externo, separados por `<`); nunca se escribe el mensaje de la excepción. Algunos errores y avisos (`event=warn`) llevan además `reason=<código>`.
+
+Los registros guardan **recuentos, estados y tiempos**, no texto leído, traducciones, respuestas HTTP, URL, imágenes, claves ni rutas. Las capturas en vivo pasan al proceso OCR por un canal binario local: no se escribe un BMP temporal. La elección del motor sigue determinando si los textos salen del equipo.
 
 | Si observas… | Mira estos datos |
 |---|---|
 | Letras mal reconocidas antes de traducir | `ocr_language`: compara `requested` y `active`. Si falta el paquete OCR de español o francés en Windows, el selector de destino no lo instala. Tras instalarlo, reinicia la app. |
-| Faltan bloques | En `scan`, compara `ocrBlocks` con `eligible` (filtro), `missing` (motor), `unchanged` (respuesta idéntica), `artwork` (fondo/tinta no seguros), `prepared` (nuevos), `retained` (conservados con píxeles idénticos), `aligned` (situados) y `visible` (en el lado traducido al publicar). No se puede deducir cobertura semántica de estos números. |
-| Resultados lentos | `captureMs`, `ocrMs` (incluye BMP y puente), `providerMs` (tiempo de los lotes del motor; puede solaparse con `previewMs`), `previewMs`, `layoutMs` y `ageMs` hasta publicar. `cacheHits` cuenta textos; `renderHits`, composiciones. `partial_preview` indica una publicación parcial. |
-| Texto desplazado, demasiado pequeño o grueso | `tracking` agrega cada ~5 s los sondeos reales y el número acumulado de bloques movidos u ocultos; no son FPS. `condensed` cuenta ajustes por debajo del 65 % del ancho natural; `bold` cuenta los bloques con peso fuerte. |
-| Se interrumpe la traducción | `provider_http` incluye motor y código HTTP; `error` incluye etapa y tipo de excepción. Si `overlay captureExcluded=false`, se detiene la cortina para evitar realimentar el OCR con su propia salida. |
+| Faltan bloques | En `scan`, compara `ocrBlocks` con `eligible` (filtro), `prepared` (nuevos), `retained` (conservados con píxeles idénticos), `aligned` (situados) y `visible` (en el lado traducido al publicar). Las frases que el motor no devolvió se cuentan como `missing` en `provider_batch`. No se puede deducir cobertura semántica de estos números. |
+| Resultados lentos | `captureMs` y `ocrMs` (incluye el envío al ayudante OCR) en `recognition`; `queuedMs` y `providerMs` de cada lote en `provider_batch`; `layoutMs` en `scan`; `ageMs` hasta publicar. `cacheHits` cuenta textos resueltos por la caché. |
+| Texto desplazado | `tracking` agrega cada ~5 s los sondeos reales y el número acumulado de bloques movidos u ocultos; no son FPS. |
+| Se interrumpe la traducción | `provider_http` incluye motor y código HTTP; `error` incluye etapa, tipo de excepción y marcos. Si `overlay captureExcluded=false`, se detiene la cortina para evitar realimentar el OCR con su propia salida. |
 
 ## Velocidad y cobertura: comprobación del 26-11-2026
 

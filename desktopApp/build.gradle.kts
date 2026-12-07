@@ -98,6 +98,13 @@ val stageRuntime by tasks.registering(Sync::class) {
     from(compileWinOcrHelper) { into("bin") }
 }
 
+// Tests, benches and replays write their session logs under build/logs, never into the user's logs.
+fun logDirFor(name: String): String = layout.buildDirectory.dir("logs/$name").get().asFile.absolutePath
+
+tasks.test {
+    systemProperty("curtain.log.dir", logDirFor("test"))
+}
+
 tasks.register<JavaExec>("replayReading") {
     group = "verification"
     description = "Replays local OCR and overlay tracking on saved frames without a translation service"
@@ -105,6 +112,7 @@ tasks.register<JavaExec>("replayReading") {
     classpath = sourceSets["test"].runtimeClasspath
     mainClass.set("com.curtaintranslator.desktop.qa.ReadingReplayKt")
     systemProperty("curtain.ocr.helper", nativeOcrExe.get().asFile.absolutePath)
+    systemProperty("curtain.log.dir", logDirFor("replay"))
 }
 
 tasks.register<JavaExec>("benchReading") {
@@ -115,5 +123,6 @@ tasks.register<JavaExec>("benchReading") {
     mainClass.set("com.curtaintranslator.desktop.qa.BenchRunnerKt")
     systemProperty("curtain.ocr.helper", nativeOcrExe.get().asFile.absolutePath)
     systemProperty("curtain.bench.root", layout.buildDirectory.dir("bench").get().asFile.absolutePath)
+    systemProperty("curtain.log.dir", logDirFor("bench"))
     systemProperty("java.awt.headless", "true")
 }
