@@ -136,7 +136,7 @@ internal class LogEngine(
                 val request = record.control
                 when {
                     request == null -> {
-                        writeRecord(record)
+                        writeGuarded(record)
                         dirty = true
                     }
                     request.stop -> stop = request
@@ -191,6 +191,15 @@ internal class LogEngine(
 
     private fun writeLine(record: LogLevel, fields: String) =
         writeRecord(LogRecord(clock(), record, TelemetryTuning.WRITER_THREAD, null, fields))
+
+    /** An unexpected failure costs one record, never the writer thread (which would silence the log). */
+    private fun writeGuarded(record: LogRecord) {
+        try {
+            writeRecord(record)
+        } catch (e: Exception) {
+            runCatching { writeLine(LogLevel.WARN, "event=log_writer_error type=${ErrorFields.typeName(e)}") }
+        }
+    }
 
     /** Formats, writes and feeds the stats; a failing primary sink is replaced by the fallback once. */
     private fun writeRecord(record: LogRecord) {

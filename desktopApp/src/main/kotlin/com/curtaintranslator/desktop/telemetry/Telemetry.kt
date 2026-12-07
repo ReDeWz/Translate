@@ -61,6 +61,12 @@ internal object Telemetry {
         log(LogLevel.ERROR, "event=error stage=${token(stage)} ${ErrorFields.describe(error)}")
     }
 
+    /** `event=crash stage=<stage> type=... at=... cause=...` for uncaught exceptions; see [CrashReporter]. */
+    fun crash(stage: String, error: Throwable) {
+        if (!isEnabled(LogLevel.ERROR)) return
+        log(LogLevel.ERROR, "event=crash stage=${token(stage)} ${ErrorFields.describe(error)}")
+    }
+
     /** `event=error stage=<stage> reason=<code>` plus the throwable description when there is one. */
     fun error(stage: String, reason: String, error: Throwable?) = coded(LogLevel.ERROR, "error", stage, reason, error)
 

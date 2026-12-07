@@ -2,6 +2,7 @@ package com.curtaintranslator.desktop.telemetry
 
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.io.PrintStream
 import java.time.ZoneOffset
 import java.util.concurrent.TimeUnit
@@ -100,5 +101,39 @@ class AsyncLogWriterTest {
         assertTrue(ring[2].endsWith(" event=after_fallback"), ring[2])
         val printed = err.toString(Charsets.UTF_8).lines().filter { it.isNotEmpty() }
         assertEquals(ring, printed)
+    }
+
+    @Test
+    fun aWriteFailureMovesTheSessionToTheFallbackWithoutLosingTheRecord() {
+        val failing = object : LogSink {
+            override val currentFile: File? = null
+            override fun open() = Unit
+            override fun write(line: CharSequence): Boolean {
+                if ("event=boom" in line) throw IOException("secret disk detail")
+                return false
+            }
+            override fun flush() = Unit
+            override fun close() = Unit
+        }
+        val err = ByteArrayOutputStream()
+        val engine = LogEngine(
+            testSettings(), "fail", failing, "event=session_start",
+            fallbackSink = { StderrSink(PrintStream(err, true, Charsets.UTF_8), ringLines = 16) },
+        )
+        try {
+            engine.log(LogLevel.INFO, "event=boom")
+            engine.log(LogLevel.INFO, "event=after")
+            assertTrue(engine.flush(5_000))
+        } finally {
+            engine.close(5_000)
+        }
+
+        assertTrue(engine.fallback)
+        val ring = engine.recentLines(16)
+        assertEquals(3, ring.size, ring.toString())
+        assertTrue(ring[0].contains(" WARN ") && ring[0].endsWith(" event=log_write_failed type=IOException"), ring[0])
+        assertTrue(ring[1].endsWith(" event=boom") && ring[2].endsWith(" event=after"), ring.toString())
+        assertFalse("secret" in err.toString(Charsets.UTF_8))
+        assertEquals(listOf(ring[0]), engine.recentErrors(5))
     }
 }
