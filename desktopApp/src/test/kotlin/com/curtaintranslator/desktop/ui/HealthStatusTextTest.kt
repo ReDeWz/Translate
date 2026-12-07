@@ -123,10 +123,14 @@ class HealthStatusTextTest {
             HealthLine("No funcionan Alt+Mayús+T, Alt+Mayús+R y Alt+Mayús+G: puede que otra aplicación ya los use", HealthTone.WARNING),
             HealthStatusText.hotkeys(linkedSetOf("Alt+Shift+G", "Alt+Shift+R", "Alt+Shift+T")),
         )
-        // Four or more keep to the list, so the line still fits two rows at the window's minimum width.
+        // Four or more name only the letters, so the line still fits two rows at the window's minimum width.
         assertEquals(
-            HealthLine("No funcionan Alt+Mayús+T, Alt+Mayús+I, Alt+Mayús+L, Alt+Mayús+R, Alt+Mayús+P y Alt+Mayús+C", HealthTone.WARNING),
+            HealthLine("No funcionan los atajos Alt+Mayús con T, I, L, R, P, C y G", HealthTone.WARNING),
             HealthStatusText.hotkeys(GlobalHotkeyAction.entries.dropLast(1).map { it.shortcutLabel }.toSet()),
+        )
+        assertEquals(
+            HealthLine("No funcionan los atajos Alt+Mayús con T, I, L y R", HealthTone.WARNING),
+            HealthStatusText.hotkeys(linkedSetOf("Alt+Shift+R", "Alt+Shift+L", "Alt+Shift+I", "Alt+Shift+T")),
         )
         assertEquals(
             HealthLine("Ningún atajo funciona: usa los botones del panel", HealthTone.ERROR),

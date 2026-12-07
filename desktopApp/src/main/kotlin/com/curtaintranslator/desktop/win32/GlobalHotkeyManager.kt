@@ -24,6 +24,7 @@ enum class GlobalHotkeyAction(val id: Int, val vkCode: Int, val shortcutLabel: S
     CAPTURE_MODE(6, 0x50, "Alt+Shift+P"),       // P
     CENTER_CURTAIN(5, 0x43, "Alt+Shift+C"),     // C
     RECORD_VIEW(7, 0x47, "Alt+Shift+G"),        // G
+    DEBUG_PANEL(8, 0x44, "Alt+Shift+D"),        // D
     ;
 
     companion object {

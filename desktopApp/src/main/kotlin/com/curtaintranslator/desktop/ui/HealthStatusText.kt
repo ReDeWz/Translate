@@ -102,12 +102,16 @@ internal object HealthStatusText {
                 HealthLine("Ningún atajo funciona: usa los botones del panel", HealthTone.ERROR)
             missing.size == 1 -> HealthLine("No funciona ${missing[0]}: puede que otra aplicación ya lo use", HealthTone.WARNING)
             else -> {
-                val list = "${missing.dropLast(1).joinToString(", ")} y ${missing.last()}"
-                // A long list keeps to the keys so the line still fits two rows at the window's minimum width.
-                val reason = if (missing.size <= ControlTuning.HEALTH_HOTKEYS_WITH_REASON) {
-                    ": puede que otra aplicación ya los use"
-                } else ""
-                HealthLine("No funcionan $list$reason", HealthTone.WARNING)
+                if (missing.size <= ControlTuning.HEALTH_HOTKEYS_WITH_REASON) {
+                    val list = "${missing.dropLast(1).joinToString(", ")} y ${missing.last()}"
+                    HealthLine("No funcionan $list: puede que otra aplicación ya los use", HealthTone.WARNING)
+                } else {
+                    // A long list names only the letters, so the line still fits two rows at the window's
+                    // minimum width.
+                    val keys = missing.map { it.substringAfterLast('+') }
+                    val letters = "${keys.dropLast(1).joinToString(", ")} y ${keys.last()}"
+                    HealthLine("No funcionan los atajos Alt+Mayús con $letters", HealthTone.WARNING)
+                }
             }
         }
     }

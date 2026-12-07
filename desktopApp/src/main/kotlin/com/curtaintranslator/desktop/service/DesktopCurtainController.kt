@@ -1,5 +1,7 @@
 package com.curtaintranslator.desktop.service
 
+import com.curtaintranslator.desktop.ui.DebugSources
+import com.curtaintranslator.desktop.ui.DebugPanelWindow
 import com.curtaintranslator.desktop.capture.IncrementalOcr
 import com.curtaintranslator.desktop.overlay.PatchReuse
 import com.curtaintranslator.desktop.util.ReadingLog
@@ -113,6 +115,7 @@ internal fun desktopHotkeyHandler(
     toggleMinimal: () -> Unit,
     rescan: () -> Unit,
     center: () -> Unit,
+    toggleDebugPanel: () -> Unit = {},
 ): (GlobalHotkeyAction) -> Unit = fun(action: GlobalHotkeyAction) {
     when (action) {
         GlobalHotkeyAction.RECORD_VIEW -> toggleRecording()
@@ -122,6 +125,7 @@ internal fun desktopHotkeyHandler(
         GlobalHotkeyAction.TOGGLE_MINIMAL_LINE -> if (isActive()) toggleMinimal()
         GlobalHotkeyAction.FORCE_RESCAN -> if (isActive()) rescan()
         GlobalHotkeyAction.CENTER_CURTAIN -> if (isActive()) center()
+        GlobalHotkeyAction.DEBUG_PANEL -> toggleDebugPanel()
     }
 }
 
@@ -231,6 +235,7 @@ class DesktopCurtainController : Closeable {
         toggleMinimal = { setMinimalLineOnly(!_state.value.config.minimalLineOnly) },
         rescan = { triggerScan(force = true) },
         center = ::centerCurtain,
+        toggleDebugPanel = ::toggleDebugPanel,
     )
 
     private val hotkeyManager = GlobalHotkeyManager { action ->
@@ -251,6 +256,24 @@ class DesktopCurtainController : Closeable {
         refreshMonitors()
         refreshOllamaModelsAsync()
         hotkeyManager.start()
+    }
+
+    /** EDT only. Created on the first Alt+Shift+D and closed with the controller. */
+    private var debugPanel: DebugPanelWindow? = null
+
+    /** Alt+Shift+D (S1): shows or hides the live debug panel; works with the curtain stopped too. EDT only. */
+    private fun toggleDebugPanel() {
+        check(SwingUtilities.isEventDispatchThread())
+        if (closed.get()) return
+        val panel = debugPanel ?: DebugPanelWindow(
+            DebugSources(
+                translationQueue = { translations.stats() },
+                providerHealth = { translations.health.value },
+                ocrHealth = { ocrEngine.health.value },
+                unavailableHotkeys = { hotkeyManager.unavailable.value },
+            ),
+        ).also { debugPanel = it }
+        panel.toggle()
     }
 
     /**
@@ -822,6 +845,7 @@ class DesktopCurtainController : Closeable {
             runCatching { languagePopup?.dispose() }
             runCatching { handleWindow?.dispose() }
             runCatching { canvasWindow?.dispose() }
+            runCatching { debugPanel?.close() }
         }
         if (SwingUtilities.isEventDispatchThread()) {
             disposeWindows.run()

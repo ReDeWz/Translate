@@ -170,10 +170,12 @@ class RecordingTest {
             "CENTER_CURTAIN" to (5 to 0x43),
             "CAPTURE_MODE" to (6 to 0x50),
             "RECORD_VIEW" to (7 to 0x47),
+            "DEBUG_PANEL" to (8 to 0x44),
         )
         assertEquals(expected, GlobalHotkeyAction.entries.associate { it.name to (it.id to it.vkCode) })
         assertEquals("Alt+Shift+G", GlobalHotkeyAction.RECORD_VIEW.shortcutLabel)
-        assertEquals(null, GlobalHotkeyAction.fromId(8))
+        assertEquals("Alt+Shift+D", GlobalHotkeyAction.DEBUG_PANEL.shortcutLabel)
+        assertEquals(null, GlobalHotkeyAction.fromId(9))
         val actions = mutableListOf<String>()
         val dispatch = desktopHotkeyHandler(
             toggleRecording = { actions.add("record") },
@@ -184,9 +186,10 @@ class RecordingTest {
             toggleMinimal = { actions.add("minimal") },
             rescan = { actions.add("rescan") },
             center = { actions.add("center") },
+            toggleDebugPanel = { actions.add("debug") },
         )
-        for (id in 1..7) dispatch(assertNotNull(GlobalHotkeyAction.fromId(id)))
-        assertEquals(listOf("curtain", "invert", "minimal", "rescan", "center", "snip", "record"), actions)
+        for (id in 1..8) dispatch(assertNotNull(GlobalHotkeyAction.fromId(id)))
+        assertEquals(listOf("curtain", "invert", "minimal", "rescan", "center", "snip", "record", "debug"), actions)
     }
 
     private fun start(
