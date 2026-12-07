@@ -70,6 +70,33 @@ class GlobalHotkeyManagerTest {
         assertTrue(hotkeys.unavailable.value.isEmpty())
     }
 
+    @Test fun aLaterRegistrationOfEveryHotkeyClearsTheUnavailableOnes() {
+        var pump = FakePump(mapOf(TOGGLE_CURTAIN to 1409))
+        val hotkeys = GlobalHotkeyManager(
+            newPump = { pump }, supported = true, log = { logs += it },
+            error = { stage, e -> errors += "$stage ${e.javaClass.simpleName}" }, onAction = {},
+        )
+        hotkeys.start()
+        assertEquals(setOf("Alt+Shift+T"), hotkeys.awaitUnavailable(1))
+        hotkeys.close()
+
+        // The other application let the key go: every hotkey registers on the next start.
+        pump = FakePump()
+        hotkeys.start()
+        assertEquals(emptySet(), hotkeys.awaitUnavailable(0))
+        pump.messages.put(HotkeyMessage.Failed(1400))
+        assertEquals(GlobalHotkeyAction.entries.size, hotkeys.awaitUnavailable(GlobalHotkeyAction.entries.size).size)
+        hotkeys.close()
+
+        // A clean start after a failed message loop clears the "every hotkey" state too.
+        pump = FakePump()
+        hotkeys.start()
+        assertEquals(emptySet(), hotkeys.awaitUnavailable(0))
+        hotkeys.close()
+        assertEquals(listOf("event=hotkey_unavailable key=Alt+Shift+T code=1409", "event=hotkey_loop_ended code=1400"), logs)
+        assertTrue(errors.isEmpty(), errors.toString())
+    }
+
     @Test fun messageLoopFailureIsLoggedAndLeavesEveryHotkeyUnavailable() {
         val pump = FakePump()
         val hotkeys = manager(pump)

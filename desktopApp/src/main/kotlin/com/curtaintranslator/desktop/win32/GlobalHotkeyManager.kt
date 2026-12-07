@@ -1,5 +1,6 @@
 package com.curtaintranslator.desktop.win32
 
+import com.curtaintranslator.desktop.telemetry.CrashReporter
 import com.curtaintranslator.desktop.util.ReadingLog
 import com.sun.jna.platform.win32.Kernel32
 import com.sun.jna.platform.win32.User32
@@ -84,7 +85,8 @@ class GlobalHotkeyManager internal constructor(
     private val unavailableLabels = MutableStateFlow<Set<String>>(emptySet())
 
     /** Labels such as "Alt+Shift+T" of hotkeys that do not work: refused by Windows at
-     * registration (usually taken by another application), or every one once the loop failed. */
+     * registration (usually taken by another application), or every one once the loop failed.
+     * Each start replaces it, so a later start that registers every hotkey clears it. */
     val unavailable: StateFlow<Set<String>> = unavailableLabels.asStateFlow()
 
     fun start() {
@@ -93,9 +95,8 @@ class GlobalHotkeyManager internal constructor(
 
         val latch = CountDownLatch(1)
         readyLatch = latch
-        val thread = Thread({ runMessageLoop(latch) }, "curtain-global-hotkeys").apply {
-            isDaemon = true
-        }
+        // A fresh factory per start keeps the thread name; an Error escaping the loop is logged as a crash.
+        val thread = CrashReporter.threadFactory("curtain-global-hotkeys", daemon = true).newThread { runMessageLoop(latch) }
         workerThread = thread
         thread.start()
     }
@@ -117,7 +118,7 @@ class GlobalHotkeyManager internal constructor(
                     log("event=hotkey_unavailable key=${action.shortcutLabel} code=$code")
                 }
             }
-            if (refused.isNotEmpty()) unavailableLabels.value = refused
+            unavailableLabels.value = refused
             latch.countDown()
             pumpMessages(current)
         } catch (e: RuntimeException) {
