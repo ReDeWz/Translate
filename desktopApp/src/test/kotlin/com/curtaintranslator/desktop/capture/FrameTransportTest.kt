@@ -16,6 +16,7 @@ import java.util.UUID
 import java.util.logging.Handler
 import java.util.logging.LogRecord
 import java.util.logging.Logger
+import org.junit.Assume.assumeTrue
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -24,25 +25,61 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class FrameTransportTest {
-    @Test
-    fun nativeHeaderParserRejectsBadStrideBeforeOpeningMapping() {
-        if (!Platform.isWindows()) return
+    /** Sends [input] to a fresh real helper, closes its stdin and returns its replies and exit code. */
+    private fun nativeSession(input: ByteArray): Pair<List<Map<String, Any?>>, Int> {
+        assumeTrue("Windows OCR helper runs on Windows only", Platform.isWindows())
         val exe = WindowsOcrEngine().use { assertNotNull(it.resolveHelperExecutable()) }
         val proc = ProcessBuilder(exe.absolutePath).start()
         try {
-            val name = "Local\\CurtainOcr-${UUID.randomUUID()}"
-            proc.outputStream.bufferedWriter(Charsets.UTF_8).use {
-                it.appendLine("FRAME4:48:3:4:12:1.5:$name:0") // Valid, but mapping does not exist.
-                it.appendLine("FRAME4:48:3:4:16:1.5:$name:0") // Malformed even without any pixels.
-            }
+            proc.outputStream.use { it.write(input) }
             assertTrue(proc.waitFor(5, TimeUnit.SECONDS))
             val replies = proc.inputStream.bufferedReader(Charsets.UTF_8).useLines { lines ->
                 lines.map(SimpleJson::parseObject).toList()
             }
             assertEquals(4, (replies[0]["protocol"] as Number).toInt())
-            assertEquals(1, (replies[1]["mapUnavailable"] as Number).toInt())
-            assertEquals("InvalidDataException", replies[2]["errorType"])
+            return replies.drop(1) to proc.exitValue()
         } finally { proc.destroyForcibly() }
+    }
+
+    @Test
+    fun nativeHelperRejectsBadFrame4HeadersWithStableCodesAndKeepsRunning() {
+        val name = "Local\\CurtainOcr-${UUID.randomUUID()}"
+        val (replies, exit) = nativeSession(("FRAME4:48:3:4:12:1.5:$name:0\n" + // Valid, but mapping does not exist.
+            "FRAME4:48:3:4:16:1.5:$name:0\n" + // Malformed even without any pixels.
+            "FRAME4:48:3:4:12:3.0:$name:0\n" + // Unsupported scale.
+            "LANG:\n").toByteArray(Charsets.UTF_8))
+        assertEquals(1, (replies[0]["mapUnavailable"] as Number).toInt())
+        assertEquals("MAP_UNAVAILABLE", replies[0]["code"])
+        assertEquals(2, (replies[0]["winError"] as Number).toInt()) // ERROR_FILE_NOT_FOUND
+        assertEquals("0x80070002", replies[0]["hresult"])
+        for (reply in replies.subList(1, 3)) {
+            assertEquals(false, reply["ok"])
+            assertEquals("BAD_HEADER", reply["code"])
+            assertEquals("InvalidDataException", reply["errorType"])
+            assertTrue(Regex("0x[0-9A-F]{8}").matches(reply["hresult"] as String), "$reply")
+        }
+        assertEquals(true, replies[3]["ok"]) // Still reading commands.
+        assertEquals(4, replies.size)
+        assertEquals(0, exit)
+    }
+
+    @Test
+    fun nativeHelperSkipsTheDeclaredPipePayloadOfABadHeaderAndKeepsRunning() {
+        // The payloads are all newlines: had they been read as commands, the replies would be out of step.
+        val (replies, exit) = nativeSession("FRAME:48:3:4:16:BGRA8\n".toByteArray(Charsets.UTF_8) +
+            ByteArray(48) { 10 } + "FRAME:48:3:4:12:RGBA8\n".toByteArray(Charsets.UTF_8) + ByteArray(48) { 10 } +
+            "LANG:\n".toByteArray(Charsets.UTF_8))
+        assertEquals(listOf<Any?>("BAD_HEADER", "BAD_HEADER"), replies.take(2).map { it["code"] })
+        assertEquals(true, replies[2]["ok"])
+        assertEquals(3, replies.size)
+        assertEquals(0, exit)
+    }
+
+    @Test
+    fun nativeHelperEndsOnlyWhenAPipeHeaderCannotBeResynchronised() {
+        val (replies, exit) = nativeSession("FRAME:4x8:3:4:12:BGRA8\nLANG:\n".toByteArray(Charsets.UTF_8))
+        assertEquals("BAD_HEADER_FATAL", replies.single()["code"])
+        assertTrue(exit != 0)
     }
 
     @Test

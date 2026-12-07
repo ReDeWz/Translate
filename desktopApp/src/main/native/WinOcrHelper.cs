@@ -17,6 +17,8 @@ using Windows.Storage.Streams;
 /// <summary>
 /// Persistent native Windows 11 OCR stdio worker built on Windows.Media.Ocr.OcrEngine.
 /// Reads one command or image file path per line on stdin and emits one compact UTF-8 JSON line on stdout.
+/// Every error reply carries a stable "code" (the app's OcrFailureCode), the exception type and its HRESULT.
+/// Exit codes: 0 stdin closed or QUIT, 1 HELPER_FATAL, 2 NO_LANGUAGE_PACK, 3 STARTUP_FAILED, 4 BAD_HEADER_FATAL.
 /// </summary>
 public static class WinOcrHelper
 {
@@ -33,12 +35,21 @@ public static class WinOcrHelper
         try
         {
             _engine = CreateDefaultEngine();
-            if (_engine == null)
-            {
-                WriteLine("{\"ready\":false,\"error\":\"No Windows OCR language packs are installed.\"}");
-                return 2;
-            }
+        }
+        catch (Exception ex)
+        {
+            WriteLine(ErrorReply("ready", "STARTUP_FAILED", ex, ex.Message));
+            return 3;
+        }
+        if (_engine == null)
+        {
+            WriteLine("{\"ready\":false,\"code\":\"NO_LANGUAGE_PACK\"," +
+                "\"error\":\"No Windows OCR language packs are installed.\"}");
+            return 2;
+        }
 
+        try
+        {
             // Emit ready handshake with available OCR languages
             var sb = new StringBuilder(256);
             sb.Append("{\"ready\":true,\"protocol\":").Append(ProtocolVersion).Append(",\"active\":\"");
@@ -84,36 +95,42 @@ public static class WinOcrHelper
                 if (mapped || cmd.StartsWith("FRAME:", StringComparison.Ordinal))
                 {
                     var receive = Stopwatch.StartNew();
-                    string[] header = cmd.Split(':');
-                    if (mapped ? header.Length != 8 :
-                        ((header.Length != 6 && header.Length != 7) || header[5] != "BGRA8"))
-                        throw new InvalidDataException("Invalid frame header");
-                    int count = int.Parse(header[1], CultureInfo.InvariantCulture);
-                    int width = int.Parse(header[2], CultureInfo.InvariantCulture);
-                    int height = int.Parse(header[3], CultureInfo.InvariantCulture);
-                    int stride = int.Parse(header[4], CultureInfo.InvariantCulture);
-                    if (count < 4 || count > MaxFrameBytes || width <= 0 || height <= 0 ||
-                        stride != width * 4L || count != (long)stride * height)
-                        throw new InvalidDataException("Invalid frame dimensions or size");
-                    double scale = mapped ? ParseScale(header[5]) :
-                        header.Length == 7 ? ParseScale(header[6]) : DefaultScale(width);
-                    if (payload.Length != count) payload = new byte[count];
+                    FrameHeader frame;
+                    try
+                    {
+                        frame = ParseFrameHeader(cmd, mapped);
+                    }
+                    catch (Exception ex)
+                    {
+                        if (!(ex is InvalidDataException || ex is FormatException || ex is OverflowException)) throw;
+                        // A mapped frame has no payload on the pipe: reject it and read the next command.
+                        if (mapped) { WriteLine(ErrorResponse(ex, "BAD_HEADER")); continue; }
+                        // A pipe payload follows its header: skip exactly the declared bytes to stay in step.
+                        long declared;
+                        if (!TryDeclaredCount(cmd, out declared))
+                        {
+                            WriteLine(ErrorResponse(ex, "BAD_HEADER_FATAL"));
+                            return 4;
+                        }
+                        SkipBytes(input, declared, payload);
+                        WriteLine(ErrorResponse(ex, "BAD_HEADER"));
+                        continue;
+                    }
+                    if (payload.Length != frame.Count) payload = new byte[frame.Count];
                     if (mapped)
                     {
-                        long offset = long.Parse(header[7], NumberStyles.None, CultureInfo.InvariantCulture);
-                        if (header[6].Length == 0 || offset > long.MaxValue - count)
-                            throw new InvalidDataException("Invalid frame mapping");
                         try
                         {
-                            using (var map = MemoryMappedFile.OpenExisting(header[6], MemoryMappedFileRights.Read))
-                            using (var view = map.CreateViewStream(offset, count, MemoryMappedFileAccess.Read))
-                                ReadFrameBytes(view, payload);
+                            using (var map = MemoryMappedFile.OpenExisting(frame.MapName, MemoryMappedFileRights.Read))
+                            using (var view = map.CreateViewStream(frame.Offset, frame.Count, MemoryMappedFileAccess.Read))
+                                ReadFrameBytes(view, payload, frame.Count);
                         }
-                        catch (IOException) { WriteLine("{\"ok\":false,\"mapUnavailable\":1}"); continue; }
-                        catch (UnauthorizedAccessException) { WriteLine("{\"ok\":false,\"mapUnavailable\":1}"); continue; }
+                        catch (IOException ex) { WriteLine(MapUnavailable(ex)); continue; }
+                        catch (UnauthorizedAccessException ex) { WriteLine(MapUnavailable(ex)); continue; }
                     }
-                    else ReadFrameBytes(input, payload);
-                    WriteLine(ProcessFrame(payload, count, width, height, stride, scale, receive.Elapsed.TotalMilliseconds));
+                    else ReadFrameBytes(input, payload, frame.Count);
+                    WriteLine(ProcessFrame(payload, frame.Count, frame.Width, frame.Height, frame.Stride, frame.Scale,
+                        receive.Elapsed.TotalMilliseconds));
                     continue;
                 }
                 string result = ProcessFile(cmd);
@@ -123,16 +140,70 @@ public static class WinOcrHelper
         }
         catch (Exception ex)
         {
-            WriteLine(ErrorResponse(ex));
+            WriteLine(ErrorResponse(ex, "HELPER_FATAL"));
             return 1;
         }
     }
 
-    private static void ReadFrameBytes(Stream source, byte[] payload)
+    private struct FrameHeader
     {
-        for (int pos = 0; pos < payload.Length;)
+        public int Count, Width, Height, Stride;
+        public double Scale;
+        public string MapName;
+        public long Offset;
+    }
+
+    private static FrameHeader ParseFrameHeader(string cmd, bool mapped)
+    {
+        string[] header = cmd.Split(':');
+        if (mapped ? header.Length != 8 :
+            ((header.Length != 6 && header.Length != 7) || header[5] != "BGRA8"))
+            throw new InvalidDataException("Invalid frame header");
+        var frame = new FrameHeader();
+        frame.Count = int.Parse(header[1], CultureInfo.InvariantCulture);
+        frame.Width = int.Parse(header[2], CultureInfo.InvariantCulture);
+        frame.Height = int.Parse(header[3], CultureInfo.InvariantCulture);
+        frame.Stride = int.Parse(header[4], CultureInfo.InvariantCulture);
+        if (frame.Count < 4 || frame.Count > MaxFrameBytes || frame.Width <= 0 || frame.Height <= 0 ||
+            frame.Stride != frame.Width * 4L || frame.Count != (long)frame.Stride * frame.Height)
+            throw new InvalidDataException("Invalid frame dimensions or size");
+        frame.Scale = mapped ? ParseScale(header[5]) :
+            header.Length == 7 ? ParseScale(header[6]) : DefaultScale(frame.Width);
+        if (mapped)
         {
-            int read = source.Read(payload, pos, payload.Length - pos);
+            frame.MapName = header[6];
+            frame.Offset = long.Parse(header[7], NumberStyles.None, CultureInfo.InvariantCulture);
+            if (frame.MapName.Length == 0 || frame.Offset > long.MaxValue - frame.Count)
+                throw new InvalidDataException("Invalid frame mapping");
+        }
+        return frame;
+    }
+
+    /// <summary>The byte count a pipe header declares, when it can be read at all.</summary>
+    private static bool TryDeclaredCount(string cmd, out long count)
+    {
+        string[] header = cmd.Split(':');
+        count = 0;
+        return header.Length >= 2 &&
+            long.TryParse(header[1], NumberStyles.None, CultureInfo.InvariantCulture, out count);
+    }
+
+    private static void SkipBytes(Stream source, long count, byte[] payload)
+    {
+        byte[] scratch = payload.Length >= 65536 ? payload : new byte[65536];
+        while (count > 0)
+        {
+            int read = source.Read(scratch, 0, (int)Math.Min(scratch.Length, count));
+            if (read == 0) throw new EndOfStreamException();
+            count -= read;
+        }
+    }
+
+    private static void ReadFrameBytes(Stream source, byte[] payload, int count)
+    {
+        for (int pos = 0; pos < count;)
+        {
+            int read = source.Read(payload, pos, count - pos);
             if (read == 0) throw new EndOfStreamException();
             pos += read;
         }
@@ -197,7 +268,7 @@ public static class WinOcrHelper
         }
         catch (Exception ex)
         {
-            return ErrorResponse(ex);
+            return ErrorResponse(ex, "LANGUAGE_FAILED");
         }
     }
 
@@ -245,8 +316,10 @@ public static class WinOcrHelper
 
     private static string ProcessFile(string path)
     {
+        // The message would carry the path: the reply keeps a fixed one.
         try { return ProcessImage(File.ReadAllBytes(path)); }
-        catch (IOException) { return "{\"ok\":false,\"error\":\"Could not read input file\"}"; }
+        catch (IOException ex) { return ErrorReply("ok", "INPUT_UNREADABLE", ex, "Could not read input file"); }
+        catch (UnauthorizedAccessException ex) { return ErrorReply("ok", "INPUT_UNREADABLE", ex, "Could not read input file"); }
     }
 
     private static string ProcessImage(byte[] bytes)
@@ -305,7 +378,7 @@ public static class WinOcrHelper
         }
         catch (Exception ex)
         {
-            return ErrorResponse(ex);
+            return ErrorResponse(ex, "RECOGNITION_ERROR");
         }
     }
 
@@ -355,17 +428,38 @@ public static class WinOcrHelper
         }
         catch (Exception ex)
         {
-            return ErrorResponse(ex);
+            return ErrorResponse(ex, "RECOGNITION_ERROR");
         }
     }
 
     private static IWicFactory _wic;
     private static byte[] _scaledPixels = new byte[0];
 
-    private static string ErrorResponse(Exception ex)
+    private static string ErrorResponse(Exception ex, string code)
     {
-        return "{\"ok\":false,\"errorType\":\"" + EscapeJson(ex.GetType().Name) +
-            "\",\"error\":\"" + EscapeJson(ex.Message) + "\"}";
+        return ErrorReply("ok", code, ex, ex.Message);
+    }
+
+    /// <summary>{"ok"|"ready":false,"code","errorType","hresult","error"}; the app logs only code, type and HRESULT.</summary>
+    private static string ErrorReply(string status, string code, Exception ex, string message)
+    {
+        return "{\"" + status + "\":false,\"code\":\"" + code + "\",\"errorType\":\"" + EscapeJson(ex.GetType().Name) +
+            "\",\"hresult\":\"" + FormatHresult(ex.HResult) + "\",\"error\":\"" + EscapeJson(message) + "\"}";
+    }
+
+    private static string MapUnavailable(Exception ex)
+    {
+        // A Win32 failure surfaces as HRESULT 0x8007xxxx, where xxxx is the Windows error code.
+        int hr = ex.HResult;
+        int winError = (hr & unchecked((int)0xFFFF0000)) == unchecked((int)0x80070000) ? hr & 0xFFFF : -1;
+        return "{\"ok\":false,\"mapUnavailable\":1,\"code\":\"MAP_UNAVAILABLE\",\"winError\":" +
+            winError.ToString(CultureInfo.InvariantCulture) + ",\"errorType\":\"" + EscapeJson(ex.GetType().Name) +
+            "\",\"hresult\":\"" + FormatHresult(hr) + "\"}";
+    }
+
+    private static string FormatHresult(int hr)
+    {
+        return "0x" + hr.ToString("X8", CultureInfo.InvariantCulture);
     }
 
     private static void CopyPixels(SoftwareBitmap bitmap, byte[] pixels)
