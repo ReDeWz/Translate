@@ -28,6 +28,29 @@ Los fotogramas contienen toda la pantalla del monitor seleccionado y **solo se g
 - Un sondeo breve compara la página con el fotograma del OCR. Cada bloque debe coincidir en su posición fija o desplazada antes de pintarse. Si no hay coincidencia, se oculta hasta el siguiente resultado, también cuando hay una respuesta tardía. Con el escaneo automático desactivado hay que volver a escanear manualmente.
 - Una traducción ya conocida se puede mostrar antes de que termine el resto del lote. La caché de dibujo está limitada a 2 millones de píxeles y 180 entradas. Solo reutiliza una máscara si coincide el texto traducido, la geometría relativa y la huella del papel y las letras. Un nombre que el motor devuelve idéntico no se considera un fallo. Una respuesta ausente sí: se reintenta con espera creciente (1–15 s si la página no cambia).
 
+## Cambios del 07-12-2026 (realtime v4, fases 0 y 1)
+
+- **Registro de sesión.** Cada ejecución escribe su propio fichero, con hora en milisegundos, hilo, sesión y escaneo; los detalles están en «Leer los registros».
+- **Ayudante de OCR sin fallos mudos.** Si el ayudante no arranca, falta el paquete de idioma, la memoria compartida no está disponible o un fotograma llega mal formado, el registro anota un código fijo en lugar de un mensaje. Un encabezado de fotograma mal formado ya no cierra el ayudante: responde con un error y sigue leyendo. Su salida de errores y su código de salida quedan anotados cuando termina. El ayudante reutiliza el mapa de bits y los búferes entre fotogramas: en la referencia de 136 fotogramas la conversión baja de 12,9 a 9,3 ms (p50) y de 42,1 a 20,4 ms (p95), con el mismo reconocimiento en todos los tamaños de letra.
+- **Cámara de franjas más rápida.** Mientras la cortina funciona, se pide al sistema un temporizador de 1 ms (Windows usa 15,6 ms por defecto) y el gancho de la rueda del ratón despierta la cámara en lugar de esperar al siguiente sondeo. En la prueba en vivo, una pasada de franjas bajó de ~46 ms a ~17 ms.
+- **Errores de Windows con su código.** Las llamadas a Windows de la ventana superpuesta, los atajos y el gancho del ratón anotan el código de `GetLastError`. Un atajo que otra aplicación ya usa queda anotado y la app sabe cuál falta.
+
+Datos nuevos en el registro:
+
+| Evento | Qué mide |
+|---|---|
+| `ocr_failure` | `code`: `HELPER_MISSING`, `NO_LANGUAGE_PACK`, `PROTOCOL_MISMATCH`, `STARTUP_FAILED`, `STARTUP_TIMEOUT`, `REQUEST_TIMEOUT`, `HELPER_EXITED`, `BAD_HEADER`, `BAD_HEADER_FATAL`, `RECOGNITION_ERROR`, `MAP_UNAVAILABLE`, `LANGUAGE_FAILED`, `INPUT_UNREADABLE` o `HELPER_FATAL`; `stage`: `startup`, `request` o `frame`. Sustituye a `ocr_helper_error` y a los errores `ocr_worker_timeout` y `ocr_worker_io` |
+| `ocr_helper_exit` | `code` (código de salida, `alive` o `unknown`), `reason`, `stderrLines` y `stderrTypes` (solo tipos, nunca el texto) |
+| `ocr_map_unavailable` | `side` (`client` o `helper`) y `winError`; el fotograma sigue por la tubería |
+| `ocr_lock_timeout` | `waitedMs`: espera hasta que otro fotograma soltó el ayudante |
+| `ocr_warmup` | `ms` y `ok`: arranque del ayudante sin fotograma |
+| `ocr_scale` | nuevo campo `regionsComplete`: `false` si alguna relectura a 2× falló |
+| `timer_resolution` | `periodMs` y `applied`: temporizador de 1 ms pedido y concedido |
+| `win32_error` | `call` (nombre de la llamada) y `code` (`GetLastError`) |
+| `hotkey_unavailable` | `key` y `code`: atajo que no se pudo registrar |
+| `hotkey_loop_ended` | `code`: el bucle de atajos terminó |
+| `scroll_hook` | `available=false` si no se pudo instalar el gancho; `alive=false silentMs=<n>` si deja de recibir eventos |
+
 ## Cambios del 03-12-2026 (realtime v3, fase 0 y 1)
 
 - **OCR por memoria compartida (protocolo 4).** Los fotogramas llegan al ayudante de OCR por memoria compartida; si no está disponible, se usa la tubería de antes. La ampliación ya no es fija: la decide el texto de lectura del fotograma anterior (líneas de 12 caracteres o más; el cuartil inferior de sus alturas, ponderado por caracteres): ≥ 20 px: 1×; 14–20 px: 1,5×; menos: 2×. Unas pocas etiquetas pequeñas (horas, contadores, botones) ya no amplían toda la página: las líneas por debajo de la altura cómoda de esa escala (20 px a 1×, 14 px a 1,5×) se vuelven a leer a 2× en una segunda pasada, recortadas con al menos una altura de línea de margen y apiladas en una sola imagen; sus palabras sustituyen a las de la primera pasada con las cajas exactas. `ocr_scale` anota la escala, `readingPx`, `regions` y `regionMs`. Una página solo con texto grande se lee a 1×: en la referencia sintética de 2560 × 1440 el OCR completo tarda ~155 ms (p50) frente a ~299 ms antes, con las mismas 837 palabras.
