@@ -138,7 +138,7 @@ Cada registro ocupa **una sola línea**:
 - Nivel: `ERROR`, `WARN`, `INFO`, `DEBUG` o `TRACE`.
 - `thread=`: hilo que emitió el registro; los espacios del nombre se cambian por `_`.
 - `session=`: identificador corto de esta ejecución.
-- `scan=`: solo si el registro pertenece a un escaneo identificado.
+- `scan=`: solo si el registro pertenece a un escaneo identificado: el número del sondeo que procesa el seguimiento, que también llevan el OCR, la maqueta y la pintura que ese sondeo lanza.
 - Después, los campos `clave=valor` del evento, empezando por `event=`. Un salto de línea dentro de un campo se escribe como espacio.
 
 La primera línea de cada sesión es `event=session_start`, con `pid`, versión de Java, sistema operativo, arquitectura y nivel de registro, sin rutas.

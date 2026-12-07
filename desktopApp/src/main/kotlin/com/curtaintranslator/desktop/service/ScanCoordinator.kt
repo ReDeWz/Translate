@@ -3,6 +3,7 @@ package com.curtaintranslator.desktop.service
 import com.curtaintranslator.desktop.capture.*
 import com.curtaintranslator.desktop.overlay.ReadingPatch
 import com.curtaintranslator.desktop.overlay.PageTypography
+import com.curtaintranslator.desktop.telemetry.ScanTrace
 import com.curtaintranslator.desktop.util.ReadingLog
 import com.curtaintranslator.shared.model.BoundingBox
 import com.curtaintranslator.shared.translation.TranslationProvider
@@ -12,6 +13,7 @@ import kotlinx.coroutines.selects.onTimeout
 import kotlinx.coroutines.selects.select
 import java.awt.Rectangle
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.EmptyCoroutineContext
 
 internal data class Candidate(val block: OcrTextBlock, val local: String? = null, val token: Any = Any(),
                              val physicalShift: Int = 0, private val origin: OcrTextBlock = block,
@@ -65,9 +67,15 @@ internal class ScanCoordinator(
     }
     private data class Prepared(val translation: String, val sprites: List<ReadingPatch>?)
     private sealed interface Result {
-        data class Ocr(val ticket: Ticket, val page: Recognition?) : Result
+        /** The scan whose log lines the processing of this result carries, if any. */
+        val scanId: Long? get() = null
+        data class Ocr(val ticket: Ticket, val page: Recognition?) : Result {
+            override val scanId get() = ticket.paint.id
+        }
         data class Layout(val generation: Long, val source: Probe, val items: Map<Candidate,Prepared>,
-                          val scan: ScanPaint?, val elapsedMs: Long) : Result
+                          val scan: ScanPaint?, val elapsedMs: Long) : Result {
+            override val scanId get() = scan?.id
+        }
         data class LayoutFailure(val generation: Long) : Result
         data class RetryLayout(val generation: Long) : Result
         data class ExpirePrediction(val since: Long) : Result
@@ -160,23 +168,32 @@ internal class ScanCoordinator(
                     // A settle signal is sent after the ticket of its change: pick that ticket up first.
                     ticket = ocr.tryReceive().getOrNull() ?: event as? Ticket ?: ticket
                 }
-                val startNs = nowNs()
-                val start = System.nanoTime()
-                val page = try { withContext(ticket.observation) { recognize(ticket.frame) } }
-                catch (e: CancellationException) { throw e }
-                catch (e: Exception) { ReadingLog.error("recognition",e); null }
-                pacing.ran(ticket.paced,startNs,nowNs())
-                ReadingLog.event("event=recognition id=${ticket.paint.id} captureMs=${ticket.frame.captureMs} " +
-                    "paceWaitMs=${(startNs-idleNs)/1_000_000} ocrMs=${(System.nanoTime()-start)/1_000_000} " +
-                    "ocrMode=${page?.mode} ocrBlocks=${page?.ocrBlocks}")
-                results.send(Result.Ocr(ticket,page))
+                // The read and its log lines carry the id of the exposure that scheduled it.
+                traced(ticket.paint.id) {
+                    val startNs = nowNs()
+                    val start = System.nanoTime()
+                    val page = try { withContext(ticket.observation) { recognize(ticket.frame) } }
+                    catch (e: CancellationException) { throw e }
+                    catch (e: Exception) { ReadingLog.error("recognition",e); null }
+                    pacing.ran(ticket.paced,startNs,nowNs())
+                    ReadingLog.event("event=recognition id=${ticket.paint.id} captureMs=${ticket.frame.captureMs} " +
+                        "paceWaitMs=${(startNs-idleNs)/1_000_000} ocrMs=${(System.nanoTime()-start)/1_000_000} " +
+                        "ocrMode=${page?.mode} ocrBlocks=${page?.ocrBlocks}")
+                    results.send(Result.Ocr(ticket,page))
+                }
             }
         }
         scope.launch {
             while (isActive) select<Unit> {
-                frames.onReceive { step("tracking") { track(frames.tryReceive().getOrNull() ?: it) } }
+                frames.onReceive {
+                    val exposure = frames.tryReceive().getOrNull() ?: it
+                    // Each processed exposure is one scan: its tracking, the read it schedules and the
+                    // layout and displays that follow log scan=<id>.
+                    val id = ids.incrementAndGet()
+                    traced(id) { step("tracking") { track(exposure,id) } }
+                }
                 strips.changes.onReceive { step("strip_tracking") { onStrip(it) } }
-                results.onReceive { step("scan_result") { accept(it) } }
+                results.onReceive { result -> traced(result.scanId) { step("scan_result") { accept(result) } } }
                 viewport.onReceive { step("viewport") {
                     if (readingView != view()) {
                         arrange()
@@ -185,6 +202,12 @@ internal class ScanCoordinator(
                 } }
             }
         }
+    }
+
+    /** Runs [action] with scan=<[id]> on every log record it emits, on whichever thread it continues
+     * (the EDT included); restores the caller's trace when it suspends or ends. */
+    private suspend fun traced(id: Long?, action: suspend () -> Unit) {
+        if (id == null) action() else withContext(ScanTrace(id)) { action() }
     }
 
     private suspend fun step(stage: String, action: suspend () -> Unit) {
@@ -288,7 +311,7 @@ internal class ScanCoordinator(
         unverified.clear()
     }
 
-    private suspend fun track(exposure: Exposure) {
+    private suspend fun track(exposure: Exposure, scanId: Long) {
         val frame=exposure.frame
         probes++
         val lag = (nowNs()-exposure.offeredNs).coerceAtLeast(0L)
@@ -325,7 +348,8 @@ internal class ScanCoordinator(
             quietNs = frame.timeNs
             if (settled(motion.from)) settledChanges.trySend(motion.from.timeNs)
             if (missedDisplay || wasProjected || registration?.changed == true) publish()
-            if (automatic() && frame.timeNs >= retryAt) schedule(exposure,motion,paced = true,settled = settled(motion.from))
+            if (automatic() && frame.timeNs >= retryAt)
+                schedule(exposure,scanId,motion,paced = true,settled = settled(motion.from))
             return
         }
         // A change that follows a settled page is not part of a stream (video, carousel, animation).
@@ -337,7 +361,7 @@ internal class ScanCoordinator(
         if (!related) pageFamily = null
         val next = mutableListOf<ReadingPatch>()
         val movedTraces = mutableMapOf<ReadingPatch,PaintTrace>()
-        val movement = MotionPaint(frame.timeNs)
+        val movement = MotionPaint(frame.timeNs,scanId)
         if (old != null && motion != null && related) {
             for (patch in old.patches) {
                 val dy = motion.offset(patch.box) ?: continue
@@ -366,7 +390,7 @@ internal class ScanCoordinator(
         publication = null
         haveCoverage = haveCoverage && motion?.fullyCovered == true
         if (!haveCoverage && (old == null || automatic()))
-            schedule(exposure,motion,paced = old != null && motion?.verifiedScroll != true,settled = settledBefore)
+            schedule(exposure,scanId,motion,paced = old != null && motion?.verifiedScroll != true,settled = settledBefore)
         arrange(force = lost.any { it in carriedTokens } || retryOccluded)
         publish()
     }
@@ -392,11 +416,11 @@ internal class ScanCoordinator(
 
     private fun settled(anchor: Probe) = quietNs?.let { it - anchor.timeNs >= ScanTuning.SETTLED_NS } == true
 
-    private fun schedule(exposure: Exposure,motion: FrameMotion?,paced: Boolean,settled: Boolean = false) {
+    private fun schedule(exposure: Exposure,scanId: Long,motion: FrameMotion?,paced: Boolean,settled: Boolean = false) {
         retryAt = Long.MAX_VALUE
         reportStatus(true,null)
         ocr.trySend(Ticket(revision,pageId,OcrObservation(exposure.number,exposure.frame,motion),
-            ScanPaint(ids.incrementAndGet(),exposure.frame.timeNs),paced,settled))
+            ScanPaint(scanId,exposure.frame.timeNs),paced,settled))
     }
 
     private suspend fun accept(result: Result) {
@@ -576,7 +600,8 @@ internal class ScanCoordinator(
         val origin = scan
         val page = inventory
         val family = pageFamily
-        layout = scope.launch {
+        // Layout, its prepare calls and their log lines carry the scan whose read produced the candidates.
+        layout = scope.launch(origin?.let { ScanTrace(it.id) } ?: EmptyCoroutineContext) {
             suspend fun build(values: List<Pair<Candidate,String>>) {
                 var start = System.nanoTime()
                 var preview = true

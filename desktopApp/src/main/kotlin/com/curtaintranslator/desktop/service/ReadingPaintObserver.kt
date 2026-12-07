@@ -5,6 +5,7 @@ import com.curtaintranslator.desktop.capture.ReadingScene
 import com.curtaintranslator.desktop.capture.StripStamp
 import com.curtaintranslator.desktop.overlay.ReadingPatch
 import com.curtaintranslator.desktop.overlay.DesktopCurtainCanvasWindow
+import com.curtaintranslator.desktop.telemetry.withTrace
 import com.curtaintranslator.desktop.util.ReadingLog
 import java.awt.Graphics
 import java.awt.Rectangle
@@ -15,7 +16,8 @@ import kotlin.math.ceil
 import kotlin.math.floor
 
 internal data class ScanPaint(val id: Long, val startNs: Long) { var painted = false }
-internal class MotionPaint(val startNs: Long) { var painted = false }
+/** [scanId]: the exposure whose tracking moved the line (null for strip-camera motion). */
+internal class MotionPaint(val startNs: Long, val scanId: Long? = null) { var painted = false }
 internal data class PaintTrace(val scan: ScanPaint?, val motion: MotionPaint? = null, val blockId: Any = Any(),
                               val sourceWords: List<Rectangle> = emptyList())
 
@@ -46,13 +48,15 @@ internal class DisplayUpdate(val scene: ReadingScene, val traces: Map<ReadingPat
                     (pixel ushr 24) != 0 && ((pixel xor scene.anchor.frame.image.getRGB(x,y)) and 0xffffff) != 0
                 }
             }) continue
+            // Paint events carry the scan id of the exposure they measure.
             if (scan != null && !scan.painted) {
                 scan.painted = true
-                event("event=first_paint id=${scan.id} firstPaintMs=${(nowNs-scan.startNs)/1_000_000}")
+                withTrace(scan.id) { event("event=first_paint id=${scan.id} firstPaintMs=${(nowNs-scan.startNs)/1_000_000}") }
             }
             if (motion != null && !motion.painted) {
                 motion.painted = true
-                event("event=motion_paint motionToPaintMs=${(nowNs-motion.startNs)/1_000_000}")
+                val line = "event=motion_paint motionToPaintMs=${(nowNs-motion.startNs)/1_000_000}"
+                motion.scanId?.let { withTrace(it) { event(line) } } ?: event(line)
             }
         }
     }
