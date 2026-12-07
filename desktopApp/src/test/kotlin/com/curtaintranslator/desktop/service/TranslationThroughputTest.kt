@@ -1,11 +1,13 @@
 package com.curtaintranslator.desktop.service
 
 import com.curtaintranslator.desktop.capture.OcrTextBlock
+import com.curtaintranslator.desktop.translation.PersistentTranslationCache
 import com.curtaintranslator.desktop.translation.TranslationEngineType.*
 import com.curtaintranslator.shared.model.BoundingBox
 import com.curtaintranslator.shared.model.CurtainDirection.ABOVE_TRANSLATED
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
 import java.util.logging.Handler
 import java.util.logging.LogRecord
 import java.util.logging.Logger
@@ -152,6 +154,77 @@ class TranslationThroughputTest {
         runCurrent()
         assertEquals(listOf(listOf("hola")), calls)
         assertEquals(mapOf(" hola " to "hello"), delivered)
+    }
+
+    @Test fun replacedViewportFreesItsLaneButLateRepliesStillReachBothCaches() = runTest {
+        val directory = Files.createTempDirectory("curtain-lanes-test")
+        try {
+            val disk = PersistentTranslationCache(directory, StandardTestDispatcher(testScheduler))
+            val queue = TranslationQueue(backgroundScope, nowMs = { testScheduler.currentTime }, diskCache = disk)
+            val r = route.copy(engine = DEEPL_API)
+            val calls = mutableListOf<Pair<Long, List<String>>>()
+            val gates = mutableMapOf<String, CompletableDeferred<Unit>>()
+            val p = provider { keys ->
+                calls += testScheduler.currentTime to keys
+                gates.getOrPut(keys.first()) { CompletableDeferred() }.await()
+                keys.associateWith { "translated $it" }
+            }
+            var view = queue.replaceViewport(null, r, p, listOf("uno"), backgroundScope)
+            advanceTimeBy(30); runCurrent()
+            assertEquals(listOf(25L to listOf("uno")), calls)
+
+            // DeepL has one lane: "uno" left the screen, so "dos" goes out after its own 25 ms window.
+            view = queue.replaceViewport(view, r, p, listOf("dos"), backgroundScope)
+            advanceTimeBy(24); runCurrent()
+            assertEquals(1, calls.size)
+            advanceTimeBy(1); runCurrent()
+            assertEquals(55L to listOf("dos"), calls.last())
+            advanceTimeBy(5)
+            view = queue.replaceViewport(view, r, p, listOf("tres"), backgroundScope)
+            advanceTimeBy(30); runCurrent()
+            assertEquals(85L to listOf("tres"), calls.last())
+
+            // Lane limit + 2: a fourth request waits for one of the three in flight.
+            advanceTimeBy(5)
+            view = queue.replaceViewport(view, r, p, listOf("cuatro"), backgroundScope)
+            advanceTimeBy(500); runCurrent()
+            assertEquals(3, calls.size)
+            gates.getValue("uno").complete(Unit)
+            runCurrent()
+            assertEquals(listOf("cuatro"), calls.last().second)
+
+            queue.resolve(r, provider { fail("a late reply must stay cached") }, listOf("uno")) {
+                assertEquals(mapOf("uno" to "translated uno"), it)
+            }
+            assertEquals("translated uno", disk.get(r, "uno"))
+            gates.values.forEach { it.complete(Unit) }
+            view.close()
+            disk.flushAndClose()
+        } finally {
+            Files.walk(directory).use { paths -> paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) } }
+        }
+    }
+
+    @Test fun firstBatchAfterAViewportChangeCarriesTheEightKeysNearestTheCurtain() = runTest {
+        val queue = TranslationQueue(backgroundScope, nowMs = { testScheduler.currentTime })
+        val batches = mutableListOf<Pair<Long, List<String>>>()
+        val p = provider { keys -> batches += testScheduler.currentTime to keys; keys.associateWith { "translated $it" } }
+        val start = queue.replaceViewport(null, route, p, listOf("inicio"), backgroundScope)
+        advanceTimeBy(100); runCurrent()
+        assertEquals(listOf(25L to listOf("inicio")), batches)
+
+        val view = ReadingView(500f, 1000f, ABOVE_TRANSLATED, 100f)
+        val blocks = ((200..490 step 10).toList() + listOf(520, 510, 750)).map { y ->
+            OcrTextBlock(BoundingBox(0f, y.toFloat(), 20f, y + 5f), "row $y", 1, 5f, emptyList())
+        }
+        val ordered = view.prioritize(blocks).map { it.text }
+        val changed = queue.replaceViewport(start, route, p, ordered, backgroundScope)
+        advanceTimeBy(24); runCurrent()
+        assertEquals(1, batches.size)
+        advanceTimeBy(1); runCurrent()
+        assertEquals(listOf(125L to ordered.take(8), 125L to ordered.drop(8)), batches.drop(1))
+        assertEquals((490 downTo 420 step 10).map { "row $it" }, batches[1].second)
+        changed.close()
     }
 
     @Test fun batchLogReportsWaitFromTheOldestKeyRatherThanTheLatestArrival() = runTest {

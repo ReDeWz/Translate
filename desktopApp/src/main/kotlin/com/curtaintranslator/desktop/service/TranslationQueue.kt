@@ -8,6 +8,7 @@ import com.curtaintranslator.desktop.translation.ProviderErrorKind
 import com.curtaintranslator.desktop.translation.ProviderHealth
 import com.curtaintranslator.desktop.translation.TranslationEngineType
 import com.curtaintranslator.desktop.translation.TranslationEngineType.*
+import com.curtaintranslator.desktop.translation.TranslationTuning
 import com.curtaintranslator.desktop.translation.logProviderError
 import com.curtaintranslator.desktop.translation.translateWithReport
 import com.curtaintranslator.desktop.util.ReadingLog
@@ -62,7 +63,10 @@ internal data class TranslationRoute(val source: String, val target: String, val
  * Viewport keys coalesce for [coalescingWindowMs] and go out in viewport-only requests. Off-viewport
  * (tail) keys use at most one request per engine, of at most ten keys, and only while no viewport key
  * waits; a viewport batch that finds every lane busy takes the lane of the in-flight tail request,
- * whose keys are requeued and whose reply is never cached. A final provider failure (auth, quota,
+ * whose keys are requeued and whose reply is never cached; if that is not enough, in-flight viewport
+ * requests whose keys left every viewport give their lanes up (their replies are still cached), with
+ * at most lanes + 2 requests in flight per engine. After a viewport replacement the first viewport
+ * request carries only the keys nearest the curtain. A final provider failure (auth, quota,
  * missing model) stops every request through that provider instance until [resetHealth]. */
 internal class TranslationQueue(
     private val scope: CoroutineScope,
@@ -95,12 +99,16 @@ internal class TranslationQueue(
         var abandoned = false
         /** Its lane went to a viewport batch: whatever this request returns is dropped. */
         var preempted = false
+        /** Its keys left every live viewport: it no longer holds a lane, but its reply is still cached. */
+        var released = false
     }
-    private class TailFlight(val batch: Batch, val group: DispatchGroup, val pending: Pending)
+    private class Flight(val batch: Batch, val group: DispatchGroup, val pending: Pending)
     private class Pending {
         val demands = linkedSetOf<Demand>()
         val queuedAt = mutableMapOf<String, Long>()
         val batches = mutableSetOf<Batch>()
+        /** The viewport was replaced: its next viewport batch carries only the keys nearest the curtain. */
+        var smallFirst = false
         lateinit var worker: Job
     }
 
@@ -108,9 +116,13 @@ internal class TranslationQueue(
     private val cache = TranslationCache(1200)
     private val pendingGroups = mutableMapOf<DispatchGroup, Pending>()
     private val flights = mutableSetOf<Key>()
+    // Requests holding one of the engine's lanes, and every request in flight (released ones too).
     private val running = mutableMapOf<TranslationEngineType, Int>()
+    private val inFlight = mutableMapOf<TranslationEngineType, Int>()
     // In-flight tail requests in start order, across groups; at most one per engine.
-    private val tailFlights = mutableListOf<TailFlight>()
+    private val tailFlights = mutableListOf<Flight>()
+    // In-flight viewport requests that still hold a lane, in start order, across groups.
+    private val viewportFlights = mutableListOf<Flight>()
     private val retries = LinkedHashMap<Key, Retry>()
     private val tailPages = LinkedHashMap<PageKey, MutableSet<String>>(16, 0.75f, true)
     private var webCooldown = Long.MIN_VALUE
@@ -196,6 +208,8 @@ internal class TranslationQueue(
                 }
             }
             work.demands += demand
+            // Only a replacement is a viewport change; a session's first viewport keeps normal batches.
+            if (previous != null && viewport.isNotEmpty()) work.smallFirst = true
             previous?.close?.invoke()
             val now = nowMs()
             for (text in demand.texts) {
@@ -329,21 +343,24 @@ internal class TranslationQueue(
                         val oldest = keys.minOf { pending.queuedAt.remove(it)!! }
                         keys.forEach { flights += Key(route, it) }
                         val batch = Batch(keys, oldest, tail)
-                        if (tail) tailFlights += TailFlight(batch, group, pending)
+                        (if (tail) tailFlights else viewportFlights) += Flight(batch, group, pending)
                         batches += batch
                         pending.batches += batch
                         running[route.engine] = running.getOrDefault(route.engine, 0) + 1
+                        inFlight[route.engine] = inFlight.getOrDefault(route.engine, 0) + 1
                     }
                     // Viewport batches carry visible text only and never wait for tail work: with
-                    // every lane busy, the most recent tail request gives its lane up.
+                    // every lane busy, the most recent tail request gives its lane up, and then
+                    // requests whose keys left every viewport give theirs up too.
                     var viewportWaiting = readyViewport.isNotEmpty()
                     if (viewportWaiting && viewportFlush <= now) {
-                        val ready = partition(route.engine, readyViewport)
-                        if (ready.size > concurrency(route.engine) - running.getOrDefault(route.engine, 0)) {
-                            preemptTail(route.engine)?.job?.let { preempted += it }
-                        }
-                        val slots = concurrency(route.engine) - running.getOrDefault(route.engine, 0)
-                        ready.take(slots.coerceAtLeast(0)).forEach { reserve(it, tail = false) }
+                        val ready = viewportBatches(pending, route.engine, readyViewport)
+                        if (ready.size > slots(route.engine)) preemptTail(route.engine)?.job?.let { preempted += it }
+                        if (ready.size > slots(route.engine)) releaseStaleLanes(route.engine, ready.size - slots(route.engine))
+                        val slots = slots(route.engine)
+                        val sent = ready.take(slots.coerceAtLeast(0))
+                        sent.forEach { reserve(it, tail = false) }
+                        if (sent.isNotEmpty()) pending.smallFirst = false
                         viewportWaiting = ready.size > slots
                     } else if (viewportWaiting) {
                         wakeAt = minOf(wakeAt, viewportFlush)
@@ -351,8 +368,7 @@ internal class TranslationQueue(
                     // Tail is speculative: one request at a time, at most MAX_TAIL_BATCH keys, and only
                     // while no live viewport of this engine is waiting for a lane or its window.
                     val tailBusy = tailFlights.any { it.group.route.engine == route.engine }
-                    if (readyTail.isNotEmpty() && !viewportWaiting && !tailBusy &&
-                        running.getOrDefault(route.engine, 0) < concurrency(route.engine) &&
+                    if (readyTail.isNotEmpty() && !viewportWaiting && !tailBusy && slots(route.engine) > 0 &&
                         !otherViewportWaiting(group, now)) {
                         if (tailFlush <= now) reserve(partition(route.engine, readyTail).first().take(MAX_TAIL_BATCH), true)
                         else wakeAt = minOf(wakeAt, tailFlush)
@@ -395,8 +411,48 @@ internal class TranslationQueue(
         batch.texts.forEach { flights.remove(Key(victim.group.route, it)) }
         victim.pending.batches.remove(batch)
         running[engine] = running.getValue(engine) - 1
+        inFlight[engine] = inFlight.getValue(engine) - 1
         version.value++
         return batch
+    }
+
+    /** Called with the queue lock held. Lanes an engine can give a new request: free lanes, but never
+     * more than [TranslationTuning.EXTRA_IN_FLIGHT] requests beyond its lanes in flight in total. */
+    private fun slots(engine: TranslationEngineType) = minOf(
+        concurrency(engine) - running.getOrDefault(engine, 0),
+        concurrency(engine) + TranslationTuning.EXTRA_IN_FLIGHT - inFlight.getOrDefault(engine, 0),
+    )
+
+    /** Called with the queue lock held. Up to [needed] in-flight viewport requests of [engine] whose keys
+     * no live viewport wants stop holding a lane, oldest first. They stay in flight and are cached. */
+    private fun releaseStaleLanes(engine: TranslationEngineType, needed: Int) {
+        var left = needed
+        val iterator = viewportFlights.iterator()
+        while (left > 0 && iterator.hasNext()) {
+            val flight = iterator.next()
+            val route = flight.group.route
+            if (route.engine != engine) continue
+            val wanted = pendingGroups.any { (other, work) ->
+                other.route == route && work.demands.any { demand ->
+                    demand.isLive && flight.batch.texts.any { it in demand.viewport && it in demand.texts }
+                }
+            }
+            if (wanted) continue
+            iterator.remove()
+            flight.batch.released = true
+            running[engine] = running.getValue(engine) - 1
+            left--
+            ReadingLog.event("event=translation_lane_released engine=$engine keys=${flight.batch.texts.size} " +
+                "inFlight=${inFlight.getOrDefault(engine, 0)}")
+        }
+    }
+
+    /** Called with the queue lock held. After a viewport change the first batch carries at most
+     * [TranslationTuning.FIRST_VIEWPORT_BATCH] keys, in the viewport's priority order. */
+    private fun viewportBatches(pending: Pending, engine: TranslationEngineType, ready: List<String>): List<List<String>> {
+        val first = TranslationTuning.FIRST_VIEWPORT_BATCH
+        if (!pending.smallFirst || ready.size <= first) return partition(engine, ready)
+        return partition(engine, ready.take(first)) + partition(engine, ready.drop(first))
     }
 
     private suspend fun request(group: DispatchGroup, pending: Pending, batch: Batch) {
@@ -438,6 +494,7 @@ internal class TranslationQueue(
                 logProviderError(route.engine, failure, endpoint = 0, attempt = 1, ms = elapsed, type = thrown.javaClass.simpleName)
             }
             val final = failure?.kind?.isFinal == true
+            var released = false
             // Providers handle HTTP 429/Retry-After themselves. A single omitted entry,
             // including a retry of one bad key, is not evidence that unrelated requests should stop.
             val stopWebLane = route.engine == FAST_WEB && !final && (failure != null ||
@@ -446,6 +503,7 @@ internal class TranslationQueue(
             val preempted = synchronized(lock) {
                 if (batch.preempted) return@synchronized true
                 tailFlights.removeAll { it.batch === batch }
+                viewportFlights.removeAll { it.batch === batch }
                 for (text in keys) {
                     val key = Key(route,text)
                     flights.remove(key)
@@ -468,7 +526,10 @@ internal class TranslationQueue(
                 }
                 while (retries.size > 1200) retries.remove(retries.keys.first())
                 pending.batches.remove(batch)
-                running[route.engine] = running.getValue(route.engine) - 1
+                // A released request gave its lane up when its keys left the viewport.
+                released = batch.released
+                if (!released) running[route.engine] = running.getValue(route.engine) - 1
+                inFlight[route.engine] = inFlight.getValue(route.engine) - 1
                 if (completed) recordHealth(route.engine, group.provider, answered, failure, now)
                 version.value++
                 false
@@ -476,7 +537,8 @@ internal class TranslationQueue(
             // Only a request that answered something reports its duration.
             if (completed && !preempted && answered) batchTime(route,elapsed)
             ReadingLog.event("event=provider_batch engine=${route.engine} requested=${keys.size} missing=$missing " +
-                "queuedMs=$queuedMs providerMs=$elapsed tail=${if (batch.tail) 1 else 0} preempted=${if (preempted) 1 else 0}")
+                "queuedMs=$queuedMs providerMs=$elapsed tail=${if (batch.tail) 1 else 0} preempted=${if (preempted) 1 else 0} " +
+                "released=${if (released) 1 else 0}")
         }
     }
 
@@ -503,25 +565,20 @@ internal class TranslationQueue(
         val SYSTEM_NOW_MS: () -> Long = { System.nanoTime() / 1_000_000 }
         val HEALTHY: Map<TranslationEngineType, ProviderHealth> = TranslationEngineType.entries.associateWith { ProviderHealth.Ok }
         const val DEFAULT_COALESCING_WINDOW_MS = 25L
-        const val FAST_WEB_CONCURRENCY = 3
-        const val DEEPL_CONCURRENCY = 1
-        const val OLLAMA_CONCURRENCY = 1
-        const val DEEPL_BATCH_SIZE = 40
-        const val OLLAMA_BATCH_SIZE = 12
         const val MAX_PAGE_TAIL = 120
         const val MAX_TAIL_BATCH = 10
         const val MAX_TAIL_PAGES = 64
 
         fun concurrency(engine: TranslationEngineType) = when (engine) {
-            FAST_WEB -> FAST_WEB_CONCURRENCY
-            DEEPL_API -> DEEPL_CONCURRENCY
-            OLLAMA_LOCAL -> OLLAMA_CONCURRENCY
+            FAST_WEB -> TranslationTuning.FAST_WEB_LANES
+            DEEPL_API -> TranslationTuning.DEEPL_LANES
+            OLLAMA_LOCAL -> TranslationTuning.OLLAMA_LANES
         }
 
         fun partition(engine: TranslationEngineType, ready: List<String>) = when (engine) {
             FAST_WEB -> FastWebTranslationProvider.partitionIntoBatches(ready)
-            DEEPL_API -> ready.chunked(DEEPL_BATCH_SIZE)
-            OLLAMA_LOCAL -> ready.chunked(OLLAMA_BATCH_SIZE)
+            DEEPL_API -> ready.chunked(TranslationTuning.DEEPL_BATCH_SIZE)
+            OLLAMA_LOCAL -> ready.chunked(TranslationTuning.OLLAMA_BATCH_SIZE)
         }
     }
 }
