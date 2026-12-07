@@ -54,6 +54,8 @@ internal class ScanCoordinator(
     private val status: (Boolean, Recognition?) -> Unit = { _, _ -> },
     private val automatic: () -> Boolean = { true },
     private val nowNs: () -> Long = System::nanoTime,
+    // Shared by the actor, stale OCR results and matchesLatest (any thread): one comparison per frame pair.
+    private val verdicts: FrameMotionVerdicts = FrameMotionVerdicts(),
 ) {
     private data class Exposure(val frame: Probe,val number: Long,val offeredNs: Long)
     // settled: the page had been unchanged for ScanTuning.SETTLED_NS before this exposure (not a stream).
@@ -94,9 +96,6 @@ internal class ScanCoordinator(
     private var displayed: DisplayUpdate? = null
     // The newest offered probe; written under offer's monitor, read by awaitNextFullProbe and matchesLatest.
     @Volatile private var latest: Probe? = null
-    // (older, newer) exposures proven pixel-identical. Written by the actor and matchesLatest (any thread);
-    // a lost race only costs one more comparison, never a wrong verdict.
-    @Volatile private var exactPair: Pair<Probe,Probe>? = null
     private var revision = 0L
     private var pageId = 0L
     private var generation = 0L
@@ -230,9 +229,9 @@ internal class ScanCoordinator(
      * is queued. Before the first processed exposure, the newest offered probe is the only evidence. */
     fun matchesLatest(frame: Probe): Boolean {
         val current = lastFull ?: latest ?: return false
-        if (current === frame || exactPair?.let { it.first === frame && it.second === current } == true) return true
-        if (!FrameMotion(frame,current).identical) return false
-        exactPair = frame to current
+        if (current === frame) return true
+        // Usually answered by the actor's own comparison of this pair, positive or negative.
+        if (!verdicts.identical(frame,current)) return false
         return (lastFull ?: latest) === current
     }
 
@@ -303,9 +302,9 @@ internal class ScanCoordinator(
             lagSumNs = 0L; lagMaxNs = 0L
         }
         val old = scene
-        val motion = old?.let { FrameMotion(it.anchor,frame,registration?.shifts().orEmpty()) }
-        // Publish the verdict before the exposure, so matchesLatest never compares this pair again.
-        if (motion?.identical == true) exactPair = motion.from to frame
+        val motion = old?.let { FrameMotion(it.anchor,frame,registration?.shifts().orEmpty(),verdicts) }
+        // Record the verdict before publishing the exposure, so matchesLatest never compares this pair again.
+        val unchanged = motion?.identical == true
         lastFull = frame
         stripConflicts.verifiedFull(frame.timeNs)
         val pending = sample
@@ -322,7 +321,7 @@ internal class ScanCoordinator(
             registration = register(pending,frame,false)
             recheckDisputes(pending,frame)
         }
-        if (motion?.identical == true) {
+        if (motion != null && unchanged) {
             quietNs = frame.timeNs
             if (settled(motion.from)) settledChanges.trySend(motion.from.timeNs)
             if (missedDisplay || wasProjected || registration?.changed == true) publish()
@@ -426,7 +425,7 @@ internal class ScanCoordinator(
                     // The newer full-frame request still owns coverage. Install ONLY the
                     // individual OCR boxes proven identical on this same page in the meantime.
                     val frame = scene?.anchor ?: return
-                    val motion = FrameMotion(result.ticket.frame,frame)
+                    val motion = FrameMotion(result.ticket.frame,frame,verdicts = verdicts)
                     val overlap = page?.candidates.orEmpty().mapNotNull { it.follow(motion) }
                     if (overlap.isNotEmpty()) {
                         scan = result.ticket.paint

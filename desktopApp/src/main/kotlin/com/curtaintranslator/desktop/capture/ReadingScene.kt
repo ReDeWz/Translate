@@ -25,12 +25,16 @@ internal fun BoundingBox.physical(frame: CapturedFrame): Rectangle {
 }
 
 /** One motion analysis per adjacent pair, shared by OCR coverage and all patch/word verifiers.
- * A profile only proposes a placement: it is never proof that any rectangle may paint. */
-internal class FrameMotion(val from: Probe, val to: Probe, private val predictions: List<Int> = emptyList()) {
+ * A profile only proposes a placement: it is never proof that any rectangle may paint.
+ * The whole-frame comparison runs on first use, once per pair across the holders of [verdicts]. */
+internal class FrameMotion(val from: Probe, val to: Probe, private val predictions: List<Int> = emptyList(),
+                           private val verdicts: FrameMotionVerdicts? = null) {
     private val a = from.frame
     private val b = to.frame
     val compatible = a.sameGeometry(b)
-    val identical = compatible && (from === to || IncrementalOcr.samePixels(a.image,b.image))
+    val identical by lazy {
+        compatible && (from === to || (verdicts?.identical(from,to) ?: IncrementalOcr.samePixels(a.image,b.image)))
+    }
     private val shifts by lazy {
         val full = ScrollEstimator.landmarkShift(from.profile,to.profile)
         // A stationary sidebar corrupts a full-width mean. Vote within separate columns;
