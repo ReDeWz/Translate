@@ -13,15 +13,23 @@ import java.awt.image.BufferedImage
 import java.io.File
 import javax.swing.JWindow
 import javax.swing.SwingUtilities
+import org.junit.Assume.assumeTrue
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 class DesktopPipelineIntegrationTest {
+    // A test that cannot run here is reported as skipped, never as passed.
+    private fun assumeWindows() = assumeTrue("Needs Windows", Win32OverlayBridge.isWindows())
+
+    private fun assumeWindowsDesktop() {
+        assumeWindows()
+        assumeTrue("Needs a desktop session", !GraphicsEnvironment.isHeadless())
+    }
 
     @Test
     fun sequentialLiveFramesDoNotLockOrReuseThePreviousImage() = runBlocking {
-        if (!Win32OverlayBridge.isWindows() || GraphicsEnvironment.isHeadless()) return@runBlocking
+        assumeWindowsDesktop()
         val monitor = com.curtaintranslator.desktop.capture.MonitorEnumerator.listMonitors().first()
         WindowsOcrEngine().use { engine ->
             repeat(8) { i ->
@@ -44,7 +52,7 @@ class DesktopPipelineIntegrationTest {
 
     @Test
     fun rawFramesMatchBmpWordMultiplicityAndAllCoordinates() = runBlocking {
-        if (!Win32OverlayBridge.isWindows()) return@runBlocking
+        assumeWindows()
         val bmp = File.createTempFile("curtain-ocr-reference-", ".bmp")
         try {
             WindowsOcrEngine().use { engine ->
@@ -78,7 +86,7 @@ class DesktopPipelineIntegrationTest {
 
     @Test
     fun windowsOcrRecognizesRenderedObsidianCardAndRecoversExactColors() = runBlocking {
-        if (!Win32OverlayBridge.isWindows()) return@runBlocking
+        assumeWindows()
 
         val bg = Color(27, 29, 36)
         val fg = Color(242, 244, 248)
@@ -137,7 +145,7 @@ class DesktopPipelineIntegrationTest {
 
     @Test
     fun win32ExcludeFromCaptureAndClickThroughSucceedsOnWindows11() {
-        if (!Win32OverlayBridge.isWindows() || GraphicsEnvironment.isHeadless()) return
+        assumeWindowsDesktop()
 
         var appliedOk = false
         SwingUtilities.invokeAndWait {
@@ -157,7 +165,7 @@ class DesktopPipelineIntegrationTest {
 
     @Test
     fun windowsCaptureSeesOverlayOnlyDuringSnipEvenAfterRestyling() {
-        if (!Win32OverlayBridge.isWindows() || GraphicsEnvironment.isHeadless()) return
+        assumeWindowsDesktop()
         val ink = Color(44,103,197)
         val line = Color(225,65,18)
         val paper = Color(18,116,51)
@@ -215,7 +223,7 @@ class DesktopPipelineIntegrationTest {
 
     @Test
     fun windowsOcrDownscalesOversized4KFrameCleanly() = runBlocking {
-        if (!Win32OverlayBridge.isWindows()) return@runBlocking
+        assumeWindows()
 
         val img = BufferedImage(3200, 1800, BufferedImage.TYPE_INT_RGB)
         val g = img.createGraphics()
