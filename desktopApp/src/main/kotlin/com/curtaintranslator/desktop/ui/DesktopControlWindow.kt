@@ -377,15 +377,6 @@ class DesktopControlWindow(
     }
 
     private fun buildHotkeysCard(): JPanel = createCard("Atajos globales", Glyph.KEYBOARD).apply {
-        val labels = mapOf(
-            GlobalHotkeyAction.TOGGLE_CURTAIN to "Activar / detener",
-            GlobalHotkeyAction.INVERT_DIRECTION to "Invertir",
-            GlobalHotkeyAction.TOGGLE_MINIMAL_LINE to "Solo línea",
-            GlobalHotkeyAction.FORCE_RESCAN to "Reescanear",
-            GlobalHotkeyAction.CAPTURE_MODE to "Captura",
-            GlobalHotkeyAction.CENTER_CURTAIN to "Centrar",
-            GlobalHotkeyAction.RECORD_VIEW to "Grabar",
-        )
         add(JPanel(GridLayout(0, 2, 7, 5)).apply {
             isOpaque = false
             alignmentX = LEFT_ALIGNMENT
@@ -393,7 +384,7 @@ class DesktopControlWindow(
                 add(glassPanel(Color(14, 21, 28, 158), borderSubtle, 7).apply {
                     layout = BorderLayout(3, 0)
                     border = EmptyBorder(4, 7, 4, 7)
-                    add(JLabel(labels.getValue(action)).apply {
+                    add(JLabel(hotkeyPanelLabel(action)).apply {
                         foreground = textPrimary
                         font = uiFont(11)
                     }, BorderLayout.CENTER)
@@ -505,4 +496,16 @@ internal class HealthCard {
             HealthTone.ERROR to Glyph.DOT.icon(11, ControlTuning.HEALTH_ERROR),
         )
     }
+}
+
+/** The shortcut card's name for each global hotkey; exhaustive, so a new hotkey cannot leave the window unbuilt. */
+internal fun hotkeyPanelLabel(action: GlobalHotkeyAction): String = when (action) {
+    GlobalHotkeyAction.TOGGLE_CURTAIN -> "Activar / detener"
+    GlobalHotkeyAction.INVERT_DIRECTION -> "Invertir"
+    GlobalHotkeyAction.TOGGLE_MINIMAL_LINE -> "Solo línea"
+    GlobalHotkeyAction.FORCE_RESCAN -> "Reescanear"
+    GlobalHotkeyAction.CAPTURE_MODE -> "Captura"
+    GlobalHotkeyAction.CENTER_CURTAIN -> "Centrar"
+    GlobalHotkeyAction.RECORD_VIEW -> "Grabar"
+    GlobalHotkeyAction.DEBUG_PANEL -> "Depuración"
 }
