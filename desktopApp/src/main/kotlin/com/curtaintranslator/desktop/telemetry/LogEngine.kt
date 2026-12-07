@@ -70,7 +70,10 @@ internal class LogEngine(
     /** Drains the queue, flushes and closes the sink, waiting at most [timeoutMs]. Idempotent. */
     fun close(timeoutMs: Long): Boolean {
         if (!closed.compareAndSet(false, true)) return !writer.isAlive
-        return control(stop = true, timeoutMs)
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        if (!control(stop = true, timeoutMs)) return false
+        writer.join(TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()).coerceAtLeast(1L))
+        return !writer.isAlive
     }
 
     /** Oldest first; only populated while [fallback] is true. */
@@ -94,7 +97,7 @@ internal class LogEngine(
     }
 
     private fun control(stop: Boolean, timeoutMs: Long): Boolean {
-        if (Thread.currentThread() === writer) return false
+        if (Thread.currentThread() === writer || !writer.isAlive) return false
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
         val request = LogControl(stop)
         val record = LogRecord(0L, LogLevel.INFO, "", null, "", request)

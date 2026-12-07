@@ -51,6 +51,9 @@ class AsyncLogWriterTest {
 
         assertEquals(1_000, sink.lines.count { "event=bulk" in it })
         assertTrue(sink.lines.last().endsWith("event=bulk n=999"), sink.lines.last())
+        val started = System.nanoTime()
+        assertFalse(engine.flush(5_000), "a flush after close cannot be honoured")
+        assertTrue(System.nanoTime() - started < TimeUnit.SECONDS.toNanos(1), "a flush after close waited for its timeout")
     }
 
     @Test
