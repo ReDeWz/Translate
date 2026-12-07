@@ -69,6 +69,8 @@ Datos nuevos en el registro:
 | `hotkey_unavailable` | `key` y `code`: atajo que no se pudo registrar |
 | `hotkey_loop_ended` | `code`: el bucle de atajos terminó |
 | `scroll_hook` | `available=false` si no se pudo instalar el gancho; `alive=false silentMs=<n>` si deja de recibir eventos |
+| `log_writer_error` | `type`: fallo inesperado del hilo que escribe el registro; se pierde como mucho la tanda que tenía entre manos y el hilo sigue |
+| `log_writer_died` | `type`: error grave que terminó el hilo del registro; se escribe una sola vez en la salida de errores |
 
 ## Cambios del 03-12-2026 (realtime v3, fase 0 y 1)
 

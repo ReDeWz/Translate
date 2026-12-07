@@ -43,6 +43,12 @@ internal object Telemetry {
     val level: LogLevel get() = engine.level
     val currentFile: File? get() = engine.currentFile
 
+    /**
+     * False once the writer thread ended without being closed: nothing more reaches the log. [StallWatchdog]
+     * reports it on stderr.
+     */
+    val writerAlive: Boolean get() = engine.writerAlive
+
     fun isEnabled(level: LogLevel): Boolean = engine.isEnabled(level)
 
     /** Runtime switch (startup value: `-Dcurtain.log.level`); the change itself is always logged. */
