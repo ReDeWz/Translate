@@ -271,18 +271,27 @@ private class StripEvidence {
 /**
  * One primitive atomic snapshot per reading epoch: monotonic milliseconds and a rolling count.
  * The hook worker is the sole writer; packing also counts multiple intents in the same millisecond.
+ * Each intent also drops a token in a conflated mailbox so an idle camera wakes at once.
  */
 internal class ScrollIntentSignal(private val clock: LongSupplier = LongSupplier(System::nanoTime)) :
     AbstractCoroutineContextElement(Key) {
     private val origin = clock.asLong
     private val latest = AtomicLong()
+    // trySend on a conflated channel never blocks or suspends: safe in the native hook callback.
+    private val wakeups = Channel<Unit>(Channel.CONFLATED)
     @Volatile var installed = false
 
     fun record() {
         if (!installed) return
         val tick = (clock.asLong - origin) / NS_PER_MS + 1
         latest.set((tick shl COUNT_BITS) or ((latest.get() + 1) and COUNT_MASK))
+        wakeups.trySend(Unit)
     }
+
+    /** Suspend until the next [record] or [timeoutMs]; true when an intent arrived. The mailbox is
+     * conflated, so its token may predate this call: confirm a wake-up with [recent]. */
+    suspend fun awaitIntent(timeoutMs: Long): Boolean =
+        withTimeoutOrNull(timeoutMs) { wakeups.receive() } != null
 
     fun recent(now: Long): Boolean {
         if (!installed) return false
@@ -303,6 +312,7 @@ private const val NS_PER_MS = 1_000_000L
 private const val FAST_WINDOW_NS = 1_000 * NS_PER_MS
 private const val FAST_INTERVAL_MS = 10L
 private const val IDLE_INTERVAL_MS = 80L
+private const val MAX_SKIPPED_WAIT_MS = 1L
 
 /** The epoch owns the camera. Absolute rows can be conflated without accumulating displacement.
  * With no visible layout there is no camera or polling timer. */
@@ -433,20 +443,22 @@ internal class StripWatcher(private val scope: CoroutineScope, private val nowNs
         val now = nowNs()
         val fast = pixelFast || signal?.recent(now) == true
         val interval = if (fast) FAST_INTERVAL_MS else IDLE_INTERVAL_MS
-        var remaining = (interval - (now - start) / NS_PER_MS).coerceAtLeast(1L)
-        if (fast || signal?.installed != true) {
+        var remaining = interval - (now - start) / NS_PER_MS
+        if (!fast && signal?.installed == true) {
+            // While idle with visible patches, a wheel or navigation intent wakes the camera at
+            // once. A conflated token older than the fast window is stale: keep waiting.
+            while (remaining > MAX_SKIPPED_WAIT_MS) {
+                if (signal.awaitIntent(remaining) && signal.recent(nowNs())) return true
+                remaining = IDLE_INTERVAL_MS - (nowNs() - start) / NS_PER_MS
+            }
+        } else if (remaining > MAX_SKIPPED_WAIT_MS) {
             delay(remaining)
             return fast
         }
-        // While idle with visible patches, check the atomic within one fast tick.
-        // The native callback never needs to post to a channel or reschedule the camera.
-        while (remaining > 0) {
-            delay(if (signal.installed) minOf(remaining, FAST_INTERVAL_MS) else remaining)
-            val tick = nowNs()
-            if (signal.recent(tick)) return true
-            remaining = IDLE_INTERVAL_MS - (tick - start) / NS_PER_MS
-        }
-        return false
+        // Sleeping the last millisecond costs a whole timer tick (~15.6 ms at the default Windows
+        // resolution), and a batch slower than the interval needs no pause at all.
+        yield()
+        return fast
     }
 }
 
