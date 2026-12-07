@@ -19,6 +19,7 @@ import java.util.logging.Logger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
@@ -289,6 +290,43 @@ class OcrHelperObservabilityTest {
             }
             val waited = log.await { it.startsWith("event=ocr_lock_timeout ") }.substringAfter("waitedMs=").toLong()
             assertTrue(waited >= 450, "waitedMs=$waited")
+        }
+    }
+
+    @Test
+    fun warmUpStartsTheHelperAndSelectsTheLanguageOnceWithoutAFrame() = runBlocking {
+        ReadingLogCapture().use { log ->
+            val starts = AtomicInteger()
+            val fake = FakeOcrProcess(protocol = 4) { input, output ->
+                assertEquals("LANG:es", input.command())
+                output.reply("""{"ok":true,"active":"es-ES"}""")
+                // The very next command is the first frame: warm-up sent no frame and no second LANG.
+                assertTrue(input.command().startsWith("FRAME4:"))
+                output.reply(EMPTY_OCR_RESPONSE)
+            }
+            WindowsOcrEngine(null, 3000, { _, _ -> true }, { starts.incrementAndGet(); fake }, mappingFactory = { size ->
+                OcrMappedView("test", ByteBuffer.allocate(size)) {}
+            }).use { engine ->
+                assertTrue(engine.warmUp("es"))
+                assertEquals(OcrHelperHealth.Ready("es-ES"), engine.health.value)
+                assertTrue(engine.warmUp("es"))
+                assertEquals(7L, engine.recognizeFrame(ocrFixtureFrame(BufferedImage(4, 24,
+                    BufferedImage.TYPE_INT_RGB)), "es").ocrLatencyMs)
+                assertEquals(1, starts.get())
+            }
+            assertEquals(2, log.events.count { it.startsWith("event=ocr_warmup ms=") && it.endsWith(" ok=true") })
+        }
+    }
+
+    @Test
+    fun failedWarmUpReturnsFalseAndIsLogged() = runBlocking {
+        ReadingLogCapture().use { log ->
+            WindowsOcrEngine(null, 3000, { _, _ -> true }, null, locateHelper = { null }).use { engine ->
+                assertFalse(engine.warmUp(null))
+                assertEquals(OcrFailureCode.HELPER_MISSING, assertIs<OcrHelperHealth.Failed>(engine.health.value).code)
+            }
+            log.await { it.startsWith("event=ocr_warmup ms=") && it.endsWith(" ok=false") }
+            Unit
         }
     }
 

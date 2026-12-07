@@ -147,6 +147,25 @@ class WindowsOcrEngine internal constructor(
     /** Helper state for the panel: Starting, Ready with its active language, or Failed with a stable code. */
     val health: StateFlow<OcrHelperHealth> = healthState.asStateFlow()
 
+    /**
+     * Starts the helper and selects [source] without sending a frame, so the first frame pays no cold start.
+     * Idempotent: a running helper with that language costs one liveness check. Never throws a helper failure;
+     * returns whether the helper is ready (the failure itself is logged and shown in [health]).
+     */
+    suspend fun warmUp(source: String?): Boolean = withContext(Dispatchers.IO) {
+        val start = System.nanoTime()
+        val ok = try {
+            request(source) { }
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+        ReadingLog.event("event=ocr_warmup ms=${(System.nanoTime() - start) / 1_000_000} ok=$ok")
+        ok
+    }
+
     suspend fun recognizeFrame(frame: CapturedFrame, source: String): OcrScanResult =
         recognizeFrameMeasured(frame, source).first
 
