@@ -111,6 +111,21 @@ class GlyphMaskCacheConcurrencyTest {
         } finally { pool.shutdownNow() }
     }
 
+    @Test fun warmedGlyphsNeedNoRenderOnTheMatchPathForAnyCandidateFace() {
+        val text = "Jinx"
+        val warmedBefore = GlyphMaskCache.warmedMasks
+        GlyphMaskCache.warm("${text}qz")
+        assertTrue(GlyphMaskCache.faces.all { font ->
+            text.all { ch -> GlyphMaskCache.contains(font, font.createGlyphVector(frc, ch.toString()).getGlyphCode(0)) }
+        })
+        assertTrue(GlyphMaskCache.warmedMasks >= warmedBefore)
+        val before = GlyphMaskCache.rasterAllocations
+        val (pixels, word, pigment) = sampled(text, Font("Impact", Font.PLAIN, 30))
+        GlyphMaskCache.match(pixels, word, pigment)
+        GlyphMaskCache.match(pixels, word, pigment, family = "Georgia")
+        assertEquals(before, GlyphMaskCache.rasterAllocations, "the match path rendered a warmed glyph")
+    }
+
     @Test fun aFixedGeorgiaWordStillMatchesGeorgia() {
         val (pixels, word, pigment) = sampled("Reading", Font("Georgia", Font.PLAIN, 32))
         assertEquals(Font("Georgia", Font.PLAIN, 32).family, GlyphMaskCache.match(pixels, word, pigment).family)

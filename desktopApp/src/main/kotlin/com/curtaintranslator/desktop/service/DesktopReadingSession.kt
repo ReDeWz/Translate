@@ -6,6 +6,7 @@ import com.curtaintranslator.desktop.overlay.PatchContext
 import com.curtaintranslator.desktop.overlay.PatchReuse
 import com.curtaintranslator.desktop.overlay.ReadingPatchBuilder
 import com.curtaintranslator.desktop.overlay.ReadingPatch
+import com.curtaintranslator.desktop.overlay.TypographyWarmup
 import com.curtaintranslator.desktop.translation.DesktopLanguageHeuristic
 import com.curtaintranslator.desktop.translation.FormLabels
 import com.curtaintranslator.desktop.translation.TranslationEngineType
@@ -95,6 +96,10 @@ internal class DesktopReadingSession(
     private val captureFailed: () -> Unit,
 ) {
     private val scope = CoroutineScope(parent.coroutineContext + SupervisorJob(parent.coroutineContext[Job]))
+
+    // Once per process and non-blocking: the first page's vote and patches find their glyph masks ready.
+    init { TypographyWarmup.start() }
+
     private val monitor = checkNotNull(snapshot.selectedMonitor)
     private val route = snapshot.route()
     private val grab: suspend () -> Probe = {

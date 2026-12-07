@@ -33,8 +33,11 @@ internal object GlyphMaskCache {
         BufferedImage(TypographyTuning.SCRATCH_PX, TypographyTuning.SCRATCH_PX, BufferedImage.TYPE_BYTE_GRAY)
     }
     private val rendered = AtomicLong()
-    /** Glyph masks rendered because a lookup missed. */
+    private val warmed = AtomicLong()
+    /** Glyph masks rendered because a lookup missed, by the vote or patch matching. */
     val rasterAllocations get() = rendered.get()
+    /** Glyph masks rendered ahead of use by [warm]. */
+    val warmedMasks get() = warmed.get()
     /** Test seam: called on the rendering thread with each glyph about to be rendered, outside the lock. */
     @Volatile internal var renderProbe: ((Font, Int) -> Unit)? = null
 
@@ -49,13 +52,31 @@ internal object GlyphMaskCache {
 
     internal fun contains(font: Font, code: Int) = synchronized(lock) { Key(font, code) in masks }
 
-    internal fun mask(font: Font, code: Int): Mask {
+    internal fun mask(font: Font, code: Int): Mask = mask(font, code, rendered)
+
+    private fun mask(font: Font, code: Int, counter: AtomicLong): Mask {
         val key = Key(font, code)
         synchronized(lock) { masks[key] }?.let { return it }
         renderProbe?.invoke(font, code)
         val fresh = render(font, code)
-        if (fresh.bytes.isNotEmpty()) rendered.incrementAndGet()
+        if (fresh.bytes.isNotEmpty()) counter.incrementAndGet()
         return synchronized(lock) { masks.putIfAbsent(key, fresh) ?: fresh }
+    }
+
+    /**
+     * Renders the masks of [glyphs] for every candidate face, one character across all faces before the
+     * next, so the most common characters are ready first. Cached masks are skipped. Returns the number
+     * of masks this call rendered. Runs on the caller's thread; the cache stays usable meanwhile.
+     */
+    internal fun warm(glyphs: String): Int {
+        val count = AtomicLong()
+        try {
+            for (ch in glyphs) for (font in candidates) {
+                val code = font.layoutGlyphVector(frc, charArrayOf(ch), 0, 1, Font.LAYOUT_LEFT_TO_RIGHT).getGlyphCode(0)
+                mask(font, code, count)
+            }
+        } finally { warmed.addAndGet(count.get()) }
+        return count.toInt()
     }
 
     /** Renders one glyph on the calling thread's own surface; never touches the cache. */
