@@ -33,6 +33,7 @@ Los fotogramas contienen toda la pantalla del monitor seleccionado y **solo se g
 - **Registro de sesión.** Cada ejecución escribe su propio fichero, con hora en milisegundos, hilo, sesión y escaneo; los detalles están en «Leer los registros».
 - **Ayudante de OCR sin fallos mudos.** Si el ayudante no arranca, falta el paquete de idioma, la memoria compartida no está disponible o un fotograma llega mal formado, el registro anota un código fijo en lugar de un mensaje. Un encabezado de fotograma mal formado ya no cierra el ayudante: responde con un error y sigue leyendo. Su salida de errores y su código de salida quedan anotados cuando termina. El ayudante reutiliza el mapa de bits y los búferes entre fotogramas: en la referencia de 136 fotogramas la conversión baja de 12,9 a 9,3 ms (p50) y de 42,1 a 20,4 ms (p95), con el mismo reconocimiento en todos los tamaños de letra.
 - **Cámara de franjas más rápida.** Mientras la cortina funciona, se pide al sistema un temporizador de 1 ms (Windows usa 15,6 ms por defecto) y el gancho de la rueda del ratón despierta la cámara en lugar de esperar al siguiente sondeo. En la prueba en vivo, una pasada de franjas bajó de ~46 ms a ~17 ms.
+- **Traducción que no se atasca.** Cada fallo del motor tiene un tipo: clave no válida (`AUTH`), cuota agotada (`QUOTA`) o modelo de Ollama no instalado (`MISSING_MODEL`) son definitivos y no se reintentan sin fin; demasiadas peticiones (`THROTTLED`), error del servidor, respuesta ilegible o fallo de red se reintentan. Cuando la vista cambia, las peticiones de la vista anterior dejan libre su hueco (sus respuestas tardías se siguen guardando en la caché) y, al sustituir una vista por otra, el primer lote lleva solo las 8 frases más cercanas a la cortina. Fast Web corta una petición a los 2,5 s y, si la principal tarda más de 800 ms, lanza una de respaldo y se queda con la primera que responda. La caché de traducciones del disco empieza a cargarse antes y una frase espera como mucho 300 ms a que termine.
 - **Errores de Windows con su código.** Las llamadas a Windows de la ventana superpuesta, los atajos y el gancho del ratón anotan el código de `GetLastError`. Un atajo que otra aplicación ya usa queda anotado y la app sabe cuál falta.
 
 Datos nuevos en el registro:
@@ -45,6 +46,15 @@ Datos nuevos en el registro:
 | `ocr_lock_timeout` | `waitedMs`: espera hasta que otro fotograma soltó el ayudante |
 | `ocr_warmup` | `ms` y `ok`: arranque del ayudante sin fotograma |
 | `ocr_scale` | nuevo campo `regionsComplete`: `false` si alguna relectura a 2× falló |
+| `provider_error` | `engine`, `kind` (`AUTH`, `QUOTA`, `THROTTLED`, `SERVER`, `PARSE`, `NETWORK`, `MISSING_MODEL`), `status` (código HTTP o `none`), `endpoint` (`primary` o `backup`), `attempt`, `ms`. Sustituye a `provider_http` |
+| `provider_hedge` | `engine`, `winner` (`primary`, `backup` o `none`) y `ms` de una petición con respaldo |
+| `provider_warmup` | `engine`, `ms` y `ok`: conexión preparada al abrir la cortina |
+| `provider_health` | `engine`, `state` (`ok`, `degraded` o `failed`) y `kind`; `provider_health_reset` al cambiar de clave o modelo |
+| `provider_models` | `ok` y `count` (o `kind` y `status`) al pedir la lista de modelos de Ollama |
+| `translation_lane_released` | una petición de una vista anterior dejó libre su hueco; `provider_batch` lleva `released=1` |
+| `translation_disk_cache_load` | `entries`, `bytes`, `ms` y `ok` de la carga de la caché del disco |
+| `translation_disk_cache_reset` | `reason` (`size`, `format`, `count`, `row`, `checksum`, `truncated`, `read_error`): la caché del disco se descartó |
+| `translation_disk_cache_write_failed` | `type`: no se pudo guardar la caché |
 | `timer_resolution` | `periodMs` y `applied`: temporizador de 1 ms pedido y concedido |
 | `win32_error` | `call` (nombre de la llamada) y `code` (`GetLastError`) |
 | `hotkey_unavailable` | `key` y `code`: atajo que no se pudo registrar |
@@ -153,7 +163,7 @@ Los registros guardan **recuentos, estados y tiempos**, no texto leído, traducc
 | Faltan bloques | En `scan`, compara `ocrBlocks` con `eligible` (filtro), `prepared` (nuevos), `retained` (conservados con píxeles idénticos), `aligned` (situados) y `visible` (en el lado traducido al publicar). Las frases que el motor no devolvió se cuentan como `missing` en `provider_batch`. No se puede deducir cobertura semántica de estos números. |
 | Resultados lentos | `captureMs` y `ocrMs` (incluye el envío al ayudante OCR) en `recognition`; `queuedMs` y `providerMs` de cada lote en `provider_batch`; `layoutMs` en `scan`; `ageMs` hasta publicar. `cacheHits` cuenta textos resueltos por la caché. |
 | Texto desplazado | `tracking` agrega cada ~5 s los sondeos reales y el número acumulado de bloques movidos u ocultos; no son FPS. |
-| Se interrumpe la traducción | `provider_http` incluye motor y código HTTP; `error` incluye etapa, tipo de excepción y marcos. Si `overlay captureExcluded=false`, se detiene la cortina para evitar realimentar el OCR con su propia salida. |
+| Se interrumpe la traducción | `provider_error` incluye motor, tipo de fallo y código HTTP, y `provider_health` dice si el motor quedó bloqueado; `error` incluye etapa, tipo de excepción y marcos. Si `overlay captureExcluded=false`, se detiene la cortina para evitar realimentar el OCR con su propia salida. |
 
 ## Velocidad y cobertura: comprobación del 26-11-2026
 
