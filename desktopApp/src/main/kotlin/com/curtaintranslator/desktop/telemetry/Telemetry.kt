@@ -67,6 +67,12 @@ internal object Telemetry {
     /** `event=warn stage=<stage> reason=<code>` plus the throwable description when there is one. */
     fun warn(stage: String, reason: String, error: Throwable?) = coded(LogLevel.WARN, "warn", stage, reason, error)
 
+    /** Per-series p50/p95/max of `<event>.<key>Ms` fields, per-event counts, queue size and drops. Thread-safe. */
+    fun snapshot(): TelemetrySnapshot = engine.snapshot()
+
+    /** The latest ERROR and WARN lines, oldest first. Thread-safe. */
+    fun recentErrors(limit: Int = TelemetryTuning.RECENT_ERRORS): List<String> = engine.recentErrors(limit)
+
     /** Waits until earlier records are written and flushed; for tests, crash paths and shutdown. */
     fun flush(timeoutMs: Long = TelemetryTuning.SHUTDOWN_WAIT_MS): Boolean = engine.flush(timeoutMs)
 

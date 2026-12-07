@@ -30,6 +30,7 @@ internal class LogEngine(
     private val droppedSum = AtomicLong()
     private val closed = AtomicBoolean()
     private val formatter = LogLineFormatter(zone, session)
+    private val stats = LogStats(settings.statsWindow, settings.recentErrors)
     private val startedAt = clock()
 
     @Volatile
@@ -74,6 +75,15 @@ internal class LogEngine(
 
     /** Oldest first; only populated while [fallback] is true. */
     fun recentLines(limit: Int): List<String> = (sink as? StderrSink)?.recent(limit).orEmpty()
+
+    /** Thread-safe view of the written records' timings and counts plus the writer's state. */
+    fun snapshot(): TelemetrySnapshot {
+        val written = stats.snapshot()
+        return TelemetrySnapshot(session, level, queue.size, droppedTotal, fallback, written.series, written.eventCounts)
+    }
+
+    /** The latest written ERROR and WARN lines, oldest first. */
+    fun recentErrors(limit: Int): List<String> = stats.recentErrors(limit)
 
     private fun offer(record: LogLevel, fields: String) {
         val accepted = queue.offer(LogRecord(clock(), record, Thread.currentThread().name, TraceContext.current(), fields))
@@ -180,27 +190,30 @@ internal class LogEngine(
     }
 
     private fun writeLine(record: LogLevel, fields: String) =
-        writeRecord(LogRecord(clock(), record, Thread.currentThread().name, null, fields))
+        writeRecord(LogRecord(clock(), record, TelemetryTuning.WRITER_THREAD, null, fields))
 
+    /** Formats, writes and feeds the stats; a failing primary sink is replaced by the fallback once. */
     private fun writeRecord(record: LogRecord) {
         val line = formatter.format(record)
+        val kept = if (record.level.ordinal <= LogLevel.WARN.ordinal) line.toString() else null
         val rolled = try {
             sink.write(line)
         } catch (e: Exception) {
+            if (fallback) return
             useFallback()
-            sink.write(formatter.format(clock(), LogLevel.WARN, TelemetryTuning.WRITER_THREAD, null, "event=log_write_failed type=${ErrorFields.typeName(e)}"))
-            sink.write(formatter.format(record))
+            writeLine(LogLevel.WARN, "event=log_write_failed type=${ErrorFields.typeName(e)}")
+            writeRecord(record)
+            return
         }
-        if (rolled) {
-            val part = (sink as? SessionFileSink)?.part ?: 0
-            sink.write(formatter.format(clock(), LogLevel.INFO, TelemetryTuning.WRITER_THREAD, null, "event=log_continued part=$part"))
-        }
+        stats.record(record.level, record.fields, kept)
+        if (rolled) writeLine(LogLevel.INFO, "event=log_continued part=${(sink as? SessionFileSink)?.part ?: 0}")
     }
 
     private fun flushSink() {
         try {
             sink.flush()
         } catch (e: Exception) {
+            if (fallback) return
             useFallback()
             writeLine(LogLevel.WARN, "event=log_write_failed type=${ErrorFields.typeName(e)}")
         }
