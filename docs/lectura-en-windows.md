@@ -16,7 +16,7 @@ Cierra la instancia anterior y usa `Abrir-Translator-PC.cmd`: cada lanzamiento u
 2. Pulsa el mismo atajo o **Detener grabación** para parar. La grabación toma hasta **5 fotogramas por segundo** y termina a los **90 segundos**, o antes si desactivas la cortina, cambias de monitor o cierras la aplicación. Necesitas al menos **1 GB libre** para empezar. Si la escritura se retrasa, se descartan los fotogramas nuevos en vez de bloquear la captura.
 3. Pulsa **Abrir carpeta de grabación**. En `%LOCALAPPDATA%\CurtainTranslator\recordings\<yyyyMMdd-HHmmss>` encontrarás los JPEG numerados, `frames.csv` con los tiempos y descartes y `session.json` con los ajustes iniciales, los totales y el motivo de finalización.
 
-Si un sondeo detecta que la página cambió antes de que se actualice la cortina, se omite el fotograma para no guardar traducciones obsoletas. `skippedStale` cuenta estas omisiones por separado; una fila final sin índice puede indicar que hubo más después del último JPEG.
+Si el seguimiento ya comprobó que la página cambió y la cortina aún no se ha actualizado, se omite el fotograma para no guardar traducciones obsoletas; un sondeo que todavía no se ha procesado no basta. `skippedStale` cuenta estas omisiones por separado; una fila final sin índice puede indicar que hubo más después del último JPEG.
 
 Los fotogramas contienen toda la pantalla del monitor seleccionado y **solo se guardan en tu equipo: no se suben**. Para hacer visible la cortina en **Recortes de Windows**, sigue usando **Alt + Mayús + P**; ese modo termina cualquier grabación en curso y pausa el OCR.
 

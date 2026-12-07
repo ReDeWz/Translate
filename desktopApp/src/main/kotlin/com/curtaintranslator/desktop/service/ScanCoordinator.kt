@@ -55,7 +55,7 @@ internal class ScanCoordinator(
     private val automatic: () -> Boolean = { true },
     private val nowNs: () -> Long = System::nanoTime,
 ) {
-    private data class Exposure(val frame: Probe,val number: Long)
+    private data class Exposure(val frame: Probe,val number: Long,val offeredNs: Long)
     private data class Ticket(val revision: Long,val pageId: Long,val observation: OcrObservation,val paint: ScanPaint,
                               val paced: Boolean) {
         val frame get() = observation.probe
@@ -76,7 +76,9 @@ internal class ScanCoordinator(
     private val results = Channel<Result>(Channel.UNLIMITED)
     private val strips = StripWatcher(scope,nowNs)
     // Display-only state. OCR, coverage, candidate shifts and layout always use scene.anchor.
-    private var lastFull: Probe? = null
+    // The newest exposure the actor has processed. Written only by the actor (track); read by
+    // matchesLatest on the EDT and the capture thread, hence volatile.
+    @Volatile private var lastFull: Probe? = null
     private val stripConflicts = StripConflicts()
     private var consumedEvidence = 0L
     private var sample: StripSample? = null
@@ -87,7 +89,10 @@ internal class ScanCoordinator(
     private val unverified = mutableSetOf<ReadingPatch>()
     private val concealed = mutableSetOf<ReadingPatch>()
     private var displayed: DisplayUpdate? = null
+    // The newest offered probe; written under offer's monitor, read by awaitNextFullProbe and matchesLatest.
     @Volatile private var latest: Probe? = null
+    // (older, newer) exposures proven pixel-identical. Written by the actor and matchesLatest (any thread);
+    // a lost race only costs one more comparison, never a wrong verdict.
     @Volatile private var exactPair: Pair<Probe,Probe>? = null
     private var revision = 0L
     private var pageId = 0L
@@ -120,6 +125,9 @@ internal class ScanCoordinator(
     @Volatile private var missedDisplay = false
     private var reportAt = nowNs()
     private var probes = 0
+    // Offer-to-processed delay of the exposures in the tracking window (actor-confined).
+    private var lagSumNs = 0L
+    private var lagMaxNs = 0L
     private var moved = 0
     private var hidden = 0
 
@@ -179,7 +187,7 @@ internal class ScanCoordinator(
     @Synchronized fun offer(frame: Probe) {
         if (latest?.let { it.timeNs > frame.timeNs } == true) return
         latest = frame
-        frames.trySend(Exposure(frame,++offered))
+        frames.trySend(Exposure(frame,++offered,nowNs()))
     }
 
     /** Replaces the capture ticker's fixed delay. Wait before taking the next exposure so its
@@ -202,13 +210,17 @@ internal class ScanCoordinator(
 
     fun viewportChanged() { viewport.trySend(Unit) }
 
-    /** Re-check at the final EDT handoff too: a capture can overtake a queued Swing update. */
+    /** True while [frame] holds the pixels of the newest exposure the actor has PROCESSED. A probe still
+     * waiting in the actor's mailbox never makes the displayed paint stale by itself: once the actor
+     * processes it, motion follow, strip conflicts at visible boxes and missedDisplay decide as usual.
+     * Re-checked at the final EDT handoff too: the actor can process a newer exposure while a Swing update
+     * is queued. Before the first processed exposure, the newest offered probe is the only evidence. */
     fun matchesLatest(frame: Probe): Boolean {
-        val current = latest ?: return false
+        val current = lastFull ?: latest ?: return false
         if (current === frame || exactPair?.let { it.first === frame && it.second === current } == true) return true
         if (!FrameMotion(frame,current).identical) return false
         exactPair = frame to current
-        return latest === current
+        return (lastFull ?: latest) === current
     }
 
     fun deferDisplay() { missedDisplay = true }
@@ -267,13 +279,20 @@ internal class ScanCoordinator(
     private suspend fun track(exposure: Exposure) {
         val frame=exposure.frame
         probes++
+        val lag = (nowNs()-exposure.offeredNs).coerceAtLeast(0L)
+        lagSumNs += lag
+        lagMaxNs = maxOf(lagMaxNs,lag)
         if (frame.timeNs - reportAt >= 5_000_000_000L) {
-            ReadingLog.event("event=tracking probes=$probes ${strips.metrics()} hiddenSamples=$hidden movedSamples=$moved windowMs=${(frame.timeNs-reportAt)/1_000_000}")
+            ReadingLog.event("event=tracking probes=$probes ${strips.metrics()} hiddenSamples=$hidden movedSamples=$moved " +
+                "processLagMsAvg=${lagSumNs/probes/1_000_000} processLagMsMax=${lagMaxNs/1_000_000} windowMs=${(frame.timeNs-reportAt)/1_000_000}")
             reportAt = frame.timeNs
             probes = 0; moved = 0; hidden = 0
+            lagSumNs = 0L; lagMaxNs = 0L
         }
         val old = scene
         val motion = old?.let { FrameMotion(it.anchor,frame,registration?.shifts().orEmpty()) }
+        // Publish the verdict before the exposure, so matchesLatest never compares this pair again.
+        if (motion?.identical == true) exactPair = motion.from to frame
         lastFull = frame
         stripConflicts.verifiedFull(frame.timeNs)
         val pending = sample
@@ -291,7 +310,6 @@ internal class ScanCoordinator(
             recheckDisputes(pending,frame)
         }
         if (motion?.identical == true) {
-            exactPair = motion.from to frame
             if (missedDisplay || wasProjected || registration?.changed == true) publish()
             if (automatic() && frame.timeNs >= retryAt) schedule(exposure,motion,paced = true)
             return
