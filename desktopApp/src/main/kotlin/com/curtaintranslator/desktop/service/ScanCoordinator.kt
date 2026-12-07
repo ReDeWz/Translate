@@ -56,8 +56,9 @@ internal class ScanCoordinator(
     private val nowNs: () -> Long = System::nanoTime,
 ) {
     private data class Exposure(val frame: Probe,val number: Long,val offeredNs: Long)
+    // settled: the page had been unchanged for ScanTuning.SETTLED_NS before this exposure (not a stream).
     private data class Ticket(val revision: Long,val pageId: Long,val observation: OcrObservation,val paint: ScanPaint,
-                              val paced: Boolean) {
+                              val paced: Boolean,val settled: Boolean = false) {
         val frame get() = observation.probe
     }
     private data class Prepared(val translation: String, val sprites: List<ReadingPatch>?)
@@ -72,6 +73,8 @@ internal class ScanCoordinator(
     private val frames = Channel<Exposure>(Channel.CONFLATED)
     private var offered = 0L // guarded by offer's monitor, including publication to the mailbox
     private val ocr = Channel<Ticket>(Channel.CONFLATED)
+    // Time of the last change after which the actor found the page settled; wakes a paced wait.
+    private val settledChanges = Channel<Long>(Channel.CONFLATED)
     private val viewport = Channel<Unit>(Channel.CONFLATED)
     private val results = Channel<Result>(Channel.UNLIMITED)
     private val strips = StripWatcher(scope,nowNs)
@@ -98,6 +101,8 @@ internal class ScanCoordinator(
     private var pageId = 0L
     private var generation = 0L
     private var scene: ReadingScene? = null
+    // Newest exposure found identical to scene.anchor, or null since the last change (actor-confined).
+    private var quietNs: Long? = null
     private var traces = emptyMap<ReadingPatch,PaintTrace>()
     private var publication: String? = null
     private var publicationStartNs = 0L
@@ -133,30 +138,38 @@ internal class ScanCoordinator(
 
     init {
         scope.launch {
-            var lastStartNs: Long? = null
+            val pacing = OcrPacing() // Confined to this loop, like settledAfterNs.
+            var settledAfterNs = Long.MIN_VALUE
             for (wakeup in ocr) {
                 var ticket = ocr.tryReceive().getOrNull() ?: wakeup
-                val previous = lastStartNs
-                // The first frame and a verified scroll start at once. Any other change waits until
-                // 350 ms after the previous start; a newer frame replaces it during the wait (latest
-                // wins) and a verified scroll interrupts it.
-                while (ticket.paced && previous != null) {
-                    val remaining = PACED_INTERVAL_NS - (nowNs()-previous)
+                val idleNs = nowNs()
+                // The first frame and a verified scroll start at once. A paced change waits for the
+                // pacing guards; a newer frame replaces it during the wait (latest wins), and a verified
+                // scroll or the page settling after the change interrupts it.
+                while (true) {
+                    settledChanges.tryReceive().getOrNull()?.let { settledAfterNs = maxOf(settledAfterNs,it) }
+                    val settled = ticket.settled || settledAfterNs >= ticket.frame.timeNs
+                    val remaining = (pacing.earliestStartNs(ticket.paced,settled) ?: break) - nowNs()
                     if (remaining <= 0) break
                     @OptIn(ExperimentalCoroutinesApi::class)
-                    val newer = select<Ticket?> {
+                    val event = select<Any?> {
                         ocr.onReceive { it }
+                        settledChanges.onReceive { it }
                         onTimeout((remaining+999_999)/1_000_000) { null }
                     } ?: break
-                    ticket = ocr.tryReceive().getOrNull() ?: newer
+                    if (event is Long) settledAfterNs = maxOf(settledAfterNs,event)
+                    // A settle signal is sent after the ticket of its change: pick that ticket up first.
+                    ticket = ocr.tryReceive().getOrNull() ?: event as? Ticket ?: ticket
                 }
-                if (ticket.paced) lastStartNs = nowNs()
+                val startNs = nowNs()
                 val start = System.nanoTime()
                 val page = try { withContext(ticket.observation) { recognize(ticket.frame) } }
                 catch (e: CancellationException) { throw e }
                 catch (e: Exception) { ReadingLog.error("recognition",e); null }
+                pacing.ran(ticket.paced,startNs,nowNs())
                 ReadingLog.event("event=recognition id=${ticket.paint.id} captureMs=${ticket.frame.captureMs} " +
-                    "ocrMs=${(System.nanoTime()-start)/1_000_000} ocrMode=${page?.mode} ocrBlocks=${page?.ocrBlocks}")
+                    "paceWaitMs=${(startNs-idleNs)/1_000_000} ocrMs=${(System.nanoTime()-start)/1_000_000} " +
+                    "ocrMode=${page?.mode} ocrBlocks=${page?.ocrBlocks}")
                 results.send(Result.Ocr(ticket,page))
             }
         }
@@ -196,9 +209,9 @@ internal class ScanCoordinator(
         val full = latest ?: return
         while (true) {
             val deadline = when {
-                !strips.sampledCoverage -> full.endNs + FULL_VERIFY_INTERVAL_NS
-                strips.verifyAfterNs > full.timeNs -> full.timeNs + FULL_VERIFY_INTERVAL_NS
-                else -> full.timeNs + FULL_EXACT_INTERVAL_NS
+                !strips.sampledCoverage -> full.endNs + ScanTuning.FULL_VERIFY_INTERVAL_NS
+                strips.verifyAfterNs > full.timeNs -> full.timeNs + ScanTuning.FULL_VERIFY_INTERVAL_NS
+                else -> full.timeNs + ScanTuning.FULL_EXACT_INTERVAL_NS
             }
             val remaining = deadline - nowNs()
             if (remaining <= 0) return
@@ -310,10 +323,15 @@ internal class ScanCoordinator(
             recheckDisputes(pending,frame)
         }
         if (motion?.identical == true) {
+            quietNs = frame.timeNs
+            if (settled(motion.from)) settledChanges.trySend(motion.from.timeNs)
             if (missedDisplay || wasProjected || registration?.changed == true) publish()
-            if (automatic() && frame.timeNs >= retryAt) schedule(exposure,motion,paced = true)
+            if (automatic() && frame.timeNs >= retryAt) schedule(exposure,motion,paced = true,settled = settled(motion.from))
             return
         }
+        // A change that follows a settled page is not part of a stream (video, carousel, animation).
+        val settledBefore = old != null && settled(old.anchor)
+        quietNs = null
         revision++
         val related = motion?.related == true
         inventory = null // Positions of other OCR blocks are not evidence on the new frame.
@@ -349,7 +367,7 @@ internal class ScanCoordinator(
         publication = null
         haveCoverage = haveCoverage && motion?.fullyCovered == true
         if (!haveCoverage && (old == null || automatic()))
-            schedule(exposure,motion,paced = old != null && motion?.verifiedScroll != true)
+            schedule(exposure,motion,paced = old != null && motion?.verifiedScroll != true,settled = settledBefore)
         arrange(force = lost.any { it in carriedTokens } || retryOccluded)
         publish()
     }
@@ -373,11 +391,13 @@ internal class ScanCoordinator(
         status(busy,page)
     }
 
-    private fun schedule(exposure: Exposure,motion: FrameMotion?,paced: Boolean) {
+    private fun settled(anchor: Probe) = quietNs?.let { it - anchor.timeNs >= ScanTuning.SETTLED_NS } == true
+
+    private fun schedule(exposure: Exposure,motion: FrameMotion?,paced: Boolean,settled: Boolean = false) {
         retryAt = Long.MAX_VALUE
         reportStatus(true,null)
         ocr.trySend(Ticket(revision,pageId,OcrObservation(exposure.number,exposure.frame,motion),
-            ScanPaint(ids.incrementAndGet(),exposure.frame.timeNs),paced))
+            ScanPaint(ids.incrementAndGet(),exposure.frame.timeNs),paced,settled))
     }
 
     private suspend fun accept(result: Result) {
@@ -656,11 +676,28 @@ internal class ScanCoordinator(
         private val ids = AtomicLong()
         private const val INITIAL_LAYOUT_RETRY_MS = 250L
         private val TAIL_TIER = Any()
-        private const val PACED_INTERVAL_NS = 350_000_000L
         private const val PREDICTION_NS = 150_000_000L
-        private const val FULL_VERIFY_INTERVAL_NS = 45_000_000L
-        // Popups outside the strip columns are noticed by this check until dirty regions replace it.
-        private const val FULL_EXACT_INTERVAL_NS = 900_000_000L
+    }
+}
+
+/** While a page keeps changing, paced reads start at most once per [ScanTuning.PACED_INTERVAL_NS] and never
+ * back to back (duty-cycle guard). A change after a settled page starts as soon as the worker is free. The
+ * first read and verified scrolls are not paced and do not count. Confined to the OCR loop coroutine. */
+private class OcrPacing {
+    private var startNs = 0L
+    private var endNs: Long? = null // Of the previous paced read.
+
+    /** Earliest start of a ticket, or null when it may start at once. */
+    fun earliestStartNs(paced: Boolean, settled: Boolean): Long? {
+        val end = endNs
+        if (!paced || settled || end == null) return null
+        return maxOf(end + (end-startNs)/ScanTuning.PACED_IDLE_DIVISOR,startNs + ScanTuning.PACED_INTERVAL_NS)
+    }
+
+    fun ran(paced: Boolean, startNs: Long, endNs: Long) {
+        if (!paced) return
+        this.startNs = startNs
+        this.endNs = endNs
     }
 }
 
