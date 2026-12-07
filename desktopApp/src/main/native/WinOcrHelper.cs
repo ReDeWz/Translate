@@ -4,7 +4,9 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.IO.MemoryMappedFiles;
+using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.WindowsRuntime;
 using System.Text;
 using System.Threading;
 using Windows.Foundation;
@@ -116,7 +118,8 @@ public static class WinOcrHelper
                         WriteLine(ErrorResponse(ex, "BAD_HEADER"));
                         continue;
                     }
-                    if (payload.Length != frame.Count) payload = new byte[frame.Count];
+                    // Grow-only: base frames and smaller region mosaics alternate without reallocating.
+                    if (payload.Length < frame.Count) payload = new byte[frame.Count];
                     if (mapped)
                     {
                         try
@@ -400,40 +403,81 @@ public static class WinOcrHelper
         {
             int scaledW, scaledH;
             SelectSize(width, height, scale, out scaledW, out scaledH);
-            using (var bitmap = new SoftwareBitmap(BitmapPixelFormat.Bgra8, scaledW, scaledH, BitmapAlphaMode.Ignore))
+            SoftwareBitmap bitmap = AcquireBitmap(scaledW, scaledH);
+            if (scaledW == width && scaledH == height)
             {
-                if (scaledW == width && scaledH == height)
-                {
-                    CopyPixels(bitmap, pixels);
-                    timings.Convert = sw.Elapsed.TotalMilliseconds;
-                }
-                else
-                {
-                    int scaledStride = checked(scaledW * 4);
-                    int scaledCount = checked(scaledStride * scaledH);
-                    if (_scaledPixels.Length != scaledCount) _scaledPixels = new byte[scaledCount];
-                    var destination = GCHandle.Alloc(_scaledPixels, GCHandleType.Pinned);
-                    try
-                    {
-                        ScaleFrame(pixels, count, width, height, stride, scaledW, scaledH,
-                            destination.AddrOfPinnedObject(), (uint)scaledStride, (uint)scaledCount, sw, ref timings);
-                    }
-                    finally { destination.Free(); }
-                    var copy = Stopwatch.StartNew();
-                    CopyPixels(bitmap, _scaledPixels);
-                    timings.Convert += copy.Elapsed.TotalMilliseconds;
-                }
-                return Recognize(bitmap, width, height, sw, timings);
+                CopyPixels(bitmap, pixels, count);
+                timings.Convert = sw.Elapsed.TotalMilliseconds;
             }
+            else
+            {
+                int scaledStride = checked(scaledW * 4);
+                int scaledCount = checked(scaledStride * scaledH);
+                // Grow-only, like the payload: a mosaic between two frames does not reallocate either.
+                if (_scaledPixels.Length < scaledCount) _scaledPixels = new byte[scaledCount];
+                var destination = GCHandle.Alloc(_scaledPixels, GCHandleType.Pinned);
+                try
+                {
+                    ScaleFrame(pixels, count, width, height, stride, scaledW, scaledH,
+                        destination.AddrOfPinnedObject(), (uint)scaledStride, (uint)scaledCount, sw, ref timings);
+                }
+                finally { destination.Free(); }
+                var copy = Stopwatch.StartNew();
+                CopyPixels(bitmap, _scaledPixels, scaledCount);
+                timings.Convert += copy.Elapsed.TotalMilliseconds;
+            }
+            return Recognize(bitmap, width, height, sw, timings);
         }
         catch (Exception ex)
         {
+            // A bitmap in an unknown state is never reused.
+            ReleaseBitmaps();
             return ErrorResponse(ex, "RECOGNITION_ERROR");
         }
     }
 
     private static IWicFactory _wic;
     private static byte[] _scaledPixels = new byte[0];
+
+    // OCR bitmaps reused across frames, least recently used first out. Three slots keep a base frame size, a
+    // second base size (after a scale change) and a region mosaic without a per-frame allocation.
+    private static readonly SoftwareBitmap[] _bitmaps = new SoftwareBitmap[3];
+    private static readonly int[] _bitmapWidths = new int[3];
+    private static readonly int[] _bitmapHeights = new int[3];
+    private static readonly long[] _bitmapUses = new long[3];
+    private static long _bitmapClock;
+
+    private static SoftwareBitmap AcquireBitmap(int width, int height)
+    {
+        int victim = 0;
+        for (int i = 0; i < _bitmaps.Length; i++)
+        {
+            if (_bitmaps[i] != null && _bitmapWidths[i] == width && _bitmapHeights[i] == height)
+            {
+                _bitmapUses[i] = ++_bitmapClock;
+                return _bitmaps[i];
+            }
+            if (_bitmapUses[i] < _bitmapUses[victim]) victim = i; // Empty slots have use 0.
+        }
+        if (_bitmaps[victim] != null) _bitmaps[victim].Dispose();
+        _bitmaps[victim] = null;
+        var created = new SoftwareBitmap(BitmapPixelFormat.Bgra8, width, height, BitmapAlphaMode.Ignore);
+        _bitmaps[victim] = created;
+        _bitmapWidths[victim] = width;
+        _bitmapHeights[victim] = height;
+        _bitmapUses[victim] = ++_bitmapClock;
+        return created;
+    }
+
+    private static void ReleaseBitmaps()
+    {
+        for (int i = 0; i < _bitmaps.Length; i++)
+        {
+            if (_bitmaps[i] != null) { try { _bitmaps[i].Dispose(); } catch { } }
+            _bitmaps[i] = null;
+            _bitmapUses[i] = 0;
+        }
+    }
 
     private static string ErrorResponse(Exception ex, string code)
     {
@@ -462,11 +506,46 @@ public static class WinOcrHelper
         return "0x" + hr.ToString("X8", CultureInfo.InvariantCulture);
     }
 
-    private static void CopyPixels(SoftwareBitmap bitmap, byte[] pixels)
+    // 0 untested, 1 works, -1 unavailable on this system.
+    private static int _directCopy;
+
+    // WindowsRuntimeBufferExtensions.AsBuffer(byte[], int, int). Its IBuffer is declared against the union
+    // "Windows" metadata, which this build does not reference, so it is bound at run time, where both names
+    // resolve to the same Windows.Storage.Streams.IBuffer.
+    private static readonly MethodInfo _asBuffer = typeof(WindowsRuntimeBufferExtensions).GetMethod("AsBuffer",
+        new[] { typeof(byte[]), typeof(int), typeof(int) });
+
+    /// <summary>
+    /// Fills the bitmap straight from the managed array: no DataWriter copy and no per-frame buffer. If the
+    /// first direct copy fails, every later frame uses the DataWriter route instead.
+    /// </summary>
+    private static void CopyPixels(SoftwareBitmap bitmap, byte[] pixels, int count)
     {
+        if (_directCopy >= 0)
+        {
+            try
+            {
+                bitmap.CopyFromBuffer((IBuffer)_asBuffer.Invoke(null, new object[] { pixels, 0, count }));
+                _directCopy = 1;
+                return;
+            }
+            catch (Exception ex)
+            {
+                if (_directCopy == 1) throw;
+                _directCopy = -1;
+                Console.Error.WriteLine("Direct pixel copy unavailable: " + ex.GetType().FullName + " " +
+                    FormatHresult(ex.HResult));
+            }
+        }
         using (var writer = new DataWriter())
         {
-            writer.WriteBytes(pixels);
+            if (pixels.Length == count) writer.WriteBytes(pixels);
+            else
+            {
+                var exact = new byte[count];
+                System.Buffer.BlockCopy(pixels, 0, exact, 0, count);
+                writer.WriteBytes(exact);
+            }
             bitmap.CopyFromBuffer(writer.DetachBuffer());
         }
     }

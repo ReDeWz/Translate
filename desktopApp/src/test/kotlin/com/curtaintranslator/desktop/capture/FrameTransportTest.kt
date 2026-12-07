@@ -3,9 +3,12 @@ package com.curtaintranslator.desktop.capture
 import kotlinx.coroutines.runBlocking
 import com.curtaintranslator.desktop.util.SimpleJson
 import com.sun.jna.Platform
+import java.awt.Color
+import java.awt.Font
 import java.awt.GraphicsConfiguration
 import java.awt.GraphicsDevice
 import java.awt.Rectangle
+import java.awt.RenderingHints
 import java.awt.image.BufferedImage
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -77,6 +80,42 @@ class FrameTransportTest {
         val (replies, exit) = nativeSession("FRAME:4x8:3:4:12:BGRA8\nLANG:\n".toByteArray(Charsets.UTF_8))
         assertEquals("BAD_HEADER_FATAL", replies.single()["code"])
         assertTrue(exit != 0)
+    }
+
+    @Test
+    fun mappedAndPipeTransportsReadTheSameWordsAndBoxesAcrossReusedBitmaps() = runBlocking {
+        assumeTrue("Windows OCR helper runs on Windows only", Platform.isWindows())
+        fun page(width: Int, height: Int, text: String) = BufferedImage(width, height, BufferedImage.TYPE_INT_RGB).apply {
+            val g = createGraphics()
+            try {
+                g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON)
+                g.color = Color(246, 247, 250)
+                g.fillRect(0, 0, width, height)
+                g.color = Color(24, 30, 44)
+                g.font = Font("Segoe UI", Font.PLAIN, 22)
+                g.drawString(text, 18, 46)
+                g.font = Font("Segoe UI", Font.PLAIN, 13)
+                g.drawString("Small caption under the $text line", 18, 84)
+            } finally { g.dispose() }
+        }
+        WindowsOcrEngine().use { engine ->
+            // Same size twice with other words: a reused bitmap must never show the previous frame.
+            val frames = listOf(page(900, 120, "Morning reading"), page(640, 110, "Quiet harbour"),
+                page(900, 120, "Evening letters"))
+            val expected = listOf("Morning", "harbour", "Evening")
+            for (scale in listOf(1.0, 1.5, 2.0)) for ((index, image) in frames.withIndex()) {
+                val frame = ocrFixtureFrame(image)
+                val (mapped, mappedTiming) = engine.recognizeFrameMeasured(frame, "en", fixedScale = scale)
+                val (piped, pipedTiming) = engine.recognizeFrameMeasured(frame, "en", forcePipe = true, fixedScale = scale)
+                assertEquals(4, mappedTiming.transportProtocol)
+                assertEquals(3, pipedTiming.transportProtocol)
+                val words = mapped.blocks.flatMap { it.lines.flatten() }
+                assertEquals(words, piped.blocks.flatMap { it.lines.flatten() }, "mapped vs pipe at ${scale}x")
+                val text = words.joinToString(" ") { it.text }
+                assertTrue(expected[index] in text, "Missing ${expected[index]} at ${scale}x: $text")
+                if (index == 2) assertTrue("Morning" !in text, "Stale pixels at ${scale}x: $text")
+            }
+        }
     }
 
     @Test
