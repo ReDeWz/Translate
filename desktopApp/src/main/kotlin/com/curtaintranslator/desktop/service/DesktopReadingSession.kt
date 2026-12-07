@@ -8,9 +8,11 @@ import com.curtaintranslator.desktop.overlay.ReadingPatchBuilder
 import com.curtaintranslator.desktop.overlay.ReadingPatch
 import com.curtaintranslator.desktop.overlay.TypographyWarmup
 import com.curtaintranslator.desktop.overlay.awaitFamily
+import com.curtaintranslator.desktop.telemetry.CrashReporter
 import com.curtaintranslator.desktop.translation.DesktopLanguageHeuristic
 import com.curtaintranslator.desktop.translation.FormLabels
 import com.curtaintranslator.desktop.translation.TranslationEngineType
+import com.curtaintranslator.desktop.ui.ControlTuning
 import com.curtaintranslator.desktop.util.ReadingLog
 import com.curtaintranslator.shared.translation.LanguageFilter
 import com.curtaintranslator.shared.translation.TranslationProvider
@@ -96,7 +98,10 @@ internal class DesktopReadingSession(
     status: (Boolean, Recognition?) -> Unit,
     private val captureFailed: () -> Unit,
 ) {
-    private val scope = CoroutineScope(parent.coroutineContext + SupervisorJob(parent.coroutineContext[Job]))
+    // Threading: the parent's dispatcher (Dispatchers.Default); Swing work names Dispatchers.Swing. A failure that
+    // escapes one of its coroutines is logged as `event=crash stage=reading_session`; the others keep running.
+    private val scope = CoroutineScope(parent.coroutineContext + SupervisorJob(parent.coroutineContext[Job]) +
+        CrashReporter.coroutineHandler(ControlTuning.STAGE_READING_SESSION))
 
     // Once per process and non-blocking: the first page's vote and patches find their glyph masks ready.
     init { TypographyWarmup.start() }

@@ -1,6 +1,7 @@
 package com.curtaintranslator.desktop.ui
 
 import com.curtaintranslator.desktop.service.DesktopCurtainController
+import com.curtaintranslator.desktop.telemetry.CrashReporter
 import com.curtaintranslator.desktop.win32.GlobalHotkeyAction
 import com.curtaintranslator.shared.model.CurtainDirection
 import kotlinx.coroutines.CoroutineScope
@@ -35,14 +36,20 @@ import javax.swing.Scrollable
 import javax.swing.SwingConstants
 import javax.swing.SwingUtilities
 import javax.swing.border.EmptyBorder
-import kotlin.concurrent.thread
+
+/**
+ * The control window's scope. Threading: Dispatchers.Swing, so collectors render on the EDT.
+ * A failure that escapes one of its coroutines is logged as `event=crash stage=control_window`.
+ */
+internal fun controlWindowScope(): CoroutineScope =
+    CoroutineScope(SupervisorJob() + Dispatchers.Swing + CrashReporter.coroutineHandler(ControlTuning.STAGE_CONTROL_WINDOW))
 
 /** Control panel only: the native curtain, OCR and global shortcuts live in the controller. */
 class DesktopControlWindow(
     private val controller: DesktopCurtainController,
 ) : JFrame("Curtain Translator · Windows PC") {
 
-    private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Swing)
+    private val uiScope = controlWindowScope()
     private val controls = ControlBindings()
 
     init {
@@ -62,14 +69,15 @@ class DesktopControlWindow(
         addWindowListener(object : WindowAdapter() {
             override fun windowClosed(e: WindowEvent?) {
                 uiScope.cancel()
-                // Controller cleanup may wait for OCR and queues overlay disposal on the EDT.
-                thread(name = "curtain-shutdown", isDaemon = false) {
+                // Controller cleanup may wait for OCR and queues overlay disposal on the EDT. A failing close is
+                // logged as a crash of this thread and the app still exits.
+                CrashReporter.threadFactory(ControlTuning.SHUTDOWN_THREAD, daemon = false).newThread {
                     try {
                         controller.close()
                     } finally {
                         SwingUtilities.invokeLater { kotlin.system.exitProcess(0) }
                     }
-                }
+                }.start()
             }
         })
     }

@@ -16,11 +16,13 @@ import com.curtaintranslator.desktop.recording.RecordingMetadata
 import com.curtaintranslator.desktop.recording.RecordingSession
 import com.curtaintranslator.desktop.recording.RecordingSpaceException
 import com.curtaintranslator.desktop.recording.prepareRecordingAsync
+import com.curtaintranslator.desktop.telemetry.CrashReporter
 import com.curtaintranslator.desktop.translation.DeepLTranslationProvider
 import com.curtaintranslator.desktop.translation.FastWebTranslationProvider
 import com.curtaintranslator.desktop.translation.OllamaTranslationProvider
 import com.curtaintranslator.desktop.translation.PersistentTranslationCache
 import com.curtaintranslator.desktop.translation.TranslationEngineType
+import com.curtaintranslator.desktop.ui.ControlTuning
 import com.curtaintranslator.desktop.win32.GlobalHotkeyAction
 import com.curtaintranslator.desktop.win32.GlobalHotkeyManager
 import com.curtaintranslator.desktop.win32.ScrollIntentHook
@@ -50,6 +52,7 @@ import java.awt.image.BufferedImage
 import java.io.Closeable
 import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.CoroutineContext
 import javax.swing.SwingUtilities
 import javax.swing.Timer
 
@@ -117,12 +120,27 @@ internal fun desktopHotkeyHandler(
 }
 
 /**
+ * The controller's scope. Threading: Dispatchers.Default unless a launch names another dispatcher.
+ * A failure that escapes one of its coroutines is logged as `event=crash stage=controller` and the
+ * others keep running.
+ */
+internal fun controllerScope(): CoroutineScope =
+    CoroutineScope(SupervisorJob() + Dispatchers.Default + CrashReporter.coroutineHandler(ControlTuning.STAGE_CONTROLLER))
+
+/**
+ * One curtain epoch: the controller's job (cancelled with it) and dispatcher plus the scroll signal.
+ * A failure that escapes one of its coroutines is logged as `event=crash stage=curtain_epoch`.
+ */
+internal fun curtainEpochScope(controller: CoroutineScope, scroll: CoroutineContext): CoroutineScope =
+    CoroutineScope(controller.coroutineContext + scroll + CrashReporter.coroutineHandler(ControlTuning.STAGE_CURTAIN_EPOCH))
+
+/**
  * Coordinates screen capture, native Windows OCR, `:shared` geometry/caching/filtering,
  * Win32 overlay windows (A/B/C), and global hotkeys on Windows 11.
  */
 class DesktopCurtainController : Closeable {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val scope = controllerScope()
     @Volatile private var patchCache = PatchReuse()
     private val ocrEngine = WindowsOcrEngine()
     private val nativeOcr = Mutex()
@@ -555,7 +573,7 @@ class DesktopCurtainController : Closeable {
         // One native worker across epochs, but no screenshot retained in the controller after stop.
         val epochOcr = IncrementalOcr { frame, source -> nativeOcr.withLock { ocrEngine.recognizeFrame(frame,source) } }
         // Installed on the first scan of an active curtain; a rescan reuses the same hook.
-        val epochScope = CoroutineScope(scope.coroutineContext + scrollIntentHook.start())
+        val epochScope = curtainEpochScope(scope, scrollIntentHook.start())
         val reading = DesktopReadingSession(epochScope,snap,{ _state.value },DesktopScreenCapture(),epochOcr,
             { ocrEngine.activeLanguage },patchCache,translations,provider,::isCurrent,::showScene,
             status = { scanning, result ->
