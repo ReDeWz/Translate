@@ -76,7 +76,7 @@ internal class LogEngine(
     fun recentLines(limit: Int): List<String> = (sink as? StderrSink)?.recent(limit).orEmpty()
 
     private fun offer(record: LogLevel, fields: String) {
-        val accepted = queue.offer(LogRecord(clock(), record, Thread.currentThread().name, null, fields))
+        val accepted = queue.offer(LogRecord(clock(), record, Thread.currentThread().name, TraceContext.current(), fields))
         if (!accepted) {
             dropped.incrementAndGet()
             droppedSum.incrementAndGet()
