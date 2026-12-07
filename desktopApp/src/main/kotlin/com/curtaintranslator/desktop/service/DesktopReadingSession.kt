@@ -7,6 +7,7 @@ import com.curtaintranslator.desktop.overlay.PatchReuse
 import com.curtaintranslator.desktop.overlay.ReadingPatchBuilder
 import com.curtaintranslator.desktop.overlay.ReadingPatch
 import com.curtaintranslator.desktop.overlay.TypographyWarmup
+import com.curtaintranslator.desktop.overlay.awaitFamily
 import com.curtaintranslator.desktop.translation.DesktopLanguageHeuristic
 import com.curtaintranslator.desktop.translation.FormLabels
 import com.curtaintranslator.desktop.translation.TranslationEngineType
@@ -122,7 +123,12 @@ internal class DesktopReadingSession(
                 "ocrBlocks=${result.blocks.size} eligible=${eligible.size} localLabels=${eligible.count { it.local != null }}")
             Recognition(eligible,result.blocks.size,result.ocrLatencyMs,result.mode,ocrLanguage(),result.blocks,page)
         },
-        prepare = { probe,c,value -> prepareReadingPatch(probe,c,value,cache) },
+        prepare = { probe,c,value ->
+            // The page vote started in the background when OCR returned; wait for its remainder here
+            // without holding a thread, then prepare synchronously with the family already known.
+            (c.inventory?.family ?: c.family)?.awaitFamily()
+            prepareReadingPatch(probe,c,value,cache)
+        },
         view = { state().readingView() },
         show = { update ->
             withContext(Dispatchers.Swing) {
