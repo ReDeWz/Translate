@@ -6,6 +6,7 @@ import com.curtaintranslator.desktop.util.ReadingLog
 import com.curtaintranslator.desktop.capture.DesktopScreenCapture
 import com.curtaintranslator.desktop.capture.MonitorEnumerator
 import com.curtaintranslator.desktop.capture.MonitorInfo
+import com.curtaintranslator.desktop.capture.OcrHelperHealth
 import com.curtaintranslator.desktop.capture.WindowsOcrEngine
 import com.curtaintranslator.desktop.overlay.DesktopCurtainCanvasWindow
 import com.curtaintranslator.desktop.overlay.DesktopHandleWindow
@@ -22,6 +23,7 @@ import com.curtaintranslator.desktop.translation.DeepLTranslationProvider
 import com.curtaintranslator.desktop.translation.FastWebTranslationProvider
 import com.curtaintranslator.desktop.translation.OllamaTranslationProvider
 import com.curtaintranslator.desktop.translation.PersistentTranslationCache
+import com.curtaintranslator.desktop.translation.ProviderHealth
 import com.curtaintranslator.desktop.translation.TranslationEngineType
 import com.curtaintranslator.desktop.translation.warmUp
 import com.curtaintranslator.desktop.ui.ControlTuning
@@ -236,6 +238,14 @@ class DesktopCurtainController : Closeable {
             handleGlobalHotkey(action)
         }
     }
+
+    // Health for the panel (S1). Thread-safe state flows; the panel collects them on the EDT.
+    /** The OCR helper: idle, starting, ready with its language, or failed with a stable code. */
+    val ocrHealth: StateFlow<OcrHelperHealth> get() = ocrEngine.health
+    /** Each engine's provider health as the translation queue last saw it. */
+    val providerHealth: StateFlow<Map<TranslationEngineType, ProviderHealth>> get() = translations.health
+    /** Labels (such as "Alt+Shift+T") of global hotkeys Windows did not accept. */
+    val unavailableHotkeys: StateFlow<Set<String>> get() = hotkeyManager.unavailable
 
     init {
         refreshMonitors()

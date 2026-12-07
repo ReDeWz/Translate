@@ -1,5 +1,7 @@
 package com.curtaintranslator.desktop.ui
 
+import java.awt.Color
+
 /**
  * Every constant the app wiring adds (controller, reading session, control window and panel), so stage
  * names, thread names and panel colours change in one place.
@@ -18,4 +20,14 @@ internal object ControlTuning {
     const val SHUTDOWN_THREAD = "curtain-shutdown"
     /** The JVM shutdown hook: closes the controller, then flushes the session log. */
     const val SHUTDOWN_HOOK_THREAD = "curtain-shutdown-hook"
+
+    /** Dot colours of the status card's warning and error lines; OK and pending use the panel's green and blue. */
+    val HEALTH_WARNING = Color(240, 196, 92)
+    val HEALTH_ERROR = Color(244, 128, 120)
+    /** Longest OCR language tag the status card shows; a longer or unusual tag is left out. */
+    const val HEALTH_MAX_LANGUAGE_TAG = 20
+    /** Wall-clock format of "desde las …" on a failed OCR helper. */
+    const val HEALTH_CLOCK_PATTERN = "HH:mm"
+    /** Up to this many unavailable hotkeys the line also gives the likely reason; more list the keys only. */
+    const val HEALTH_HOTKEYS_WITH_REASON = 3
 }

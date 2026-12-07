@@ -2,12 +2,17 @@ package com.curtaintranslator.desktop.ui
 
 import com.curtaintranslator.desktop.service.DesktopCurtainController
 import com.curtaintranslator.desktop.telemetry.CrashReporter
+import com.curtaintranslator.desktop.translation.TranslationEngineType
 import com.curtaintranslator.desktop.win32.GlobalHotkeyAction
 import com.curtaintranslator.shared.model.CurtainDirection
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.swing.Swing
 import java.awt.BorderLayout
@@ -27,6 +32,7 @@ import javax.swing.Box
 import javax.swing.JButton
 import javax.swing.JColorChooser
 import javax.swing.JComponent
+import javax.swing.Icon
 import javax.swing.JFrame
 import javax.swing.JLabel
 import javax.swing.JPanel
@@ -51,6 +57,7 @@ class DesktopControlWindow(
 
     private val uiScope = controlWindowScope()
     private val controls = ControlBindings()
+    private val health = HealthCard()
 
     init {
         defaultCloseOperation = DISPOSE_ON_CLOSE
@@ -65,6 +72,8 @@ class DesktopControlWindow(
 
         controls.bindController(controller)
         uiScope.launch { controller.state.collect { controls.render(it) } }
+        // Threading: uiScope runs on Dispatchers.Swing, so the lines are combined, mapped and rendered on the EDT.
+        uiScope.launch { healthLines(controller).collect(health::render) }
 
         addWindowListener(object : WindowAdapter() {
             override fun windowClosed(e: WindowEvent?) {
@@ -133,6 +142,7 @@ class DesktopControlWindow(
             ))
             add(workspaceColumn(
                 "02  /  HERRAMIENTAS Y PRUEBAS",
+                health.card,
                 controls.buildRecordingCard(),
                 buildHotkeysCard(),
                 ReadingExamples.obsidian(),
@@ -422,4 +432,77 @@ class DesktopControlWindow(
         }
 
     private fun argbToColor(argb: Int): Color = Color(argb, true)
+}
+
+/**
+ * The status card's lines from the controller's typed states: the OCR helper, the active engine's provider health
+ * (a DeepL engine without a key reads as a setup step) and the hotkeys Windows did not accept. Only the engine and
+ * whether the DeepL key is blank are read from the state, never the key itself. Emits only when a line changes.
+ */
+private fun healthLines(controller: DesktopCurtainController): Flow<HealthLines> {
+    val engine = controller.state
+        .map { it.engineType to (it.engineType == TranslationEngineType.DEEPL_API && it.deepLApiKey.isBlank()) }
+        .distinctUntilChanged()
+    return combine(engine, controller.ocrHealth, controller.providerHealth, controller.unavailableHotkeys) {
+            (type, keyMissing), ocr, providers, hotkeys ->
+        HealthStatusText.lines(ocr, type, providers[type], keyMissing, hotkeys)
+    }.distinctUntilChanged()
+}
+
+/**
+ * The panel's "Estado" card: one row each for the OCR helper, the translation engine and the global hotkeys, with a
+ * dot coloured by its tone. It shows only the lines [HealthStatusText] built. Threading: EDT only.
+ */
+internal class HealthCard {
+    private class Row(title: String) {
+        val title: JLabel = subLabel(title).apply {
+            preferredSize = Dimension(88, 18)
+            iconTextGap = 6
+            verticalAlignment = SwingConstants.TOP
+        }
+        val message = bodyText("", rows = 2, size = 11, tint = textPrimary)
+        val panel: JPanel = object : JPanel(BorderLayout(8, 0)) {
+            override fun getMaximumSize() = Dimension(Int.MAX_VALUE, preferredSize.height)
+        }.apply {
+            isOpaque = false
+            alignmentX = JPanel.LEFT_ALIGNMENT
+            add(this@Row.title, BorderLayout.WEST)
+            add(message, BorderLayout.CENTER)
+        }
+
+        fun show(line: HealthLine) {
+            if (message.text != line.text) message.text = line.text
+            val dot = DOTS.getValue(line.tone)
+            if (title.icon !== dot) title.icon = dot
+        }
+    }
+
+    private val rows = listOf(Row("OCR"), Row("Traducción"), Row("Atajos"))
+
+    val card: JPanel = createCard("Estado", Glyph.CHECK).apply {
+        rows.forEachIndexed { index, row ->
+            if (index != 0) add(Box.createVerticalStrut(6))
+            add(row.panel)
+        }
+    }
+
+    fun render(lines: HealthLines) {
+        rows[0].show(lines.ocr)
+        rows[1].show(lines.translation)
+        rows[2].show(lines.hotkeys)
+    }
+
+    /** What each row shows, top to bottom. */
+    internal val shown: List<String> get() = rows.map { it.message.text }
+    /** Each row's dot, top to bottom. */
+    internal val dots: List<Icon?> get() = rows.map { it.title.icon }
+
+    private companion object {
+        val DOTS: Map<HealthTone, Icon> = mapOf(
+            HealthTone.OK to Glyph.DOT.icon(11, statusGreen),
+            HealthTone.PENDING to Glyph.DOT.icon(11, accentBlue),
+            HealthTone.WARNING to Glyph.DOT.icon(11, ControlTuning.HEALTH_WARNING),
+            HealthTone.ERROR to Glyph.DOT.icon(11, ControlTuning.HEALTH_ERROR),
+        )
+    }
 }
