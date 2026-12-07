@@ -8,6 +8,7 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.IOException
 import java.net.SocketTimeoutException
+import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -184,6 +185,110 @@ class OcrHelperObservabilityTest {
             assertTrue("event=ocr_failure code=BAD_HEADER stage=frame type=InvalidDataException hresult=0x80131501" in log.events)
             assertTrue("event=ocr_failure code=RECOGNITION_ERROR stage=frame type=COMException hresult=none" in log.events)
             assertTrue(log.events.none { "secret" in it })
+        }
+    }
+
+    @Test
+    fun clientSharedMemoryFailureIsLoggedOncePerHelperWithItsWindowsError() = runBlocking {
+        ReadingLogCapture().use { log ->
+            val fake = FakeOcrProcess(protocol = 4) { input, output ->
+                assertEquals("LANG:en", input.command())
+                output.reply("""{"ok":true,"active":"en-US"}""")
+                repeat(2) {
+                    assertEquals("FRAME:24:3:2:12:BGRA8", input.command())
+                    input.readNBytes(24)
+                    output.reply(EMPTY_OCR_RESPONSE)
+                }
+            }
+            WindowsOcrEngine(null, 3000, { _, _ -> true }, { fake }, mappingFactory = {
+                throw OcrMappingException(1455, "Cannot create OCR mapping")
+            }).use { engine ->
+                val frame = ocrFixtureFrame(BufferedImage(3, 2, BufferedImage.TYPE_INT_RGB))
+                repeat(2) { assertEquals(3, engine.recognizeFrameMeasured(frame, "en").second.transportProtocol) }
+            }
+            assertEquals(1, log.events.count { it == "event=ocr_map_unavailable side=client winError=1455 fallback=pipe" })
+        }
+    }
+
+    @Test
+    fun helperSharedMemoryFailureIsLoggedOncePerHelperWithItsWindowsError() = runBlocking {
+        ReadingLogCapture().use { log ->
+            val fake = FakeOcrProcess(protocol = 4) { input, output ->
+                assertEquals("LANG:en", input.command())
+                output.reply("""{"ok":true,"active":"en-US"}""")
+                assertTrue(input.command().startsWith("FRAME4:"))
+                output.reply("""{"ok":false,"mapUnavailable":1,"code":"MAP_UNAVAILABLE","winError":2,""" +
+                    """"errorType":"FileNotFoundException","hresult":"0x80070002"}""")
+                repeat(2) {
+                    assertEquals("FRAME:24:3:2:12:BGRA8", input.command())
+                    input.readNBytes(24)
+                    output.reply(EMPTY_OCR_RESPONSE)
+                }
+            }
+            WindowsOcrEngine(null, 3000, { _, _ -> true }, { fake }, mappingFactory = { size ->
+                OcrMappedView("test", ByteBuffer.allocate(size)) {}
+            }).use { engine ->
+                val frame = ocrFixtureFrame(BufferedImage(3, 2, BufferedImage.TYPE_INT_RGB))
+                repeat(2) { assertEquals(3, engine.recognizeFrameMeasured(frame, "en").second.transportProtocol) }
+            }
+            assertEquals(1, log.events.count { it == "event=ocr_map_unavailable side=helper winError=2 fallback=pipe" })
+        }
+    }
+
+    @Test
+    fun failedRegionReReadIsFlaggedInOcrScaleAndKeepsTheBaseWords() = runBlocking {
+        ReadingLogCapture().use { log ->
+            val reading = """{"l":10,"t":10,"r":150,"b":35,"text":"lectura"},{"l":160,"t":10,"r":190,"b":35,"text":"larga"}"""
+            val tiny = """{"l":20,"t":60,"r":50,"b":68,"text":"l2:4S"}"""
+            val base = EMPTY_OCR_RESPONSE.replace("[]", """[{"words":[$reading]},{"words":[$tiny]}]""")
+            val fake = FakeOcrProcess(protocol = 4) { input, output ->
+                assertEquals("LANG:es", input.command())
+                output.reply("""{"ok":true,"active":"es-ES"}""")
+                input.command()
+                output.reply(base)
+                assertEquals("1.0", input.command().split(':')[5])
+                output.reply(base)
+                assertEquals("2.0", input.command().split(':')[5])
+                output.reply("""{"ok":false,"code":"RECOGNITION_ERROR","errorType":"COMException","hresult":"0x80004005"}""")
+            }
+            WindowsOcrEngine(null, 3000, { _, _ -> true }, { fake }, mappingFactory = { size ->
+                OcrMappedView("map$size", ByteBuffer.allocate(size)) {}
+            }).use { engine ->
+                val frame = ocrFixtureFrame(BufferedImage(200, 100, BufferedImage.TYPE_INT_RGB))
+                engine.recognizeFrame(frame, "es")
+                val words = engine.recognizeFrame(frame, "es").blocks.flatMap { it.lines.flatten() }
+                assertEquals(listOf("lectura", "larga", "l2:4S"), words.map { it.text })
+            }
+            assertTrue(log.events.any { it.startsWith("event=ocr_scale scale=2.0 ") && it.endsWith(" regionsComplete=true") })
+            assertTrue(log.events.any {
+                it.startsWith("event=ocr_scale scale=1.0 ") && " regions=1 " in it && it.endsWith(" regionsComplete=false")
+            }, "${log.events}")
+        }
+    }
+
+    @Test
+    fun lockWaitTimeoutIsLoggedBeforeThrowing() = runBlocking {
+        ReadingLogCapture().use { log ->
+            val starts = AtomicInteger()
+            val holding = CountDownLatch(1)
+            val cleanup = CountDownLatch(1)
+            // The first request holds the lock past the second one's wait: a slow start, a dropped helper, then a
+            // replacement that never greets (2 x 400 ms startup budgets against a 500 ms lock wait).
+            val slow = FakeOcrProcess(greeting = { holding.countDown(); Thread.sleep(350) }) { input, _ -> input.command() }
+            val silent = FakeOcrProcess(unblock = cleanup, greeting = { cleanup.await() }) { _, _ -> }
+            try {
+                WindowsOcrEngine(null, 100, { _, _ -> true }, { if (starts.incrementAndGet() == 1) slow else silent },
+                    startupTimeoutMs = 400).use { engine ->
+                    val holder = async(Dispatchers.IO) { runCatching { engine.recognizeFile(File("test.bmp")) } }
+                    assertTrue(holding.await(2, TimeUnit.SECONDS))
+                    assertFailsWith<SocketTimeoutException> { engine.recognizeFile(File("test.bmp")) }
+                    assertTrue(holder.await().isFailure)
+                }
+            } finally {
+                silent.destroyForcibly()
+            }
+            val waited = log.await { it.startsWith("event=ocr_lock_timeout ") }.substringAfter("waitedMs=").toLong()
+            assertTrue(waited >= 450, "waitedMs=$waited")
         }
     }
 

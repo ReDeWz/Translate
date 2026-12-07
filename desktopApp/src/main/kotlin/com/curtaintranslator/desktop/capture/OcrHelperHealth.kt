@@ -145,4 +145,8 @@ internal fun helperErrorFields(reply: Map<String, Any?>): String {
     return "type=$type hresult=$hresult"
 }
 
+/** A helper-reported Windows error code, or `unknown`. */
+internal fun winErrorField(value: Any?): String =
+    (value as? Number)?.toDouble()?.takeIf { it >= 0 && it <= 0xFFFF && it == Math.floor(it) }?.toLong()?.toString() ?: "unknown"
+
 private val HRESULT = Regex("0x[0-9A-Fa-f]{8}")

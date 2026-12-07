@@ -36,12 +36,13 @@ import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class WindowsOcrEngineTest {
-    private fun fakeKernel(staleLastError: Int, released: AtomicInteger): Kernel32 =
+    private fun fakeKernel(staleLastError: Int, released: AtomicInteger, createFails: Boolean = false,
+                           mapFails: Boolean = false): Kernel32 =
         Proxy.newProxyInstance(Kernel32::class.java.classLoader, arrayOf(Kernel32::class.java)) { proxy, method, args ->
             when (method.name) {
-                "CreateFileMapping" -> WinNT.HANDLE(Pointer(0x1234))
+                "CreateFileMapping" -> if (createFails) null else WinNT.HANDLE(Pointer(0x1234))
                 "GetLastError" -> staleLastError
-                "MapViewOfFile" -> Memory((args[4] as Int).toLong())
+                "MapViewOfFile" -> if (mapFails) null else Memory((args[4] as Int).toLong())
                 "UnmapViewOfFile", "CloseHandle" -> { released.incrementAndGet(); true }
                 "hashCode" -> System.identityHashCode(proxy)
                 "equals" -> proxy === args?.get(0)
@@ -63,6 +64,25 @@ class WindowsOcrEngineTest {
         assertEquals(2, released.get())
         // A collision reported for CreateFileMapping itself still refuses the name.
         assertFailsWith<IOException> { createOcrMapping(192, kernel) { WinError.ERROR_ALREADY_EXISTS } }
+    }
+
+    @Test
+    fun mappingFailuresCarryTheWindowsErrorOfTheFailedCall() {
+        val released = AtomicInteger()
+        val create = assertFailsWith<OcrMappingException> {
+            createOcrMapping(192, fakeKernel(0, released, createFails = true)) { 1455 }
+        }
+        assertEquals(1455, create.winError)
+        assertEquals(0, released.get())
+        val map = assertFailsWith<OcrMappingException> {
+            createOcrMapping(192, fakeKernel(0, released, mapFails = true)) { 8 }
+        }
+        assertEquals(8, map.winError)
+        assertEquals(1, released.get()) // The mapping handle is closed.
+        val collision = assertFailsWith<OcrMappingException> {
+            createOcrMapping(192, fakeKernel(0, released)) { WinError.ERROR_ALREADY_EXISTS }
+        }
+        assertEquals(WinError.ERROR_ALREADY_EXISTS, collision.winError)
     }
 
     @Test

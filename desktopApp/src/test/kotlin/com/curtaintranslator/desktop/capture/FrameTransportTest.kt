@@ -205,7 +205,7 @@ class FrameTransportTest {
         val events = log.events
         assertEquals(3, events.count { it.startsWith("event=ocr_stages ") })
         assertEquals(3, events.count {
-            it == "event=ocr_scale scale=2.0 reason=2 readingPx=-1.0 regions=0 regionMs=0"
+            it == "event=ocr_scale scale=2.0 reason=2 readingPx=-1.0 regions=0 regionMs=0 regionsComplete=true"
         })
         assertTrue(events.any { "receiveMs=1.25 convertMs=2.5 scaleMs=3.75 recognizeMs=1.0" in it })
         val (largeHeader, largePayload) = seen.remove()

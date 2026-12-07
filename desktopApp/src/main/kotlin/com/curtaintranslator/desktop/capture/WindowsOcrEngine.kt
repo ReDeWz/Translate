@@ -181,7 +181,11 @@ class WindowsOcrEngine internal constructor(
     private fun <T> request(source: String?, operation: Worker.() -> T): T {
         check(!closed) { "WindowsOcrEngine is closed" }
         // A request queued behind a starting helper waits for that startup, then for its own deadline.
-        if (!requestLock.tryLock(requestTimeoutMs + startupTimeoutMs, TimeUnit.MILLISECONDS)) throw timeout()
+        val waitStart = System.nanoTime()
+        if (!requestLock.tryLock(requestTimeoutMs + startupTimeoutMs, TimeUnit.MILLISECONDS)) {
+            ReadingLog.event("event=ocr_lock_timeout waitedMs=${(System.nanoTime() - waitStart) / 1_000_000}")
+            throw timeout()
+        }
         try {
             var deadline: Long? = null
             for (attempt in 0..1) {
@@ -404,7 +408,8 @@ class WindowsOcrEngine internal constructor(
             val reply = base.reply
             // A helper-declared recognition error is not broken transport; do not retry/retire it.
             val lines = try { parseRawLines(reply) } catch (e: IOException) {
-                ReadingLog.event("event=ocr_scale scale=$scale reason=$reason readingPx=${choice.readingPx ?: -1f} regions=0")
+                ReadingLog.event("event=ocr_scale scale=$scale reason=$reason readingPx=${choice.readingPx ?: -1f} " +
+                    "regions=0 regionMs=0 regionsComplete=true")
                 return Result.failure(e)
             }
             // Hybrid: small lines found at the base scale are re-read together at 2.0x. A fixed scale and
@@ -413,22 +418,22 @@ class WindowsOcrEngine internal constructor(
             val tiles = comfort?.let { OcrUpscaleRegions.plan(lines, it, image.width, image.height) }.orEmpty()
             var merged = lines
             var extraMs = 0L
+            var complete = true
             val regionStart = System.nanoTime()
             if (tiles.isNotEmpty()) {
                 val upscaled = ArrayList<OcrRawLine>()
-                var complete = true
                 for (mosaic in OcrUpscaleRegions.mosaics(image, tiles)) {
                     val read = exchange(mosaic.image, OcrUpscaleRegions.SCALE, forcePipe).reply
                     val found = try { parseRawLines(read) } catch (_: IOException) { complete = false; break }
                     upscaled += mosaic.mapBack(found)
                     extraMs += (read["ms"] as? Number)?.toLong() ?: 0L
                 }
-                // A failed region read keeps the base words rather than dropping them.
+                // A failed region read keeps the base words rather than dropping them (logged by parseRawLines).
                 if (complete) merged = OcrUpscaleRegions.merge(lines, tiles, upscaled)
             }
             val regionMs = if (tiles.isEmpty()) 0.0 else (System.nanoTime() - regionStart) / 1_000_000.0
             ReadingLog.event("event=ocr_scale scale=$scale reason=$reason readingPx=${choice.readingPx ?: -1f} " +
-                "regions=${tiles.size} regionMs=${regionMs.toLong()}")
+                "regions=${tiles.size} regionMs=${regionMs.toLong()} regionsComplete=$complete")
             return runCatching {
                 fun ms(key: String) = (reply[key] as? Number)?.toDouble()
                     ?: throw IOException("Windows OCR response is missing $key")
@@ -452,6 +457,11 @@ class WindowsOcrEngine internal constructor(
             var packNs = System.nanoTime() - start
             val root = header?.let { SimpleJson.parseObject(send(it)) }
             if (root != null && (root["mapUnavailable"] as? Number)?.toInt() != 1) return OcrExchange(root, true, packNs)
+            if (root != null) {
+                // The helper could not open the mapping: this helper uses the pipe from now on (once per helper).
+                ReadingLog.event("event=ocr_map_unavailable side=helper winError=${winErrorField(root["winError"])} " +
+                    "fallback=pipe")
+            }
             if (header != null) mapping.close()
             start = System.nanoTime()
             frameBuffer.packPipe(image, layout, legacyAlpha = protocol == 3)
