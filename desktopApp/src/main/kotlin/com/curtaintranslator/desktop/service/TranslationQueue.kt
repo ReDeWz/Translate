@@ -3,16 +3,26 @@ package com.curtaintranslator.desktop.service
 import com.curtaintranslator.desktop.capture.OcrTextBlock
 import com.curtaintranslator.desktop.translation.FastWebTranslationProvider
 import com.curtaintranslator.desktop.translation.PersistentTranslationCache
+import com.curtaintranslator.desktop.translation.ProviderError
+import com.curtaintranslator.desktop.translation.ProviderErrorKind
+import com.curtaintranslator.desktop.translation.ProviderHealth
 import com.curtaintranslator.desktop.translation.TranslationEngineType
 import com.curtaintranslator.desktop.translation.TranslationEngineType.*
+import com.curtaintranslator.desktop.translation.logProviderError
+import com.curtaintranslator.desktop.translation.translateWithReport
 import com.curtaintranslator.desktop.util.ReadingLog
 import com.curtaintranslator.shared.geometry.CurtainGeometry
 import com.curtaintranslator.shared.model.CurtainDirection
 import com.curtaintranslator.shared.translation.LanguageFilter
 import com.curtaintranslator.shared.translation.TranslationCache
 import com.curtaintranslator.shared.translation.TranslationProvider
+import java.io.IOException
+import java.util.Collections
+import java.util.IdentityHashMap
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 
 internal data class ReadingView(val y: Float, val height: Float, val direction: CurtainDirection, val band: Float) {
@@ -52,7 +62,8 @@ internal data class TranslationRoute(val source: String, val target: String, val
  * Viewport keys coalesce for [coalescingWindowMs] and go out in viewport-only requests. Off-viewport
  * (tail) keys use at most one request per engine, of at most ten keys, and only while no viewport key
  * waits; a viewport batch that finds every lane busy takes the lane of the in-flight tail request,
- * whose keys are requeued and whose reply is never cached. */
+ * whose keys are requeued and whose reply is never cached. A final provider failure (auth, quota,
+ * missing model) stops every request through that provider instance until [resetHealth]. */
 internal class TranslationQueue(
     private val scope: CoroutineScope,
     private val nowMs: () -> Long = SYSTEM_NOW_MS,
@@ -104,6 +115,22 @@ internal class TranslationQueue(
     private val tailPages = LinkedHashMap<PageKey, MutableSet<String>>(16, 0.75f, true)
     private var webCooldown = Long.MIN_VALUE
     private val version = MutableStateFlow(0L)
+    // Provider instances that hit a final failure: they get no request until resetHealth().
+    private val blocked = Collections.newSetFromMap(IdentityHashMap<TranslationProvider, Boolean>())
+    private val _health = MutableStateFlow(HEALTHY)
+
+    /** Per-engine provider health, for the panel. A success turns an engine back to [ProviderHealth.Ok]. */
+    val health: StateFlow<Map<TranslationEngineType, ProviderHealth>> = _health.asStateFlow()
+
+    /** Lets providers stopped by a final failure try again, e.g. after the user changed the key or model. */
+    fun resetHealth() {
+        synchronized(lock) {
+            blocked.clear()
+            _health.value = HEALTHY
+            version.value++
+        }
+        ReadingLog.event("event=provider_health_reset")
+    }
 
     internal class Subscription(
         val collect: suspend (suspend (Map<String,String>) -> Unit) -> Unit,
@@ -258,7 +285,8 @@ internal class TranslationQueue(
             val preempted = mutableListOf<Job>()
             val seen = synchronized(lock) {
                 if (pending.demands.isEmpty()) return
-                run {
+                // A provider stopped by a final failure keeps its demand queued until resetHealth().
+                if (group.provider !in blocked) run {
                     val now = nowMs()
                     // Preserve each live viewport's supplied priority order. Overlapping
                     // views contribute a key once; canceled views no longer rank it.
@@ -348,7 +376,8 @@ internal class TranslationQueue(
 
     // Called with the queue lock held. Another group's viewport of this engine has a key ready to send.
     private fun otherViewportWaiting(group: DispatchGroup, now: Long) = pendingGroups.any { (other, work) ->
-        other != group && other.route.engine == group.route.engine && work.demands.any { demand ->
+        other != group && other.route.engine == group.route.engine && other.provider !in blocked &&
+            work.demands.any { demand ->
             demand.isLive && demand.viewport.any { text ->
                 text in demand.texts && Key(other.route, text) !in flights &&
                     due(other.route, text) <= now && cached(other.route, text, wakeCollectors = true) == null
@@ -376,31 +405,43 @@ internal class TranslationQueue(
         val queuedMs = (nowMs() - batch.queuedAt).coerceAtLeast(0L)
         val start = System.nanoTime()
         var reply = emptyMap<String,String>()
+        var errors = emptyList<ProviderError>()
         var completed = false
-        var failedRequest = false
+        var thrown: Throwable? = null
         try {
             if (synchronized(lock) { batch.abandoned || batch.preempted }) currentCoroutineContext().cancel()
             currentCoroutineContext().ensureActive()
-            reply = group.provider.translateBatch(keys,route.source,route.target)
+            val outcome = group.provider.translateWithReport(keys,route.source,route.target)
+            reply = outcome.values
+            errors = outcome.errors
             currentCoroutineContext().ensureActive()
             completed = true
         } catch (e: CancellationException) {
             // A provider-local timeout is unresolved; cancellation of the actual epoch is not.
             completed = currentCoroutineContext().isActive
-            failedRequest = completed
+            if (completed) thrown = e
             throw e
         } catch (e: Exception) {
-            ReadingLog.error("translation",e)
-            failedRequest = true
+            // I/O failures are expected; anything else is a defect worth its own error line.
+            if (e !is IOException) ReadingLog.error("translation",e)
+            thrown = e
             completed = true
         } finally {
             val now = nowMs()
+            val elapsed = (System.nanoTime()-start)/1_000_000
             var missing = 0
-            // T3 handles HTTP 429/Retry-After inside the provider. The returned map does
-            // not expose status: a single omitted entry, including a retry of one bad
-            // key, is not evidence that unrelated requests should stop.
-            val stopWebLane = route.engine == FAST_WEB && (failedRequest ||
-                (keys.size > 1 && keys.all { reply[it].isNullOrBlank() }))
+            val answered = keys.any { !reply[it].isNullOrBlank() }
+            // A thrown request is a network failure; typed errors only count when nothing was answered.
+            val failure = thrown?.let { ProviderError(ProviderErrorKind.NETWORK) }
+                ?: errors.takeIf { !answered && it.isNotEmpty() }?.let { all -> all.firstOrNull { it.kind.isFinal } ?: all.last() }
+            if (thrown != null && failure != null) {
+                logProviderError(route.engine, failure, endpoint = 0, attempt = 1, ms = elapsed, type = thrown.javaClass.simpleName)
+            }
+            val final = failure?.kind?.isFinal == true
+            // Providers handle HTTP 429/Retry-After themselves. A single omitted entry,
+            // including a retry of one bad key, is not evidence that unrelated requests should stop.
+            val stopWebLane = route.engine == FAST_WEB && !final && (failure != null ||
+                (keys.size > 1 && !answered))
             // A preempted request already gave its lane and keys back (they may be in flight again).
             val preempted = synchronized(lock) {
                 if (batch.preempted) return@synchronized true
@@ -418,6 +459,8 @@ internal class TranslationQueue(
                         retries.remove(key)
                     } else {
                         missing++
+                        // A final failure waits for resetHealth(), not for a backoff.
+                        if (final) continue
                         val wait = ((retries[key]?.delay ?: 500L) * 2).coerceAtMost(15_000L)
                         retries[key] = Retry(wait,now + wait)
                         if (stopWebLane) webCooldown = maxOf(webCooldown,now + wait)
@@ -426,18 +469,39 @@ internal class TranslationQueue(
                 while (retries.size > 1200) retries.remove(retries.keys.first())
                 pending.batches.remove(batch)
                 running[route.engine] = running.getValue(route.engine) - 1
+                if (completed) recordHealth(route.engine, group.provider, answered, failure, now)
                 version.value++
                 false
             }
-            val elapsed = (System.nanoTime()-start)/1_000_000
-            if (completed && !preempted) batchTime(route,elapsed)
+            // Only a request that answered something reports its duration.
+            if (completed && !preempted && answered) batchTime(route,elapsed)
             ReadingLog.event("event=provider_batch engine=${route.engine} requested=${keys.size} missing=$missing " +
                 "queuedMs=$queuedMs providerMs=$elapsed tail=${if (batch.tail) 1 else 0} preempted=${if (preempted) 1 else 0}")
         }
     }
 
+    /** Called with the queue lock held after every completed request. */
+    private fun recordHealth(engine: TranslationEngineType, provider: TranslationProvider, answered: Boolean,
+                             failure: ProviderError?, now: Long) {
+        val before = _health.value.getValue(engine)
+        val after = when {
+            failure == null -> if (answered) ProviderHealth.Ok else return
+            failure.kind.isFinal -> ProviderHealth.Failed(failure.kind).also { blocked += provider }
+            else -> ProviderHealth.Degraded(failure.kind, (before as? ProviderHealth.Degraded)?.sinceMs ?: now)
+        }
+        if (after == before) return
+        _health.value = _health.value + (engine to after)
+        val state = when (after) {
+            ProviderHealth.Ok -> "ok kind=none"
+            is ProviderHealth.Degraded -> "degraded kind=${after.kind}"
+            is ProviderHealth.Failed -> "failed kind=${after.kind}"
+        }
+        ReadingLog.event("event=provider_health engine=$engine state=$state")
+    }
+
     private companion object {
         val SYSTEM_NOW_MS: () -> Long = { System.nanoTime() / 1_000_000 }
+        val HEALTHY: Map<TranslationEngineType, ProviderHealth> = TranslationEngineType.entries.associateWith { ProviderHealth.Ok }
         const val DEFAULT_COALESCING_WINDOW_MS = 25L
         const val FAST_WEB_CONCURRENCY = 3
         const val DEEPL_CONCURRENCY = 1

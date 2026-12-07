@@ -1,7 +1,6 @@
 package com.curtaintranslator.desktop.translation
 
 import com.curtaintranslator.desktop.util.SimpleJson
-import com.curtaintranslator.shared.translation.TranslationProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.net.URI
@@ -20,7 +19,7 @@ class FastWebTranslationProvider private constructor(
     private val maxBlocksPerRequest: Int,
     private val maxEncodedCharsPerRequest: Int,
     private val endpointsFor: (String, String) -> List<String>,
-) : TranslationProvider {
+) : ReportingTranslationProvider {
 
     constructor() : this(25, 4800)
 
@@ -37,23 +36,23 @@ class FastWebTranslationProvider private constructor(
         .followRedirects(HttpClient.Redirect.NORMAL)
         .build()
 
-    override suspend fun translateBatch(
+    override suspend fun translateReporting(
         texts: List<String>,
         sourceLang: String,
         targetLang: String,
-    ): Map<String, String> = withContext(Dispatchers.IO) {
-        if (texts.isEmpty()) return@withContext emptyMap()
+    ): ProviderReply = withContext(Dispatchers.IO) {
+        if (texts.isEmpty()) return@withContext ProviderReply(emptyMap())
 
         val plan = texts.distinct().associateWith { splitText(it, maxEncodedCharsPerRequest - 2) }
         val fragments = plan.values.flatten().map { it.first }.filter { it.isNotEmpty() }.distinct()
         val endpoints = endpointsFor(normalizeLangCode(sourceLang), normalizeLangCode(targetLang))
         val chunks = partitionIntoBatches(fragments, maxBlocksPerRequest, maxEncodedCharsPerRequest)
-        val translated = translateProviderChunks(chunks, "web", hasFallback = endpoints.size == 2) { endpoint, pending ->
-            requestTranslations(
-                client, "web", pending, { buildRequest(endpoints[endpoint], pending) }, Companion::parseBatchTranslateResponse,
-            )
+        val translated = translateProviderChunks(
+            chunks, TranslationEngineType.FAST_WEB, hasFallback = endpoints.size == 2,
+        ) { endpoint, pending ->
+            requestTranslations(client, pending, { buildRequest(endpoints[endpoint], pending) }, Companion::parseBatchStrict)
         }
-        assemble(plan, translated)
+        ProviderReply(assemble(plan, translated.values), translated.errors)
     }
 
     private fun buildRequest(endpoint: String, pending: List<String>): HttpRequest {
@@ -160,9 +159,12 @@ class FastWebTranslationProvider private constructor(
          * Parses `translate_a/t` responses for both explicit-source (`["t1","t2"]`) and
          * auto-detect (`[["t1","en"],["t2","en"]]`) shapes cleanly.
          */
-        fun parseBatchTranslateResponse(rawJson: String, originals: List<String>): Map<String, String> {
-            val parsed = try { SimpleJson.parse(rawJson) } catch (_: IllegalArgumentException) { null }
-            return when (parsed) {
+        fun parseBatchTranslateResponse(rawJson: String, originals: List<String>): Map<String, String> =
+            answeredOrEmpty { parseBatchStrict(rawJson, originals) }
+
+        /** Throws when the reply cannot be read or does not answer one slot per input. */
+        internal fun parseBatchStrict(rawJson: String, originals: List<String>): Map<String, String> =
+            when (val parsed = SimpleJson.parse(rawJson)) {
                 is String -> mapPositionalReply(originals, listOf(parsed)) { it as? String }
                 is List<*> -> mapPositionalReply(originals, parsed) { entry ->
                     when (entry) {
@@ -171,9 +173,8 @@ class FastWebTranslationProvider private constructor(
                         else -> null
                     }
                 }
-                else -> emptyMap()
+                else -> throw MalformedReplyException()
             }
-        }
 
         fun parseSingleTranslateResponse(rawJson: String): String {
             val root = SimpleJson.parseArray(rawJson)

@@ -1,10 +1,17 @@
 package com.curtaintranslator.desktop.service
 
 import com.curtaintranslator.desktop.capture.OcrTextBlock
+import com.curtaintranslator.desktop.translation.LogCapture
+import com.curtaintranslator.desktop.translation.ProviderError
+import com.curtaintranslator.desktop.translation.ProviderErrorKind
+import com.curtaintranslator.desktop.translation.ProviderHealth
+import com.curtaintranslator.desktop.translation.ProviderReply
+import com.curtaintranslator.desktop.translation.ReportingTranslationProvider
 import com.curtaintranslator.desktop.translation.TranslationEngineType.*
 import com.curtaintranslator.shared.model.BoundingBox
 import com.curtaintranslator.shared.model.CurtainDirection.*
 import com.curtaintranslator.shared.translation.TranslationProvider
+import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
@@ -14,6 +21,12 @@ import kotlin.test.*
 internal fun provider(reply: suspend (List<String>) -> Map<String, String>) = object : TranslationProvider {
     override suspend fun translateBatch(texts: List<String>, sourceLang: String, targetLang: String) = reply(texts)
 }
+
+internal fun reporting(reply: suspend (List<String>) -> ProviderReply) = object : ReportingTranslationProvider {
+    override suspend fun translateReporting(texts: List<String>, sourceLang: String, targetLang: String) = reply(texts)
+}
+
+internal fun refusal(kind: ProviderErrorKind, status: Int? = null) = ProviderReply(emptyMap(), listOf(ProviderError(kind, status)))
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class TranslationQueueTest {
@@ -191,6 +204,98 @@ class TranslationQueueTest {
             release.complete(Unit); runCurrent()
             assertEquals(limit, peak)
         }
+    }
+
+    @Test fun finalFailuresStopTheProviderUntilResetInsteadOfRetryingForever() = runTest {
+        for ((kind, status) in listOf(ProviderErrorKind.AUTH to 401, ProviderErrorKind.AUTH to 403,
+            ProviderErrorKind.QUOTA to 456, ProviderErrorKind.QUOTA to 402, ProviderErrorKind.MISSING_MODEL to null)) {
+            val queue = TranslationQueue(backgroundScope, nowMs = { testScheduler.currentTime }, coalescingWindowMs = 0)
+            val calls = mutableListOf<List<String>>()
+            var refuse = true
+            val p = reporting { keys ->
+                calls += keys
+                if (refuse) refusal(kind, status) else ProviderReply(keys.associateWith { "translated $it" })
+            }
+            val values = mutableMapOf<String, String>()
+            backgroundScope.launch { queue.resolve(route, p, listOf("hola")) { values += it } }
+            runCurrent()
+            assertEquals(ProviderHealth.Failed(kind), queue.health.value[FAST_WEB], "$kind $status")
+            backgroundScope.launch { queue.resolve(route, p, listOf("adios")) { values += it } }
+            advanceTimeBy(120_000); runCurrent()
+            assertEquals(listOf(listOf("hola")), calls, "$kind $status was retried")
+            assertTrue(values.isEmpty())
+
+            refuse = false
+            queue.resetHealth()
+            runCurrent()
+            assertEquals(setOf("hola", "adios"), calls.drop(1).flatten().toSet())
+            assertEquals(mapOf("hola" to "translated hola", "adios" to "translated adios"), values)
+            assertEquals(ProviderHealth.Ok, queue.health.value[FAST_WEB])
+        }
+    }
+
+    @Test fun aNewProviderInstanceIsNotStoppedByAnotherInstancesFinalFailure() = runTest {
+        val queue = TranslationQueue(backgroundScope, nowMs = { testScheduler.currentTime }, coalescingWindowMs = 0)
+        val deepL = route.copy(engine = DEEPL_API)
+        backgroundScope.launch { queue.resolve(deepL, reporting { refusal(ProviderErrorKind.AUTH, 403) }, listOf("hola")) {} }
+        runCurrent()
+        assertEquals(ProviderHealth.Failed(ProviderErrorKind.AUTH), queue.health.value[DEEPL_API])
+        var value: String? = null
+        queue.resolve(deepL, reporting { keys -> ProviderReply(keys.associateWith { "hello" }) }, listOf("hola")) {
+            value = it["hola"]
+        }
+        assertEquals("hello", value)
+        assertEquals(ProviderHealth.Ok, queue.health.value[DEEPL_API])
+    }
+
+    @Test fun transientFailuresDegradeHealthFromTheFirstFailureUntilASuccess() = runTest {
+        val queue = TranslationQueue(backgroundScope, nowMs = { testScheduler.currentTime }, coalescingWindowMs = 0)
+        val calls = mutableListOf<Long>()
+        val p = reporting { keys ->
+            calls += testScheduler.currentTime
+            when (calls.size) {
+                1 -> refusal(ProviderErrorKind.SERVER, 503)
+                2 -> refusal(ProviderErrorKind.THROTTLED, 429)
+                else -> ProviderReply(keys.associateWith { "ok" })
+            }
+        }
+        backgroundScope.launch { queue.resolve(route.copy(engine = DEEPL_API), p, listOf("hola")) {} }
+        runCurrent()
+        assertEquals(ProviderHealth.Degraded(ProviderErrorKind.SERVER, 0), queue.health.value[DEEPL_API])
+        advanceTimeBy(1_000); runCurrent()
+        assertEquals(ProviderHealth.Degraded(ProviderErrorKind.THROTTLED, 0), queue.health.value[DEEPL_API])
+        advanceTimeBy(2_000); runCurrent()
+        assertEquals(listOf(0L, 1_000L, 3_000L), calls)
+        assertEquals(ProviderHealth.Ok, queue.health.value[DEEPL_API])
+        assertEquals(ProviderHealth.Ok, queue.health.value[FAST_WEB])
+    }
+
+    @Test fun batchTimeIsReportedOnlyForRequestsThatAnswered() = runTest {
+        val times = mutableListOf<TranslationRoute>()
+        val queue = TranslationQueue(backgroundScope, nowMs = { testScheduler.currentTime },
+            batchTime = { r, _ -> times += r }, coalescingWindowMs = 0)
+        val p = reporting { keys ->
+            when (keys.single()) {
+                "thrown" -> throw IOException()
+                "typed" -> refusal(ProviderErrorKind.SERVER, 500)
+                "silent" -> ProviderReply(emptyMap())
+                else -> ProviderReply(keys.associateWith { "ok" })
+            }
+        }
+        val deepL = route.copy(engine = DEEPL_API)
+        LogCapture().use { log ->
+            for (key in listOf("thrown", "typed", "silent")) {
+                backgroundScope.launch { queue.resolve(deepL, p, listOf(key)) {} }
+                runCurrent()
+            }
+            assertTrue(times.isEmpty())
+            val thrown = log.named("provider_error").single()
+            assertTrue(thrown.startsWith("event=provider_error engine=DEEPL_API kind=NETWORK status=none " +
+                "endpoint=primary attempt=1 ms="), thrown)
+            assertTrue(thrown.endsWith(" type=IOException"), thrown)
+        }
+        queue.resolve(deepL, p, listOf("answered")) {}
+        assertEquals(listOf(deepL), times)
     }
 }
 

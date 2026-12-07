@@ -40,7 +40,75 @@ class ProviderHttpIntegrityTest {
         loopback({ it.reply(200, engine.body(entries)) }) { server ->
             val provider = engine.provider(server)
             assertEquals(emptyMap(), provider.translateBatch(originals, "en", "es"), entries.toString())
+            val reply = provider.reporting().translateReporting(originals, "en", "es")
+            assertEquals(emptyMap(), reply.values)
+            assertTrue(reply.errors.isNotEmpty() && reply.errors.all { it == ProviderError(ProviderErrorKind.PARSE, 200) },
+                "${engine.name} ${reply.errors}")
         }
+    }
+
+    @Test fun httpStatusesBecomeTypedErrorsAndEachFailedAttemptIsLogged() = runBlocking {
+        val cases = listOf(401 to ProviderErrorKind.AUTH, 403 to ProviderErrorKind.AUTH, 402 to ProviderErrorKind.QUOTA,
+            456 to ProviderErrorKind.QUOTA, 429 to ProviderErrorKind.THROTTLED, 503 to ProviderErrorKind.SERVER)
+        for ((status, kind) in cases) {
+            LogCapture().use { log ->
+                loopback({ it.reply(status, "") }) { server ->
+                    val reply = Engine.DEEPL.provider(server).reporting().translateReporting(listOf("Filter"), "en", "es")
+                    assertEquals(emptyMap(), reply.values)
+                    assertEquals(ProviderError(kind, status), reply.errors.first(), "HTTP $status")
+                    val first = log.named("provider_error").first()
+                    assertTrue(first.matches(Regex("event=provider_error engine=DEEPL_API kind=$kind status=$status " +
+                        "endpoint=primary attempt=1 ms=\\d+")), first)
+                }
+            }
+        }
+        LogCapture().use { log ->
+            loopback({ it.reply(403, "") }) { server ->
+                val reply = Engine.WEB.provider(server).reporting().translateReporting(listOf("Filter"), "en", "es")
+                assertEquals(List(2) { ProviderError(ProviderErrorKind.AUTH, 403) }, reply.errors)
+                val lines = log.named("provider_error")
+                assertTrue(lines[0].contains("engine=FAST_WEB kind=AUTH status=403 endpoint=primary attempt=1 "), lines[0])
+                assertTrue(lines[1].contains("engine=FAST_WEB kind=AUTH status=403 endpoint=backup attempt=2 "), lines[1])
+            }
+        }
+    }
+
+    @Test fun unreachableServerIsANetworkErrorWithoutStatus() = runBlocking {
+        val closed = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val port = closed.address.port
+        closed.stop(0)
+        LogCapture().use { log ->
+            val reply = DeepLTranslationProvider.withEndpoint({ "fake-key" }, "http://127.0.0.1:$port/deepl")
+                .translateReporting(listOf("Filter"), "en", "es")
+            assertEquals(listOf(ProviderError(ProviderErrorKind.NETWORK)), reply.errors)
+            val line = log.named("provider_error").single()
+            assertTrue(line.matches(Regex("event=provider_error engine=DEEPL_API kind=NETWORK status=none " +
+                "endpoint=primary attempt=1 ms=\\d+ type=\\w+")), line)
+        }
+    }
+
+    @Test fun ollamaReportsAMissingModelWithoutAndWithARequest() = runBlocking {
+        val calls = AtomicInteger()
+        LogCapture().use { log ->
+            loopback({ calls.incrementAndGet(); it.reply(404, """{"error":"model not found"}""") }) { server ->
+                val unselected = OllamaTranslationProvider(server, { " " }).translateReporting(listOf("Filter"), "en", "es")
+                assertEquals(listOf(ProviderError(ProviderErrorKind.MISSING_MODEL)), unselected.errors)
+                assertEquals(0, calls.get())
+                val uninstalled = OllamaTranslationProvider(server, { "absent" }).translateReporting(listOf("Filter"), "en", "es")
+                assertEquals(listOf(ProviderError(ProviderErrorKind.MISSING_MODEL, 404)), uninstalled.errors)
+                assertEquals(1, calls.get())
+            }
+            val lines = log.named("provider_error")
+            assertTrue(lines[0].startsWith("event=provider_error engine=OLLAMA_LOCAL kind=MISSING_MODEL status=none " +
+                "endpoint=primary attempt=0 "), lines[0])
+            assertTrue(lines[1].startsWith("event=provider_error engine=OLLAMA_LOCAL kind=MISSING_MODEL status=404 " +
+                "endpoint=primary attempt=1 "), lines[1])
+        }
+    }
+
+    @Test fun deepLWithoutAKeyReportsAuthWithoutARequest() = runBlocking {
+        val reply = DeepLTranslationProvider { "  " }.translateReporting(listOf("Filter"), "en", "es")
+        assertEquals(listOf(ProviderError(ProviderErrorKind.AUTH)), reply.errors)
     }
 
     @Test fun missingEntriesAreNeverCachedAndAnUnchangedNameCanBeCached() = runBlocking {
@@ -235,6 +303,8 @@ class ProviderHttpIntegrityTest {
 
         fun content(value: String) = """{"message":{"content":${SimpleJson.quote(value)}}}"""
     }
+
+    private fun TranslationProvider.reporting() = this as ReportingTranslationProvider
 
     private suspend fun loopback(handle: (HttpExchange) -> Unit, block: suspend (String) -> Unit) {
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)

@@ -2,7 +2,6 @@ package com.curtaintranslator.desktop.translation
 
 import com.curtaintranslator.desktop.util.SimpleJson
 import com.curtaintranslator.shared.model.SupportedLanguages
-import com.curtaintranslator.shared.translation.TranslationProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.net.URI
@@ -21,24 +20,28 @@ class OllamaTranslationProvider(
     private val baseUrl: String = "http://127.0.0.1:11434",
     private val modelNameProvider: () -> String,
     private val maxBlocksPerBatch: Int = 14,
-) : TranslationProvider {
+) : ReportingTranslationProvider {
 
     private val client: HttpClient = HttpClient.newBuilder()
         .connectTimeout(Duration.ofSeconds(4))
         .build()
 
-    override suspend fun translateBatch(
+    override suspend fun translateReporting(
         texts: List<String>,
         sourceLang: String,
         targetLang: String,
-    ): Map<String, String> = withContext(Dispatchers.IO) {
-        if (texts.isEmpty()) return@withContext emptyMap()
+    ): ProviderReply = withContext(Dispatchers.IO) {
+        if (texts.isEmpty()) return@withContext ProviderReply(emptyMap())
         val model = modelNameProvider().trim()
-        if (model.isEmpty()) return@withContext emptyMap()
+        if (model.isEmpty()) {
+            val error = ProviderError(ProviderErrorKind.MISSING_MODEL)
+            logProviderError(TranslationEngineType.OLLAMA_LOCAL, error, endpoint = 0, attempt = 0, ms = 0)
+            return@withContext ProviderReply(emptyMap(), listOf(error))
+        }
 
-        translateProviderChunks(texts.distinct().chunked(maxBlocksPerBatch), "ollama") { _, chunk ->
+        translateProviderChunks(texts.distinct().chunked(maxBlocksPerBatch), TranslationEngineType.OLLAMA_LOCAL) { _, chunk ->
             requestTranslations(
-                client, "ollama", chunk, { buildRequest(model, chunk, sourceLang, targetLang) }, Companion::parseResponse,
+                client, chunk, { buildRequest(model, chunk, sourceLang, targetLang) }, Companion::parseResponse, ::kindOf,
             )
         }
     }
@@ -104,13 +107,20 @@ class OllamaTranslationProvider(
             }
         }.getOrElse { emptyList() }
 
+        /** Ollama answers 404 when the requested model is not installed. */
+        private fun kindOf(status: Int) = if (status == 404) ProviderErrorKind.MISSING_MODEL else kindForStatus(status)
+
         private fun parseResponse(rawJson: String, originals: List<String>): Map<String, String> {
-            val message = SimpleJson.parseObject(rawJson)["message"] as? Map<*, *> ?: return emptyMap()
-            val content = message["content"] as? String ?: return emptyMap()
-            return parseBatchReply(content, originals)
+            val message = SimpleJson.parseObject(rawJson)["message"] as? Map<*, *> ?: throw MalformedReplyException()
+            val content = message["content"] as? String ?: throw MalformedReplyException()
+            return parseBatchStrict(content, originals)
         }
 
-        fun parseBatchReply(rawContent: String, originals: List<String>): Map<String, String> {
+        fun parseBatchReply(rawContent: String, originals: List<String>): Map<String, String> =
+            answeredOrEmpty { parseBatchStrict(rawContent, originals) }
+
+        /** Throws when the content holds no readable JSON or a positional list of the wrong size. */
+        internal fun parseBatchStrict(rawContent: String, originals: List<String>): Map<String, String> {
             val cleaned = rawContent
                 .replace(THINK_BLOCK_REGEX, "")
                 .trim()
@@ -118,14 +128,10 @@ class OllamaTranslationProvider(
                 .trim()
 
             val start = cleaned.indexOfAny(charArrayOf('[', '{'))
-            if (start < 0) return emptyMap()
+            if (start < 0) throw MalformedReplyException()
             val end = cleaned.lastIndexOf(if (cleaned[start] == '[') ']' else '}')
-            if (end <= start) return emptyMap()
-            val parsed = try {
-                SimpleJson.parse(cleaned.substring(start, end + 1))
-            } catch (_: IllegalArgumentException) {
-                return emptyMap()
-            }
+            if (end <= start) throw MalformedReplyException()
+            val parsed = SimpleJson.parse(cleaned.substring(start, end + 1))
             return when (parsed) {
                 is List<*> -> if (parsed.any { it is Map<*, *> }) {
                     mapIdentifiedEntries(originals, parsed.mapNotNull { entry ->
@@ -138,7 +144,7 @@ class OllamaTranslationProvider(
                     mapPositionalReply(originals, parsed) { it as? String }
                 }
                 is Map<*, *> -> mapLegacyObject(originals, parsed)
-                else -> emptyMap()
+                else -> throw MalformedReplyException()
             }
         }
 

@@ -1,7 +1,6 @@
 package com.curtaintranslator.desktop.translation
 
 import com.curtaintranslator.desktop.util.SimpleJson
-import com.curtaintranslator.shared.translation.TranslationProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.net.URI
@@ -16,7 +15,7 @@ import java.time.Duration
 class DeepLTranslationProvider private constructor(
     private val apiKeyProvider: () -> String,
     private val endpointProvider: (String) -> String,
-) : TranslationProvider {
+) : ReportingTranslationProvider {
 
     constructor(apiKeyProvider: () -> String) : this(apiKeyProvider, Companion::endpointForKey)
 
@@ -24,18 +23,22 @@ class DeepLTranslationProvider private constructor(
         .connectTimeout(Duration.ofSeconds(6))
         .build()
 
-    override suspend fun translateBatch(
+    override suspend fun translateReporting(
         texts: List<String>,
         sourceLang: String,
         targetLang: String,
-    ): Map<String, String> = withContext(Dispatchers.IO) {
+    ): ProviderReply = withContext(Dispatchers.IO) {
+        if (texts.isEmpty()) return@withContext ProviderReply(emptyMap())
         val key = apiKeyProvider().trim()
-        if (texts.isEmpty() || key.isEmpty()) return@withContext emptyMap()
+        if (key.isEmpty()) {
+            // No key is a setup state, not a refusal: report it without sending anything.
+            val error = ProviderError(ProviderErrorKind.AUTH)
+            logProviderError(TranslationEngineType.DEEPL_API, error, endpoint = 0, attempt = 0, ms = 0)
+            return@withContext ProviderReply(emptyMap(), listOf(error))
+        }
 
-        translateProviderChunks(texts.distinct().chunked(40), "deepl") { _, chunk ->
-            requestTranslations(
-                client, "deepl", chunk, { buildRequest(key, chunk, sourceLang, targetLang) }, Companion::parseResponse,
-            )
+        translateProviderChunks(texts.distinct().chunked(40), TranslationEngineType.DEEPL_API) { _, chunk ->
+            requestTranslations(client, chunk, { buildRequest(key, chunk, sourceLang, targetLang) }, Companion::parseStrict)
         }
     }
 
@@ -74,9 +77,13 @@ class DeepLTranslationProvider private constructor(
                 "https://api.deepl.com/v2/translate"
             }
 
-        fun parseResponse(rawJson: String, originals: List<String>): Map<String, String> {
+        fun parseResponse(rawJson: String, originals: List<String>): Map<String, String> =
+            answeredOrEmpty { parseStrict(rawJson, originals) }
+
+        /** Throws when the reply cannot be read or does not answer one slot per input. */
+        internal fun parseStrict(rawJson: String, originals: List<String>): Map<String, String> {
             val root = SimpleJson.parseObject(rawJson)
-            val translations = root["translations"] as? List<*> ?: return emptyMap()
+            val translations = root["translations"] as? List<*> ?: throw MalformedReplyException()
             return mapPositionalReply(originals, translations) { (it as? Map<*, *>)?.get("text") as? String }
         }
 
