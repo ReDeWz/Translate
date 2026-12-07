@@ -11,6 +11,14 @@ import java.time.ZoneId
 internal object Telemetry {
     private val tap = ListenerTap()
 
+    /** App shutdown hooks the log waits for before it closes, so their last lines are written. */
+    private val appHooks = java.util.concurrent.CopyOnWriteArrayList<Thread>()
+
+    /** Registers the app's own shutdown [hook]: the log's hook waits for it (bounded) before closing. */
+    fun closeAfter(hook: Thread) {
+        appHooks += hook
+    }
+
     private object Default {
         val engine: LogEngine = create()
 
@@ -30,7 +38,11 @@ internal object Telemetry {
             val engine = LogEngine(settings, SessionInfo.newSessionId(), sink, SessionInfo.startFields(pid, settings.level), zone = zone)
             runCatching {
                 Runtime.getRuntime().addShutdownHook(
-                    Thread({ engine.close(TelemetryTuning.SHUTDOWN_WAIT_MS) }, TelemetryTuning.SHUTDOWN_THREAD),
+                    Thread({
+                        closeAfterAppHooks(appHooks, TelemetryTuning.SHUTDOWN_WAIT_MS) {
+                            engine.close(TelemetryTuning.SHUTDOWN_WAIT_MS)
+                        }
+                    }, TelemetryTuning.SHUTDOWN_THREAD),
                 )
             }
             return engine
@@ -93,4 +105,24 @@ internal object Telemetry {
         val described = error?.let { " " + ErrorFields.describe(it) }.orEmpty()
         log(level, "event=$event stage=${token(stage)} reason=${ErrorFields.reasonCode(reason)}$described")
     }
+}
+
+/**
+ * JVM shutdown hooks run concurrently: the log's hook first waits for the app's [hooks] (all together at most
+ * [waitMs]) so lines they log while closing are still written, then runs [close].
+ */
+internal fun closeAfterAppHooks(hooks: List<Thread>, waitMs: Long, close: () -> Unit) {
+    val deadline = System.nanoTime() + waitMs * 1_000_000
+    for (hook in hooks) {
+        if (hook === Thread.currentThread()) continue
+        val left = (deadline - System.nanoTime()) / 1_000_000
+        if (left <= 0) break
+        try {
+            hook.join(left)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            break
+        }
+    }
+    close()
 }

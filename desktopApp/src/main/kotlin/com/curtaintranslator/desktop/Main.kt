@@ -2,6 +2,7 @@ package com.curtaintranslator.desktop
 
 import com.curtaintranslator.desktop.service.DesktopCurtainController
 import com.curtaintranslator.desktop.telemetry.CrashReporter
+import com.curtaintranslator.desktop.telemetry.StallWatchdog
 import com.curtaintranslator.desktop.telemetry.Telemetry
 import com.curtaintranslator.desktop.ui.ControlTuning
 import com.curtaintranslator.desktop.ui.DesktopControlWindow
@@ -11,6 +12,8 @@ import javax.swing.UIManager
 
 fun main() {
     CrashReporter.install()
+    // EDT stalls over 100 ms, a stuck OCR request or coordinator step, and a dead log writer (S1).
+    StallWatchdog.start()
     System.setProperty("awt.useSystemAAFontSettings", "on")
     System.setProperty("swing.aatext", "true")
 
@@ -20,7 +23,16 @@ fun main() {
         }
         val controller = DesktopCurtainController()
         val window = DesktopControlWindow(controller)
-        Runtime.getRuntime().addShutdownHook(shutdownHook(controller::close))
+        val hook = shutdownHook({
+            try {
+                controller.close()
+            } finally {
+                StallWatchdog.close()
+            }
+        })
+        Runtime.getRuntime().addShutdownHook(hook)
+        // The log's own shutdown hook waits for this one, so the lines logged while closing are written.
+        Telemetry.closeAfter(hook)
         window.isVisible = true
         // Launched after the window is shown and run off the EDT: the panel appears without waiting for them.
         controller.startWarmUps()

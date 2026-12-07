@@ -1,5 +1,7 @@
 package com.curtaintranslator.desktop.service
 
+import com.curtaintranslator.desktop.telemetry.TelemetryTuning
+import com.curtaintranslator.desktop.telemetry.StallWatchdog
 import com.curtaintranslator.desktop.capture.*
 import com.curtaintranslator.desktop.overlay.ReadingPatch
 import com.curtaintranslator.desktop.overlay.PageTypography
@@ -212,12 +214,15 @@ internal class ScanCoordinator(
         if (id == null) action() else withContext(ScanTrace(id)) { action() }
     }
 
+    /** One actor step. It holds the watchdog's coordinator token while it runs, so a stuck step logs a stall. */
     private suspend fun step(stage: String, action: suspend () -> Unit) {
-        try { action() }
-        catch (e: CancellationException) { throw e }
-        catch (e: Exception) {
-            ReadingLog.error(stage,e)
-            missedDisplay = true
+        StallWatchdog.busy(TelemetryTuning.COMPONENT_COORDINATOR).use {
+            try { action() }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                ReadingLog.error(stage,e)
+                missedDisplay = true
+            }
         }
     }
 
