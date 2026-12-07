@@ -1,5 +1,6 @@
 package com.curtaintranslator.desktop.capture
 
+import com.curtaintranslator.desktop.telemetry.StallWatchdog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
@@ -352,6 +353,32 @@ class OcrHelperObservabilityTest {
             engine.close()
         }
         assertEquals(OcrHelperHealth.Idle, engine.health.value)
+    }
+
+    @Test
+    fun aRequestHoldsAnOcrBusyTokenForTheStallWatchdogUntilItReturns() = runBlocking {
+        val inside = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val fake = FakeOcrProcess { input, output ->
+            assertTrue(input.command().endsWith("test.bmp"))
+            inside.countDown()
+            release.await(5, TimeUnit.SECONDS)
+            output.reply(EMPTY_OCR_RESPONSE)
+        }
+        StallWatchdog.start()
+        try {
+            WindowsOcrEngine(null, 3000) { fake }.use { engine ->
+                val read = async(Dispatchers.IO) { engine.recognizeFile(File("test.bmp")) }
+                assertTrue(inside.await(2, TimeUnit.SECONDS))
+                assertEquals(listOf("ocr"), StallWatchdog.openComponents().map { it.component })
+                release.countDown()
+                assertEquals(7L, read.await().ocrLatencyMs)
+                assertTrue(StallWatchdog.openComponents().isEmpty())
+            }
+        } finally {
+            release.countDown()
+            StallWatchdog.close()
+        }
     }
 }
 

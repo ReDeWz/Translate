@@ -34,4 +34,44 @@ internal object TelemetryTuning {
 
     /** In-process listeners (tests) attach to this java.util.logging logger; it never writes anywhere itself. */
     const val LISTENER_LOGGER = "curtain.reading"
+
+    // ---- stall watchdog ----
+
+    const val WATCHDOG_THREAD = "curtain-stall-watchdog"
+
+    /** Period of the watchdog: one EDT probe and one look at the busy components per tick. */
+    const val WATCHDOG_INTERVAL_MS = 100L
+
+    /** An EDT that has not run a probe this long after it was posted is stalled. */
+    const val EDT_STALL_MS = 100L
+
+    /**
+     * A watchdog tick that comes this late after the previous one means the whole process was paused (sleep,
+     * debugger); a probe waiting through that pause is timed again from that tick instead of reported.
+     */
+    const val WATCHDOG_PAUSE_MS = 1_000L
+
+    /** Component names for [StallWatchdog.busy]. */
+    const val COMPONENT_OCR = "ocr"
+    const val COMPONENT_COORDINATOR = "coordinator"
+
+    /** How long a [StallWatchdog.busy] token may stay open before it is logged as a stall, per component. */
+    const val STALL_OCR_MS = 3_000L
+    const val STALL_COORDINATOR_MS = 3_000L
+    const val STALL_DEFAULT_MS = 3_000L
+
+    fun stallLimitMs(component: String): Long = when (component) {
+        COMPONENT_OCR -> STALL_OCR_MS
+        COMPONENT_COORDINATOR -> STALL_COORDINATOR_MS
+        else -> STALL_DEFAULT_MS
+    }
+
+    // ---- debug panel (Alt+Shift+D) ----
+
+    const val DEBUG_PANEL_REFRESH_MS = 250
+    const val DEBUG_PANEL_ERRORS = 12
+    const val DEBUG_PANEL_THREAD = "curtain-debug-panel"
+
+    /** The panel's reader thread ends after this long without a refresh (the panel is hidden). */
+    const val DEBUG_PANEL_IDLE_MS = 2_000L
 }

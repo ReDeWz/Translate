@@ -71,6 +71,12 @@ Datos nuevos en el registro:
 | `scroll_hook` | `available=false` si no se pudo instalar el gancho; `alive=false silentMs=<n>` si deja de recibir eventos |
 | `log_writer_error` | `type`: fallo inesperado del hilo que escribe el registro; se pierde como mucho la tanda que tenía entre manos y el hilo sigue |
 | `log_writer_died` | `type`: error grave que terminó el hilo del registro; se escribe una sola vez en la salida de errores |
+| `log_writer_dead` | el vigilante vio muerto el hilo del registro; se escribe una sola vez en la salida de errores |
+| `stall_watchdog` | `state`: `started` o `stopped` |
+| `edt_stall` | `ms` (bloqueo de la interfaz hasta detectarlo, desde 100 ms) y `at` (hasta 5 funciones propias del hilo de la interfaz en ese momento, nunca mensajes) |
+| `edt_stall_end` | `ms`: duración total de ese bloqueo de la interfaz |
+| `stall` | `component` (`ocr` o `coordinator`) y `ms`: un trabajo lleva abierto más de su límite (3 s) |
+| `stall_end` | `component` y `ms`: duración total de ese trabajo |
 
 ## Cambios del 03-12-2026 (realtime v3, fase 0 y 1)
 

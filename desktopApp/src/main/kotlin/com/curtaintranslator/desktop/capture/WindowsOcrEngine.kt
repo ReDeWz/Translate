@@ -1,5 +1,7 @@
 package com.curtaintranslator.desktop.capture
 
+import com.curtaintranslator.desktop.telemetry.StallWatchdog
+import com.curtaintranslator.desktop.telemetry.TelemetryTuning
 import com.curtaintranslator.desktop.util.ReadingLog
 import com.curtaintranslator.desktop.util.SimpleJson
 import com.curtaintranslator.shared.model.BoundingBox
@@ -191,13 +193,20 @@ class WindowsOcrEngine internal constructor(
         SocketTimeoutException("Windows OCR request exceeded $budgetMs ms")
 
     /**
+     * The whole request, including its wait for the lock and a cold start, is `ocr` busy for [StallWatchdog]:
+     * one open longer than [TelemetryTuning.STALL_OCR_MS] is logged as `event=stall component=ocr`.
+     */
+    private fun <T> request(source: String?, operation: Worker.() -> T): T =
+        StallWatchdog.busy(TelemetryTuning.COMPONENT_OCR).use { requestWithBudgets(source, operation) }
+
+    /**
      * Two budgets. Startup (launch, CLR, greeting, engine and language) is bounded by [startupTimeoutMs]
      * from the helper's launch and is shared by every request that waits for it: a frame deadline never
      * retires a helper that is still starting, which would only make the next request pay the same cold
      * start again. Each request's own I/O is bounded by [requestTimeoutMs] from the moment the helper is
      * ready for it; an I/O retry does not extend that deadline.
      */
-    private fun <T> request(source: String?, operation: Worker.() -> T): T {
+    private fun <T> requestWithBudgets(source: String?, operation: Worker.() -> T): T {
         check(!closed) { "WindowsOcrEngine is closed" }
         // A request queued behind a starting helper waits for that startup, then for its own deadline.
         val waitStart = System.nanoTime()
