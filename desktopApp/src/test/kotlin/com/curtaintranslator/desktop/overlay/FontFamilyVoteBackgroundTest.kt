@@ -19,6 +19,7 @@ import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -153,6 +154,20 @@ class FontFamilyVoteBackgroundTest {
 
         tasks.single().run()
         assertEquals(georgia, typography.family.value)
+    }
+
+    @Test fun aVoteThatDiesWithAnErrorStillSettlesForItsWaiters() {
+        // Latin Extended letters no other test draws, so matching them renders cold masks.
+        val (image, blocks) = page("ŧŋħĸŧŋ" to "Georgia")
+        val typography = voter.forPage(image, blocks, 1f, 1f)
+        GlyphMaskCache.renderProbe = { _, _ -> throw AssertionError("probe") }
+        try {
+            assertFailsWith<AssertionError> { tasks.single().run() }
+        } finally {
+            GlyphMaskCache.renderProbe = null
+        }
+        assertTrue(typography.family.isInitialized(), "a waiter would block forever")
+        assertEquals(GlyphMaskCache.defaultFamily, typography.family.value)
     }
 
     @Test fun aPageWithoutSamplesKeepsTheDefaultFamilyWithoutAVote() {

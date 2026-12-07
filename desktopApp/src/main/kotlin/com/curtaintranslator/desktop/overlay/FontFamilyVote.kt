@@ -101,6 +101,8 @@ internal class FamilyVote private constructor(
                 "voteMs=${(end - begin) / 1_000_000} blockedMs=$blockedMs retained=$retained switched=${family != prior}")
             result.complete(family)
         } finally {
+            // An Error escaped: it still reaches the thread's crash handler, but waiters get a family.
+            if (!result.isDone) result.complete(prior)
             TraceContext.swap(outer)
         }
     }
