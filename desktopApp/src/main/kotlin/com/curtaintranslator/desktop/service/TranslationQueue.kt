@@ -148,6 +148,22 @@ internal class TranslationQueue(
         ReadingLog.event("event=provider_health_reset")
     }
 
+    /** One engine's load: requests in flight (released ones too), lanes they hold and lanes it has. */
+    data class EngineLoad(val engine: TranslationEngineType, val requests: Int, val busyLanes: Int, val lanes: Int)
+
+    /** [pendingKeys] wait for a request; [inFlightKeys] are in a request that has not returned yet. */
+    data class Stats(val pendingKeys: Int, val inFlightKeys: Int, val engines: List<EngineLoad>)
+
+    /** Read-only snapshot for the debug panel, taken under the queue lock without changing anything. Any thread. */
+    fun stats(): Stats = synchronized(lock) {
+        var pendingKeys = 0
+        for (work in pendingGroups.values) pendingKeys += work.queuedAt.size
+        val engines = TranslationEngineType.entries.map { engine ->
+            EngineLoad(engine, inFlight.getOrDefault(engine, 0), running.getOrDefault(engine, 0), concurrency(engine))
+        }
+        Stats(pendingKeys, flights.size, engines)
+    }
+
     internal class Subscription(
         val collect: suspend (suspend (Map<String,String>) -> Unit) -> Unit,
         val close: () -> Unit,
