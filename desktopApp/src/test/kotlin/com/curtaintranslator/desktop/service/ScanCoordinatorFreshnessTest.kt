@@ -59,6 +59,29 @@ class ScanCoordinatorFreshnessTest {
         assertEquals(mapOf("Body" to 170),r.draws.last().positions())
     }
 
+    @Test fun paintStaysFreshWhileTheActorIsStillFollowingAScroll() = runTest {
+        var during: (() -> Unit)? = null
+        val draws = mutableListOf<DisplayUpdate>()
+        lateinit var coordinator: ScanCoordinator
+        coordinator = ScanCoordinator(backgroundScope,TranslationRoute("es","en",
+            com.curtaintranslator.desktop.translation.TranslationEngineType.FAST_WEB),TranslationQueue(backgroundScope),
+            provider { error("local translations only") },
+            recognize = { Recognition(listOf(Candidate(s.block(200,"body"),"Body")),1,1) },
+            prepare = { _,c,text -> listOf(s.patch(c.block.bounds.top.toInt(),text)) },
+            // The actor asks for the view while it arranges the followed lines, before it publishes them.
+            view = { during?.invoke(); during = null; ReadingView(490f,500f,CurtainDirection.ABOVE_TRANSLATED,80f) },
+            show = { draws += it }, automatic = { false }, nowNs = { testScheduler.currentTime * 1_000_000 })
+        coordinator.offer(Probe(s.probe().frame,0)); runCurrent()
+        val shown = draws.last()
+        var midway: Boolean? = null
+        during = { midway = coordinator.matchesLatest(shown.scene.anchor) }
+        advanceTimeBy(45)
+        coordinator.offer(Probe(s.probe(scroll = 30).frame,currentTime * 1_000_000)); runCurrent()
+        assertEquals(true,midway,"a paint while the actor is still following the scroll must keep the overlay")
+        assertFalse(coordinator.matchesLatest(shown.scene.anchor))
+        assertEquals(mapOf("Body" to 170),draws.last().positions())
+    }
+
     @Test fun identicalProcessedProbeKeepsThePaintFreshWithoutANewDisplay() = runTest {
         val r = Reader(this)
         val frame = s.probe().frame

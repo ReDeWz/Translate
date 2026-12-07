@@ -89,8 +89,10 @@ internal class ScanCoordinator(
     private val results = Channel<Result>(Channel.UNLIMITED)
     private val strips = StripWatcher(scope,nowNs)
     // Display-only state. OCR, coverage, candidate shifts and layout always use scene.anchor.
-    // The newest exposure the actor has processed. Written only by the actor (track); read by
-    // matchesLatest on the EDT and the capture thread, hence volatile.
+    // The newest exposure the actor has processed: set once track has decided what to show for it, just
+    // before publishing, so a paint during its motion analysis still judges the displayed scene against
+    // the previous one. Written only by the actor (track); read by matchesLatest on the EDT and the
+    // capture thread, hence volatile.
     @Volatile private var lastFull: Probe? = null
     private val stripConflicts = StripConflicts()
     private var consumedEvidence = 0L
@@ -328,7 +330,6 @@ internal class ScanCoordinator(
         val motion = old?.let { FrameMotion(it.anchor,frame,registration?.shifts().orEmpty(),verdicts) }
         // Record the verdict before publishing the exposure, so matchesLatest never compares this pair again.
         val unchanged = motion?.identical == true
-        lastFull = frame
         stripConflicts.verifiedFull(frame.timeNs)
         val pending = sample
         val wasProjected = unverified.isNotEmpty()
@@ -345,6 +346,7 @@ internal class ScanCoordinator(
             recheckDisputes(pending,frame)
         }
         if (motion != null && unchanged) {
+            lastFull = frame
             quietNs = frame.timeNs
             if (settled(motion.from)) settledChanges.trySend(motion.from.timeNs)
             if (missedDisplay || wasProjected || registration?.changed == true) publish()
@@ -392,6 +394,7 @@ internal class ScanCoordinator(
         if (!haveCoverage && (old == null || automatic()))
             schedule(exposure,scanId,motion,paced = old != null && motion?.verifiedScroll != true,settled = settledBefore)
         arrange(force = lost.any { it in carriedTokens } || retryOccluded)
+        lastFull = frame
         publish()
     }
 
