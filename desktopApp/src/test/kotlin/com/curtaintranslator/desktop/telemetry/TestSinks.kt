@@ -2,6 +2,7 @@ package com.curtaintranslator.desktop.telemetry
 
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -42,5 +43,11 @@ internal class StallingSink(private val trigger: String) : LogSink {
 internal fun testSettings(dir: File = File("unused"), level: LogLevel = LogLevel.INFO, capacity: Int = 1024) =
     LogSettings(dir = dir, level = level, queueCapacity = capacity, batchMax = 4)
 
-/** Scratch directories live in java.io.tmpdir, outside the worktree; they are left for the caller to remove. */
-internal fun scratchDir(prefix: String): File = Files.createTempDirectory("curtain-telemetry-$prefix-").toFile()
+/** Every scratch directory made in this test JVM; a shutdown hook removes them, open log files are closed by then. */
+private val scratchDirs = ConcurrentLinkedQueue<File>().also { dirs ->
+    Runtime.getRuntime().addShutdownHook(Thread { dirs.forEach { it.deleteRecursively() } })
+}
+
+/** Scratch directories live in java.io.tmpdir, outside the worktree, and are removed when the test JVM exits. */
+internal fun scratchDir(prefix: String): File =
+    Files.createTempDirectory("curtain-telemetry-$prefix-").toFile().also(scratchDirs::add)
