@@ -8,36 +8,67 @@ import java.awt.font.FontRenderContext
 import java.awt.geom.Rectangle2D
 import java.awt.image.BufferedImage
 import java.awt.image.DataBufferByte
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.*
 
-/** Font includes family, style and em size. Layout positions are word-specific; glyph ink is not. */
+/**
+ * Font includes family, style and em size. Layout positions are word-specific; glyph ink is not.
+ *
+ * Threading: the page font vote, patch preparation and the warm-up call this object from different
+ * threads at once. `masks` is access-ordered, so even a lookup reorders it: every access holds `lock`,
+ * and only for the map operation. Glyphs are rendered outside the lock, each thread on its own drawing
+ * surface (`scratch`), so a cached lookup never waits for a cold render. Two threads may render the same
+ * glyph at once; the first insert wins and the duplicate is dropped. `candidates` and `frc` are immutable.
+ */
 internal object GlyphMaskCache {
     private data class Key(val font: Font, val code: Int)
-    private data class Mask(val box: Rectangle, val bytes: ByteArray)
+    internal class Mask(val box: Rectangle, val bytes: ByteArray)
+    private val lock = Any()
     private val masks = object : LinkedHashMap<Key, Mask>(256, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, Mask>?) = size > 4096
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, Mask>?) =
+            size > TypographyTuning.MASK_CACHE_CAPACITY
     }
-    // Cold misses copy only coverage bytes. All candidates share one grayscale drawing surface.
-    private var scratch = BufferedImage(48, 48, BufferedImage.TYPE_BYTE_GRAY)
-    @Volatile var rasterAllocations = 0L
-        private set
+    // Cold misses copy only coverage bytes. A thread's candidates share one grayscale drawing surface.
+    private val scratch = ThreadLocal.withInitial {
+        BufferedImage(TypographyTuning.SCRATCH_PX, TypographyTuning.SCRATCH_PX, BufferedImage.TYPE_BYTE_GRAY)
+    }
+    private val rendered = AtomicLong()
+    /** Glyph masks rendered because a lookup missed. */
+    val rasterAllocations get() = rendered.get()
+    /** Test seam: called on the rendering thread with each glyph about to be rendered, outside the lock. */
+    @Volatile internal var renderProbe: ((Font, Int) -> Unit)? = null
 
     private val frc = FontRenderContext(null, true, true)
     fun isUiFamily(name: String) = name == "Segoe UI" || name.startsWith("Segoe UI Variable")
     private val candidates = listOf("Segoe UI", "Segoe UI Variable", "Segoe UI Variable Text", "Arial", "Georgia", "Arial Narrow", "Impact", "Times New Roman", "Comic Sans MS", "Consolas")
-        .flatMap { family -> (0..3).map { style -> Font(family, style, 32) } }
+        .flatMap { family -> (0..3).map { style -> Font(family, style, TypographyTuning.MASK_EM_PX) } }
         .filterNot { it.family == Font.DIALOG }
         .distinctBy { it.family to it.style }
-        .ifEmpty { (0..3).map { style -> Font(Font.DIALOG, style, 32) } }
+        .ifEmpty { (0..3).map { style -> Font(Font.DIALOG, style, TypographyTuning.MASK_EM_PX) } }
+    internal val faces: List<Font> get() = candidates
 
-    @Synchronized private fun mask(font: Font, code: Int): Mask = masks.getOrPut(Key(font, code)) {
+    internal fun contains(font: Font, code: Int) = synchronized(lock) { Key(font, code) in masks }
+
+    internal fun mask(font: Font, code: Int): Mask {
+        val key = Key(font, code)
+        synchronized(lock) { masks[key] }?.let { return it }
+        renderProbe?.invoke(font, code)
+        val fresh = render(font, code)
+        if (fresh.bytes.isNotEmpty()) rendered.incrementAndGet()
+        return synchronized(lock) { masks.putIfAbsent(key, fresh) ?: fresh }
+    }
+
+    /** Renders one glyph on the calling thread's own surface; never touches the cache. */
+    internal fun render(font: Font, code: Int): Mask {
         val shape = font.createGlyphVector(frc, intArrayOf(code)).getGlyphOutline(0)
         val b = shape.bounds
-        if (b.isEmpty) return@getOrPut Mask(b, ByteArray(0))
-        if (b.width > scratch.width || b.height > scratch.height)
-            scratch = BufferedImage(max(b.width, scratch.width), max(b.height, scratch.height), BufferedImage.TYPE_BYTE_GRAY)
-        rasterAllocations++
-        val g = scratch.createGraphics()
+        if (b.isEmpty) return Mask(b, ByteArray(0))
+        var surface = scratch.get()
+        if (b.width > surface.width || b.height > surface.height) {
+            surface = BufferedImage(max(b.width, surface.width), max(b.height, surface.height), BufferedImage.TYPE_BYTE_GRAY)
+            scratch.set(surface)
+        }
+        val g = surface.createGraphics()
         try {
             g.color = Color.BLACK
             g.fillRect(0, 0, b.width, b.height)
@@ -47,9 +78,9 @@ internal object GlyphMaskCache {
             g.fill(shape)
         } finally { g.dispose() }
         val bytes = ByteArray(b.width*b.height)
-        val data = (scratch.raster.dataBuffer as DataBufferByte).data
-        for (y in 0 until b.height) data.copyInto(bytes, y*b.width, y*scratch.width, y*scratch.width+b.width)
-        Mask(b, bytes)
+        val data = (surface.raster.dataBuffer as DataBufferByte).data
+        for (y in 0 until b.height) data.copyInto(bytes, y*b.width, y*surface.width, y*surface.width+b.width)
+        return Mask(b, bytes)
     }
 
     val defaultFamily get() = candidates.first().family
