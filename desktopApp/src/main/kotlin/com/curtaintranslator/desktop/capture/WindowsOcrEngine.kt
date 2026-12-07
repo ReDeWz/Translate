@@ -8,6 +8,9 @@ import com.sun.jna.Platform
 import com.sun.jna.Pointer
 import com.sun.jna.win32.StdCallLibrary
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import java.awt.image.BufferedImage
 import java.io.BufferedReader
@@ -102,6 +105,10 @@ internal data class OcrLineSample(val heightPx: Float, val chars: Int)
  * Persistent stdio bridge to the native `win-ocr-helper.exe` (Windows.Media.Ocr.OcrEngine).
  * Helper startup has its own budget from launch; each request's I/O has its own deadline (see [request]).
  * Shutdown never joins the I/O thread or touches its buffered streams.
+ *
+ * Failures are typed ([OcrFailureCode]): each is logged once as `event=ocr_failure`, a helper that ends or is
+ * retired is logged as `event=ocr_helper_exit` with its exit code and sanitized stderr, and [health] shows the
+ * current state.
  */
 class WindowsOcrEngine internal constructor(
     private val helperOverride: File?,
@@ -110,6 +117,8 @@ class WindowsOcrEngine internal constructor(
     private val startProcess: (() -> Process)?,
     private val mappingFactory: (Int) -> OcrMappedView = ::createOcrMapping,
     private val startupTimeoutMs: Long = DEFAULT_STARTUP_TIMEOUT_MS,
+    /** Finds win-ocr-helper.exe when [startProcess] is null; null means it is missing. Defaults to [resolveHelperExecutable]. */
+    private val locateHelper: (() -> File?)? = null,
 ) : Closeable {
     constructor(helperOverride: File? = null) : this(helperOverride, 5000, ::setWindowsOcrPriority, null)
 
@@ -130,6 +139,13 @@ class WindowsOcrEngine internal constructor(
     @Volatile
     var activeLanguage: String = ""
         private set
+
+    private val healthState = MutableStateFlow<OcrHelperHealth>(OcrHelperHealth.Idle)
+    /** The failure shown since the helper was last ready; guarded by [stateLock]. */
+    private var lastFailure: OcrHelperHealth.Failed? = null
+
+    /** Helper state for the panel: Starting, Ready with its active language, or Failed with a stable code. */
+    val health: StateFlow<OcrHelperHealth> = healthState.asStateFlow()
 
     suspend fun recognizeFrame(frame: CapturedFrame, source: String): OcrScanResult =
         recognizeFrameMeasured(frame, source).first
@@ -174,13 +190,13 @@ class WindowsOcrEngine internal constructor(
                     worker ?: Worker().also { worker = it }
                 }
                 try {
-                    if (!current.started) run(current, current.startupDeadline, startupTimeoutMs) {
+                    if (!current.started) run(current, current.startupDeadline, startupTimeoutMs, STAGE_STARTUP) {
                         ensureStarted()
                         selectLanguage(source)
                     }
                     val due = deadline ?: (System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(requestTimeoutMs))
                     deadline = due
-                    return run(current, due, requestTimeoutMs) {
+                    return run(current, due, requestTimeoutMs, STAGE_REQUEST) {
                         ensureStarted() // Only a liveness check once started.
                         selectLanguage(source)
                         operation()
@@ -197,14 +213,12 @@ class WindowsOcrEngine internal constructor(
 
     private class HelperIoException(override val cause: IOException) : Exception(cause)
 
-    /** Runs one step on the helper's I/O thread; a step that misses [deadline] retires its helper. */
-    private fun <T> run(current: Worker, deadline: Long, budgetMs: Long, step: Worker.() -> T): T {
-        if (deadline - System.nanoTime() <= 0) {
-            val failure = timeout(budgetMs)
-            retire(current)
-            ReadingLog.error("ocr_worker_timeout", failure)
-            throw failure
-        }
+    /**
+     * Runs one step on the helper's I/O thread; a step that misses [deadline] retires its helper.
+     * Transport errors ([IOException]) are retried once by [request]; typed startup failures are not.
+     */
+    private fun <T> run(current: Worker, deadline: Long, budgetMs: Long, stage: String, step: Worker.() -> T): T {
+        if (deadline - System.nanoTime() <= 0) throw expire(current, budgetMs, stage)
         val task = synchronized(stateLock) {
             check(!closed) { "WindowsOcrEngine is closed" }
             if (worker !== current) throw HelperIoException(IOException("Windows OCR helper was retired"))
@@ -214,24 +228,53 @@ class WindowsOcrEngine internal constructor(
         try {
             return task.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)
         } catch (_: TimeoutException) {
-            val failure = timeout(budgetMs)
-            retire(current)
-            ReadingLog.error("ocr_worker_timeout", failure)
-            throw failure // The next request starts fresh.
+            throw expire(current, budgetMs, stage) // The next request starts fresh.
         } catch (_: CancellationException) {
             throw IllegalStateException("WindowsOcrEngine is closed")
         } catch (e: InterruptedException) {
-            retire(current)
+            retire(current, EXIT_INTERRUPTED)
             throw e
         } catch (e: ExecutionException) {
-            retire(current)
-            check(!closed) { "WindowsOcrEngine is closed" }
             val cause = e.cause ?: e
+            val code = when (cause) {
+                is OcrHelperException -> cause.code
+                is IOException -> OcrFailureCode.HELPER_EXITED
+                else -> null
+            }
+            retire(current, code?.name ?: EXIT_UNEXPECTED)
+            check(!closed) { "WindowsOcrEngine is closed" }
+            when {
+                cause is OcrHelperException ->
+                    fail(cause.code, "stage=$stage" + cause.fields.let { if (it.isEmpty()) "" else " $it" })
+                code != null -> fail(code, "stage=$stage type=${cause.javaClass.simpleName}")
+                else -> ReadingLog.error("ocr_worker_$stage", cause)
+            }
             if (cause !is IOException) throw cause
-            ReadingLog.error("ocr_worker_io", cause)
             throw HelperIoException(cause)
         } finally {
             synchronized(stateLock) { if (pending === task) pending = null }
+        }
+    }
+
+    /** Retires a helper that missed its startup or request budget; the caller throws the returned timeout. */
+    private fun expire(current: Worker, budgetMs: Long, stage: String): SocketTimeoutException {
+        val code = if (stage == STAGE_STARTUP) OcrFailureCode.STARTUP_TIMEOUT else OcrFailureCode.REQUEST_TIMEOUT
+        retire(current, code.name)
+        fail(code, "stage=$stage budgetMs=$budgetMs")
+        return timeout(budgetMs)
+    }
+
+    /**
+     * Logs a helper failure once and shows it in [health]. The same code failing again before the helper is
+     * ready keeps its first time, even across the restarts in between.
+     */
+    private fun fail(code: OcrFailureCode, fields: String) {
+        ReadingLog.event("event=ocr_failure code=$code $fields")
+        synchronized(stateLock) {
+            if (closed) return
+            val failed = lastFailure?.takeIf { it.code == code } ?: OcrHelperHealth.Failed(code, System.currentTimeMillis())
+            lastFailure = failed
+            healthState.value = failed
         }
     }
 
@@ -242,6 +285,9 @@ class WindowsOcrEngine internal constructor(
             private set
         // Published under stateLock immediately after launch, before the blocking handshake.
         var process: Process? = null
+            private set
+        /** Drained from launch; read when the helper is retired. */
+        @Volatile var stderr: HelperStderr? = null
             private set
         private val frameBuffer = OcrFrameBuffer()
         val mapping = OcrSharedMemory(mappingFactory)
@@ -256,6 +302,7 @@ class WindowsOcrEngine internal constructor(
                 if (it.isAlive) return
                 throw IOException("Windows OCR helper exited unexpectedly")
             }
+            publishHealth(OcrHelperHealth.Starting)
             val launchStart = System.nanoTime()
             val proc = startProcess?.invoke() ?: launchHelper()
             val spawnNs = System.nanoTime() - launchStart
@@ -267,31 +314,44 @@ class WindowsOcrEngine internal constructor(
                 }
             }
             if (!attached) {
-                kill(proc)
+                destroy(proc)
                 error("Windows OCR request is no longer active")
             }
+            // Drain stderr from launch: a full pipe would block the helper, and its last lines explain an exit.
+            stderr = HelperStderr().drain(proc.errorStream)
             // Attach first so close/timeout can retire the helper even during a priority request.
             requestPriority(proc)
             writer = BufferedOutputStream(proc.outputStream, 65536)
             reader = BufferedReader(InputStreamReader(proc.inputStream, StandardCharsets.UTF_8))
 
             val ready = reader.readLine() ?: throw IOException("Windows OCR helper exited before its greeting")
-            val handshake = SimpleJson.parseObject(ready)
-            check(handshake["ready"] == true) { handshake["error"] as? String ?: "Windows OCR failed to start" }
+            val handshake = try {
+                SimpleJson.parseObject(ready)
+            } catch (_: IllegalArgumentException) {
+                throw OcrHelperException(OcrFailureCode.PROTOCOL_MISMATCH, "Windows OCR helper greeting is not JSON")
+            }
+            if (handshake["ready"] != true) {
+                throw OcrHelperException(OcrFailureCode.fromWire(handshake["code"]) ?: OcrFailureCode.STARTUP_FAILED,
+                    handshake["error"] as? String ?: "Windows OCR failed to start",
+                    if (handshake.containsKey("errorType")) helperErrorFields(handshake) else "")
+            }
             val version = handshake["protocol"]
             val number = (version as? Number)?.toDouble()
-            check(number == 3.0 || number == 4.0) {
-                "Windows OCR helper protocol mismatch: expected 3 or 4, got ${version ?: "missing"}. " +
-                    "Rebuild :desktopApp:stageRuntime and relaunch."
+            if (number != 3.0 && number != 4.0) {
+                throw OcrHelperException(OcrFailureCode.PROTOCOL_MISMATCH,
+                    "Windows OCR helper protocol mismatch: expected 3 or 4, got ${version ?: "missing"}. " +
+                        "Rebuild :desktopApp:stageRuntime and relaunch.")
             }
             protocol = if (number == 4.0) 4 else 3
+            val active = handshake["active"] as? String ?: ""
             synchronized(stateLock) {
                 if (worker === this) {
-                    activeLanguage = handshake["active"] as? String ?: ""
+                    activeLanguage = active
                     availableLanguages = (handshake["languages"] as? List<*>)?.filterIsInstance<String>().orEmpty()
                 }
             }
             started = true
+            publishHealth(OcrHelperHealth.Ready(active))
             val totalNs = System.nanoTime() - launchStart
             ReadingLog.event("event=ocr_helper_start spawnMs=${spawnNs / 1_000_000} " +
                 "greetingMs=${(totalNs - spawnNs) / 1_000_000} protocol=$protocol")
@@ -301,12 +361,25 @@ class WindowsOcrEngine internal constructor(
             if (source == null || source == requestedHint) return
             val start = System.nanoTime()
             val result = SimpleJson.parseObject(send("LANG:$source"))
-            check(result["ok"] == true) { "No se pudo configurar OCR" }
+            if (result["ok"] != true) {
+                throw OcrHelperException(OcrFailureCode.LANGUAGE_FAILED, "No se pudo configurar OCR",
+                    helperErrorFields(result))
+            }
             val active = result["active"] as? String ?: ""
             requestedHint = source
             scales.clear()
             synchronized(stateLock) { if (worker === this) activeLanguage = active }
+            publishHealth(OcrHelperHealth.Ready(active))
             ReadingLog.event("event=ocr_language requested=$source active=$active ms=${(System.nanoTime() - start) / 1_000_000}")
+        }
+
+        /** Only the current helper speaks for the engine; a retired one never overwrites a newer state. */
+        private fun publishHealth(state: OcrHelperHealth) {
+            synchronized(stateLock) {
+                if (worker !== this || closed) return
+                if (state is OcrHelperHealth.Ready) lastFailure = null
+                healthState.value = state
+            }
         }
 
         fun recognizePath(file: File): String {
@@ -408,19 +481,20 @@ class WindowsOcrEngine internal constructor(
     }
 
     private fun launchHelper(): Process {
-        val exe = resolveHelperExecutable()
-            ?: error("No se encontró win-ocr-helper.exe. Compila :desktopApp:compileWinOcrHelper.")
-        return ProcessBuilder(exe.absolutePath).redirectError(ProcessBuilder.Redirect.DISCARD).start()
+        val exe = (locateHelper ?: ::resolveHelperExecutable).invoke()
+            ?: throw OcrHelperException(OcrFailureCode.HELPER_MISSING,
+                "No se encontró win-ocr-helper.exe. Compila :desktopApp:compileWinOcrHelper.")
+        // Stderr stays piped: the worker drains it into a bounded ring and logs only sanitized tokens.
+        return ProcessBuilder(exe.absolutePath).start()
     }
 
     @Suppress("UNCHECKED_CAST")
     private fun parseRawLines(root: Map<String, Any?>): List<OcrRawLine> {
         if (root["ok"] != true) {
-            val helperType = (root["errorType"] as? String)
-                ?.takeIf { it.length in 1..80 && it.all { c -> c.isLetterOrDigit() || c == '_' } }
-                ?: "Unknown"
-            // Helper messages can include paths or other private data: log only the exception type.
-            ReadingLog.event("event=ocr_helper_error type=$helperType")
+            val code = OcrFailureCode.fromWire(root["code"]) ?: OcrFailureCode.RECOGNITION_ERROR
+            // Helper messages can include paths or other private data: log only the code, type and HRESULT.
+            // A frame error is not a broken helper: it stays running and [health] keeps its state.
+            ReadingLog.event("event=ocr_failure code=$code stage=frame ${helperErrorFields(root)}")
             throw IOException("El OCR de Windows no pudo leer el fotograma")
         }
         val rawLinesList = root["lines"] as? List<Any?> ?: emptyList()
@@ -478,45 +552,88 @@ class WindowsOcrEngine internal constructor(
         return candidates.firstOrNull { it.isFile }
     }
 
-    private fun retire(expected: Worker) {
-        val proc = synchronized(stateLock) {
+    /** Retires [expected] if it is still the current helper; [reason] is a failure code or an `EXIT_` reason. */
+    private fun retire(expected: Worker, reason: String) {
+        val detached = synchronized(stateLock) {
             if (worker !== expected) return
             detachLocked()
         }
-        kill(proc)
+        kill(detached, reason)
     }
 
-    private fun detachLocked(): Process? {
+    private fun detachLocked(): Worker? {
         pending?.cancel(true)
         pending = null
         val detached = worker
         worker = null
         if (detached != null) io.execute { detached.mapping.close() }
-        return detached?.process
+        return detached
     }
 
-    private fun kill(proc: Process?) {
-        if (proc != null) io.execute {
-            runCatching {
-                proc.destroyForcibly()
-                // Raw pipe handles are retired off-thread, after asking the OS to stop the helper.
-                runCatching { proc.inputStream.close() }
-                runCatching { proc.outputStream.close() }
-            }.onFailure { ReadingLog.error("ocr_worker_kill", it) }
+    /**
+     * Stops a retired helper off-thread and logs `event=ocr_helper_exit`. A helper that ended by itself gets up
+     * to [EXIT_WAIT_MS] to publish its exit code and last stderr lines; a hung or closed one is stopped at once.
+     */
+    private fun kill(detached: Worker?, reason: String) {
+        val proc = detached?.process ?: return
+        val stderr = detached.stderr
+        io.execute {
+            val waitUntil = System.nanoTime() +
+                if (reason in ALIVE_REASONS) 0L else TimeUnit.MILLISECONDS.toNanos(EXIT_WAIT_MS)
+            val code = exitCode(proc, waitUntil)
+            destroy(proc)
+            stderr?.awaitEnd(TimeUnit.NANOSECONDS.toMillis(waitUntil - System.nanoTime()))
+            ReadingLog.event("event=ocr_helper_exit code=$code reason=$reason stderrLines=${stderr?.lines ?: 0} " +
+                "stderrTypes=${stderr?.types() ?: "none"}")
         }
+    }
+
+    /** `alive`, the helper's exit value, or `unknown`, waiting until [untilNs] at most. */
+    private fun exitCode(proc: Process, untilNs: Long): String = try {
+        val remaining = untilNs - System.nanoTime()
+        if (remaining > 0) proc.waitFor(remaining, TimeUnit.NANOSECONDS)
+        if (proc.isAlive) "alive" else proc.exitValue().toString()
+    } catch (_: InterruptedException) {
+        Thread.currentThread().interrupt()
+        "unknown"
+    } catch (_: RuntimeException) {
+        "unknown"
+    }
+
+    private fun destroy(proc: Process) {
+        runCatching {
+            proc.destroyForcibly()
+            // Raw pipe handles are retired off-thread, after asking the OS to stop the helper. Stderr ends by
+            // itself when the process does; its drain thread owns that stream.
+            runCatching { proc.inputStream.close() }
+            runCatching { proc.outputStream.close() }
+        }.onFailure { ReadingLog.error("ocr_worker_kill", it) }
     }
 
     override fun close() {
-        val proc = synchronized(stateLock) {
+        val detached = synchronized(stateLock) {
             closed = true
+            lastFailure = null
+            healthState.value = OcrHelperHealth.Idle
             detachLocked()
         }
-        kill(proc)
+        kill(detached, EXIT_CLOSED)
     }
 
     private companion object {
         const val ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000
         const val DEFAULT_STARTUP_TIMEOUT_MS = 20_000L
+        const val STAGE_STARTUP = "startup"
+        const val STAGE_REQUEST = "request"
+        /** Exit reasons that are not failure codes. */
+        const val EXIT_CLOSED = "CLOSED"
+        const val EXIT_INTERRUPTED = "INTERRUPTED"
+        const val EXIT_UNEXPECTED = "UNEXPECTED"
+        /** How long a helper that ended by itself may take to report its exit code and last stderr lines. */
+        const val EXIT_WAIT_MS = 100L
+        /** Helpers retired while still running: no wait before stopping them. */
+        val ALIVE_REASONS = setOf(EXIT_CLOSED, EXIT_INTERRUPTED, OcrFailureCode.STARTUP_TIMEOUT.name,
+            OcrFailureCode.REQUEST_TIMEOUT.name)
         val io = Executors.newCachedThreadPool { task ->
             Thread(task, "windows-ocr-io").apply { isDaemon = true }
         }

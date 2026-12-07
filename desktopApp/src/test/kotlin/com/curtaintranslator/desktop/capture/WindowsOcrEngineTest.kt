@@ -10,6 +10,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import java.io.BufferedInputStream
+import java.io.ByteArrayInputStream
 import java.lang.reflect.Proxy
 import java.io.BufferedWriter
 import java.io.File
@@ -411,12 +412,19 @@ internal class FakeOcrProcess(
     private val unblock: CountDownLatch = CountDownLatch(0),
     /** Runs before the greeting: a slow launch, CLR start or engine creation. */
     greeting: () -> Unit = {},
+    /** Replaces the ready greeting, e.g. with a startup failure. */
+    greetingLine: String? = null,
+    /** What the helper wrote to stderr. */
+    stderr: String = "",
+    /** Reported once the script has returned. */
+    private val exitCode: Int = 0,
     script: (InputStream, BufferedWriter) -> Unit,
 ) : Process() {
     private val commands = PipedInputStream()
     private val stdin = PipedOutputStream(commands)
     private val stdout = PipedInputStream()
     private val replies = PipedOutputStream(stdout)
+    private val errors = ByteArrayInputStream(stderr.toByteArray(Charsets.UTF_8))
     val killed = CountDownLatch(1)
     private val exited = CountDownLatch(1)
 
@@ -425,7 +433,8 @@ internal class FakeOcrProcess(
             try {
                 replies.bufferedWriter(Charsets.UTF_8).use {
                     greeting()
-                    it.reply("""{"ready":true,"protocol":$protocol,"active":"en-US","languages":["en-US","en-GB"]}""")
+                    it.reply(greetingLine
+                        ?: """{"ready":true,"protocol":$protocol,"active":"en-US","languages":["en-US","en-GB"]}""")
                     script(BufferedInputStream(commands), it)
                 }
             } finally {
@@ -436,10 +445,11 @@ internal class FakeOcrProcess(
 
     override fun getOutputStream(): OutputStream = stdin
     override fun getInputStream(): InputStream = stdout
-    override fun getErrorStream(): InputStream = InputStream.nullInputStream()
+    override fun getErrorStream(): InputStream = errors
     override fun isAlive(): Boolean = exited.count != 0L
-    override fun waitFor(): Int { exited.await(); return 0 }
-    override fun exitValue(): Int = if (isAlive) throw IllegalThreadStateException() else 0
+    override fun waitFor(): Int { exited.await(); return exitCode }
+    override fun waitFor(timeout: Long, unit: TimeUnit): Boolean = exited.await(timeout, unit)
+    override fun exitValue(): Int = if (isAlive) throw IllegalThreadStateException() else exitCode
     override fun destroy() { destroyForcibly() }
     override fun destroyForcibly(): Process {
         stdin.close()

@@ -13,9 +13,6 @@ import kotlin.random.Random
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
 import java.util.UUID
-import java.util.logging.Handler
-import java.util.logging.LogRecord
-import java.util.logging.Logger
 import org.junit.Assume.assumeTrue
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -145,14 +142,7 @@ class FrameTransportTest {
 
     @Test
     fun logsHelperExceptionTypeWithoutLeakingItsMessage() = runBlocking {
-        val events = ConcurrentLinkedQueue<String>()
-        val handler = object : Handler() {
-            override fun publish(record: LogRecord) { events.add(record.message) }
-            override fun flush() = Unit
-            override fun close() = Unit
-        }
-        val logger = Logger.getLogger("curtain.reading")
-        logger.addHandler(handler)
+        val log = ReadingLogCapture()
         val fake = FakeOcrProcess { input, output ->
             assertEquals("LANG:en", input.command())
             output.reply("""{"ok":true,"active":"en-US"}""")
@@ -167,10 +157,12 @@ class FrameTransportTest {
                 }
             }
         } finally {
-            logger.removeHandler(handler)
+            log.close()
         }
-        assertTrue(events.any { it == "event=ocr_helper_error type=InvalidOperationException" })
-        assertTrue(events.none { "sensitive helper message" in it })
+        assertTrue(log.events.any {
+            it == "event=ocr_failure code=RECOGNITION_ERROR stage=frame type=InvalidOperationException hresult=none"
+        }, "${log.events}")
+        assertTrue(log.events.none { "sensitive helper message" in it })
     }
 
     @Test
@@ -200,14 +192,7 @@ class FrameTransportTest {
                 output.reply(EMPTY_OCR_RESPONSE)
             }
         }
-        val events = ConcurrentLinkedQueue<String>()
-        val handler = object : Handler() {
-            override fun publish(record: LogRecord) { events.add(record.message) }
-            override fun flush() = Unit
-            override fun close() = Unit
-        }
-        val logger = Logger.getLogger("curtain.reading")
-        logger.addHandler(handler)
+        val log = ReadingLogCapture()
         try {
             WindowsOcrEngine(null, 3000) { fake }.use { engine ->
                 for (image in listOf(parent, tiny, cropped)) {
@@ -215,10 +200,13 @@ class FrameTransportTest {
                 }
             }
         } finally {
-            logger.removeHandler(handler)
+            log.close()
         }
+        val events = log.events
         assertEquals(3, events.count { it.startsWith("event=ocr_stages ") })
-        assertEquals(3, events.count { it == "event=ocr_scale scale=2.0 reason=2 readingPx=-1.0 regions=0 regionMs=0" })
+        assertEquals(3, events.count {
+            it == "event=ocr_scale scale=2.0 reason=2 readingPx=-1.0 regions=0 regionMs=0"
+        })
         assertTrue(events.any { "receiveMs=1.25 convertMs=2.5 scaleMs=3.75 recognizeMs=1.0" in it })
         val (largeHeader, largePayload) = seen.remove()
         val (smallHeader, smallPayload) = seen.remove()
