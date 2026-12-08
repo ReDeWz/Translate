@@ -115,9 +115,12 @@ internal fun closeAfterAppHooks(hooks: List<Thread>, waitMs: Long, close: () -> 
     val deadline = System.nanoTime() + waitMs * 1_000_000
     for (hook in hooks) {
         if (hook === Thread.currentThread()) continue
-        val left = (deadline - System.nanoTime()) / 1_000_000
-        if (left <= 0) break
         try {
+            // The JVM starts its hooks one by one in no fixed order, and join() on a thread not started yet
+            // returns at once: wait for the start first.
+            while (hook.state == Thread.State.NEW && System.nanoTime() < deadline) Thread.sleep(1)
+            val left = (deadline - System.nanoTime()) / 1_000_000
+            if (left <= 0) break
             hook.join(left)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()

@@ -1,5 +1,6 @@
 package com.curtaintranslator.desktop.telemetry
 
+import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.test.*
@@ -38,5 +39,27 @@ class TelemetryShutdownTest {
         var closed = false
         closeAfterAppHooks(emptyList(), waitMs = 5_000) { closed = true }
         assertTrue(closed)
+    }
+
+
+    /** The JVM starts its hooks one by one in no fixed order: the log hook may run before the app hook started. */
+    @Test fun waitsForAnAppHookTheJvmHasNotStartedYet() {
+        val order = Collections.synchronizedList(mutableListOf<String>())
+        val app = Thread { order += "app" }
+        val log = Thread { closeAfterAppHooks(listOf(app), waitMs = 2_000) { order += "log" } }.apply { start() }
+        Thread.sleep(50) // the log hook is already waiting; only now is the app hook started
+        app.start()
+        log.join(5_000)
+        app.join(5_000)
+        assertEquals(listOf("app", "log"), order.toList(), "the log closed before the app hook logged its last line")
+    }
+
+    @Test fun anAppHookThatNeverStartsOnlyDelaysTheCloseByTheBoundedWait() {
+        var closed = false
+        val started = System.nanoTime()
+        closeAfterAppHooks(listOf(Thread { }), waitMs = 100) { closed = true }
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        assertTrue(closed)
+        assertTrue(elapsedMs in 90..2_000, "waited $elapsedMs ms")
     }
 }
