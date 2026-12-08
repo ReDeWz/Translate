@@ -166,4 +166,96 @@ class StallWatchdogTest {
         assertSame(idle, StallWatchdog.busy("ocr"))
         assertTrue(StallWatchdog.openComponents().isEmpty())
     }
+
+
+    /** EDT time: the probe the watchdog posted runs at the first millisecond the EDT is free. */
+    private fun runEdtWhenFree(queue: ArrayDeque<Runnable>, blocked: LongRange, until: Long, watchdog: StallMonitor) {
+        for (t in 0L..until) {
+            now.set(t)
+            if (t !in blocked) while (queue.isNotEmpty()) queue.removeFirst().run()
+            if (t % TelemetryTuning.WATCHDOG_INTERVAL_MS == 0L) watchdog.tick()
+        }
+    }
+
+    /** A 150 ms stall that starts just after a probe ran is caught: one probe per 100 ms tick missed it. */
+    @Test
+    fun anEdtStallOfOneHundredFiftyMsIsCaughtWhereverItStarts() {
+        val queue = ArrayDeque<Runnable>()
+        val watchdog = monitor(postToEdt = { queue.addLast(it) })
+        runEdtWhenFree(queue, blocked = 110L until 260L, until = 400L, watchdog)
+        assertEquals(1, lines.count { "event=edt_stall " in it }, "$lines")
+        assertEquals(1, lines.count { "event=edt_stall_end " in it }, "$lines")
+    }
+
+    /** The watchdog's own tick came late: the probe already ran, late, so the stall is logged as over. */
+    @Test
+    fun aProbeThatRanLateBetweenTwoTicksIsLoggedAsAStallThatEnded() {
+        val queue = ArrayDeque<Runnable>()
+        val watchdog = monitor(postToEdt = { queue.addLast(it) })
+        watchdog.tick() // t=0: posted
+        now.set(105); queue.removeFirst().run()
+        now.set(110); watchdog.tick()
+        assertEquals(listOf("WARN event=edt_stall ms=105 at=none", "WARN event=edt_stall_end ms=105"), lines.toList())
+
+        lines.clear()
+        now.set(170); queue.removeFirst().run() // 60 ms late: not a stall
+        now.set(180); watchdog.tick()
+        assertTrue(lines.isEmpty(), "$lines")
+    }
+
+    /** A probe that waited through a process pause (sleep, debugger) is not a stall, even when it ran first. */
+    @Test
+    fun aProbeThatRanLateAcrossAProcessPauseIsNotAStall() {
+        val queue = ArrayDeque<Runnable>()
+        val watchdog = monitor(postToEdt = { queue.addLast(it) })
+        watchdog.tick()
+        now.set(5_000); queue.removeFirst().run()
+        now.set(5_010); watchdog.tick() // the first tick after a 5 s pause
+        assertTrue(lines.isEmpty(), "$lines")
+    }
+
+    /** A token open across a process pause is timed again from the pause, like the EDT probe. */
+    @Test
+    fun aTokenOpenAcrossAProcessPauseIsTimedAgainFromThePause() {
+        val watchdog = monitor()
+        watchdog.tick()
+        val token = watchdog.busy(TelemetryTuning.COMPONENT_OCR)
+        now.set(100); watchdog.tick()
+        now.set(10_100); watchdog.tick() // the machine slept 10 s with the OCR request in flight
+        now.set(10_150); watchdog.tick()
+        assertTrue(lines.isEmpty(), "a pause reported as a stuck OCR request: $lines")
+
+        for (t in 10_600L..13_100L step 500L) {
+            now.set(t)
+            watchdog.tick()
+        }
+        now.set(13_200); token.close()
+        assertEquals(
+            listOf("WARN event=stall component=ocr ms=3000", "WARN event=stall_end component=ocr ms=3100"),
+            lines.toList(),
+        )
+    }
+
+    /** Nested steps (tracking, then show) open tokens of the same component: one busy component, one stall. */
+    @Test
+    fun nestedTokensOfOneComponentAreOneBusyComponentAndOneStall() {
+        val watchdog = monitor()
+        val outer = watchdog.busy(TelemetryTuning.COMPONENT_COORDINATOR)
+        now.set(10)
+        val inner = watchdog.busy(TelemetryTuning.COMPONENT_COORDINATOR)
+        val ocr = watchdog.busy(TelemetryTuning.COMPONENT_OCR)
+        now.set(3_500); watchdog.tick()
+        assertEquals(
+            listOf(BusyComponent("coordinator", 3_500, stalled = true), BusyComponent("ocr", 3_490, stalled = true)),
+            watchdog.open(),
+        )
+        inner.close(); outer.close(); ocr.close()
+        assertEquals(
+            listOf(
+                "WARN event=stall component=coordinator ms=3500", "WARN event=stall component=ocr ms=3490",
+                "WARN event=stall_end component=coordinator ms=3500", "WARN event=stall_end component=ocr ms=3490",
+            ),
+            lines.toList(),
+        )
+    }
 }

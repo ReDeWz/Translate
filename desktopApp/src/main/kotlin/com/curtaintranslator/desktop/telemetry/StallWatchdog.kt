@@ -14,13 +14,17 @@ internal data class BusyComponent(val component: String, val openMs: Long, val s
  * Process-wide stall watchdog, like [Telemetry]. While started, a daemon thread
  * ([TelemetryTuning.WATCHDOG_THREAD]) runs [StallMonitor.tick] every [TelemetryTuning.WATCHDOG_INTERVAL_MS]:
  * - EDT: it posts a no-op probe and logs `event=edt_stall ms=<blocked> at=<own frames>` once when the EDT has
- *   not run it within [TelemetryTuning.EDT_STALL_MS], then `event=edt_stall_end ms=<total>` once it ran;
- * - components: a [busy] token open longer than its limit ([TelemetryTuning.stallLimitMs]) is logged once as
+ *   not run it within [TelemetryTuning.EDT_STALL_MS], then `event=edt_stall_end ms=<total>` once it ran; a probe
+ *   that already ran that late when a (late) tick looks at it logs both lines at once, with `at=none`;
+ * - components: one token per component is watched, its oldest open one (nested steps open several): open
+ *   longer than its limit ([TelemetryTuning.stallLimitMs]) it is logged once as
  *   `event=stall component=<name> ms=<open so far>`, and as `event=stall_end component=<name> ms=<total>` when closed;
+ * - process pause (sleep, debugger): the EDT probe and the open tokens not logged yet are timed again from the
+ *   first tick after it ([TelemetryTuning.WATCHDOG_PAUSE_MS]);
  * - log writer: once its thread ended ([Telemetry.writerAlive]), one `event=log_writer_dead` line goes to stderr.
  *
  * Not started, [busy] returns one shared no-op token: callers pay one volatile read. [start] and [close] are
- * idempotent; the probe keeps the EDT busy 10 times a second, so close it before relying on AWT auto-shutdown.
+ * idempotent; the probe reaches the EDT at every tick, so close it before relying on AWT auto-shutdown.
  */
 internal object StallWatchdog {
     private val lock = Any()
@@ -67,7 +71,7 @@ internal object StallWatchdog {
      */
     fun busy(component: String): AutoCloseable = monitor?.busy(component) ?: Idle
 
-    /** Tokens open right now, oldest first; empty while the watchdog is not started. */
+    /** One entry per busy component (its oldest open token), oldest first; empty while not started. */
     fun openComponents(): List<BusyComponent> = monitor?.open() ?: emptyList()
 
     private object Idle : AutoCloseable {
@@ -117,14 +121,25 @@ internal class StallMonitor(
         @Volatile
         var reported = false
 
+        /** When this token's time runs from: [openedAt], or the first tick after a process pause. Like [reported]. */
+        @Volatile
+        var since = openedAt
+
         /** Guarded by this token's monitor. */
         private var closed = false
 
-        fun inspect(now: Long) {
+        /** [watched]: the oldest open token of its component, the only one that may be logged. */
+        fun inspect(now: Long, paused: Boolean, watched: Boolean) {
             synchronized(this) {
-                if (closed || reported || now - openedAt < limit) return
+                if (closed || reported) return
+                if (paused) {
+                    // The watchdog did not run either: time the token again from here, as the EDT probe is.
+                    since = now
+                    return
+                }
+                if (!watched || now - since < limit) return
                 reported = true
-                log(LogLevel.WARN, "event=stall component=${token(component)} ms=${now - openedAt}")
+                log(LogLevel.WARN, "event=stall component=${token(component)} ms=${now - since}")
             }
         }
 
@@ -134,7 +149,7 @@ internal class StallMonitor(
                 if (closed) return
                 closed = true
                 tokens.remove(this)
-                if (reported) log(LogLevel.WARN, "event=stall_end component=${token(component)} ms=${end - openedAt}")
+                if (reported) log(LogLevel.WARN, "event=stall_end component=${token(component)} ms=${end - since}")
             }
         }
     }
@@ -152,7 +167,8 @@ internal class StallMonitor(
 
     fun open(): List<BusyComponent> {
         val now = clock()
-        return tokens.sortedBy { it.openedAt }.map { BusyComponent(it.component, now - it.openedAt, it.reported) }
+        return tokens.sortedBy { it.openedAt }.distinctBy { it.component }
+            .map { BusyComponent(it.component, now - it.since, it.reported) }
     }
 
     /** One look at the log writer, the busy components and the EDT; watchdog thread only. */
@@ -161,7 +177,8 @@ internal class StallMonitor(
         val paused = lastTick != NEVER && now - lastTick > pauseMs
         lastTick = now
         checkWriter()
-        for (token in tokens) token.inspect(now)
+        val watched = HashSet<String>()
+        for (token in tokens.sortedBy { it.openedAt }) token.inspect(now, paused, watched.add(token.component))
         checkEdt(now, paused)
     }
 
@@ -192,7 +209,14 @@ internal class StallMonitor(
                 }
                 return
             }
-            if (p.reported) log(LogLevel.WARN, "event=edt_stall_end ms=${ranAt - p.postedAt}")
+            val late = ranAt - p.postedAt
+            if (p.reported) {
+                log(LogLevel.WARN, "event=edt_stall_end ms=$late")
+            } else if (!paused && late >= edtStallMs) {
+                // It ran between two ticks, already late: the stall is over, so there are no frames to show.
+                log(LogLevel.WARN, "event=edt_stall ms=$late at=none")
+                log(LogLevel.WARN, "event=edt_stall_end ms=$late")
+            }
         }
         p.pending = true
         p.reported = false

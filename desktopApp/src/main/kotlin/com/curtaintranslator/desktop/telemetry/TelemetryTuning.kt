@@ -39,8 +39,12 @@ internal object TelemetryTuning {
 
     const val WATCHDOG_THREAD = "curtain-stall-watchdog"
 
-    /** Period of the watchdog: one EDT probe and one look at the busy components per tick. */
-    const val WATCHDOG_INTERVAL_MS = 100L
+    /**
+     * Period of the watchdog: one look at the EDT probe and the busy components per tick. An EDT stall is caught
+     * for sure once it lasts [EDT_STALL_MS] plus one period (a tick posts the probe, a later tick judges it), so
+     * the period is short; Windows may stretch it to its 15.6 ms timer tick.
+     */
+    const val WATCHDOG_INTERVAL_MS = 20L
 
     /** An EDT that has not run a probe this long after it was posted is stalled. */
     const val EDT_STALL_MS = 100L
