@@ -258,4 +258,25 @@ class StallWatchdogTest {
             lines.toList(),
         )
     }
+
+    /** Nested steps opened in the same millisecond: the outer one is still the watched one, in every trial. */
+    @Test
+    fun nestedTokensOpenedInTheSameMillisecondLogOneStall() {
+        repeat(200) { trial ->
+            lines.clear()
+            now.set(0)
+            val watchdog = monitor()
+            val outer = watchdog.busy(TelemetryTuning.COMPONENT_COORDINATOR)
+            val inner = watchdog.busy(TelemetryTuning.COMPONENT_COORDINATOR)
+            now.set(3_000); watchdog.tick()
+            now.set(3_400); inner.close()
+            now.set(3_420); watchdog.tick()
+            now.set(3_430); outer.close()
+            assertEquals(
+                listOf("WARN event=stall component=coordinator ms=3000", "WARN event=stall_end component=coordinator ms=3430"),
+                lines.toList(),
+                "trial $trial",
+            )
+        }
+    }
 }

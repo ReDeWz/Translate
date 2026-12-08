@@ -6,6 +6,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /** A [StallWatchdog.busy] token still open: its component, how long it has been open and whether it was logged. */
 internal data class BusyComponent(val component: String, val openMs: Long, val stalled: Boolean)
@@ -117,6 +118,9 @@ internal class StallMonitor(
     }
 
     private inner class Token(val component: String, val openedAt: Long, private val limit: Long) : AutoCloseable {
+        /** Opening order: a nested step opened in the same millisecond still comes after its outer step. */
+        val order = opened.incrementAndGet()
+
         /** Written under this token's monitor; read by [open] on any thread. */
         @Volatile
         var reported = false
@@ -156,6 +160,7 @@ internal class StallMonitor(
 
     private val probe = EdtProbe()
     private val tokens: MutableSet<Token> = ConcurrentHashMap.newKeySet()
+    private val opened = AtomicLong()
 
     /** The thread that ran the latest probe; its stack is read when a stall is detected. */
     @Volatile
@@ -167,7 +172,7 @@ internal class StallMonitor(
 
     fun open(): List<BusyComponent> {
         val now = clock()
-        return tokens.sortedBy { it.openedAt }.distinctBy { it.component }
+        return tokens.sortedBy { it.order }.distinctBy { it.component }
             .map { BusyComponent(it.component, now - it.since, it.reported) }
     }
 
@@ -178,7 +183,7 @@ internal class StallMonitor(
         lastTick = now
         checkWriter()
         val watched = HashSet<String>()
-        for (token in tokens.sortedBy { it.openedAt }) token.inspect(now, paused, watched.add(token.component))
+        for (token in tokens.sortedBy { it.order }) token.inspect(now, paused, watched.add(token.component))
         checkEdt(now, paused)
     }
 
