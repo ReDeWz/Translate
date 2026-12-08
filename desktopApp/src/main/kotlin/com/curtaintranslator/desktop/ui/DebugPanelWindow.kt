@@ -190,8 +190,9 @@ internal class DebugPanelWindow(
             override fun componentHidden(e: ComponentEvent) = timer.stop()
         })
         pack()
-        // Displayable after pack(): exclude it before it is ever shown.
-        excludeFromCapture(this)
+        // Displayable after pack(): exclude it before it is ever shown. If Windows refuses, the OCR can read it.
+        val excluded = excludeFromCapture(this)
+        Telemetry.log(if (excluded) LogLevel.INFO else LogLevel.WARN, "event=debug_panel captureExcluded=$excluded")
         val screen = GraphicsEnvironment.getLocalGraphicsEnvironment().maximumWindowBounds
         setLocation(screen.x + screen.width - width - MARGIN, screen.y + MARGIN)
     }

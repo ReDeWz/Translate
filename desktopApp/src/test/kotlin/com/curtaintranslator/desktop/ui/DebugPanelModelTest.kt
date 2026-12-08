@@ -185,4 +185,12 @@ class DebugPanelModelTest {
         assertEquals(full.copy(writerAlive = false), DebugPanelModel.read(sources))
         assertEquals(TelemetryTuning.DEBUG_PANEL_ERRORS, errorLimit)
     }
+
+
+    @Test
+    fun anOcrLanguageThatIsNotATagIsNotShown() {
+        val row = DebugPanelModel.view(full.copy(ocrHealth = OcrHelperHealth.Ready("es ES\nC:\\Users")), ZoneOffset.UTC)
+            .rows.single { it.label == "Ayudante" }.value
+        assertEquals("listo (?)", row)
+    }
 }

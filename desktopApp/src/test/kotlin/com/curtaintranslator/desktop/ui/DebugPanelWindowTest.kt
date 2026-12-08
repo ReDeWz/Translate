@@ -1,5 +1,6 @@
 package com.curtaintranslator.desktop.ui
 
+import com.curtaintranslator.desktop.capture.ReadingLogCapture
 import com.curtaintranslator.desktop.telemetry.LogLevel
 import com.curtaintranslator.desktop.telemetry.TelemetrySnapshot
 import java.awt.GraphicsEnvironment
@@ -138,6 +139,21 @@ class DebugPanelWindowTest {
             assertSame(queued.first(), queued.single())
         } finally {
             onEdt { panel.close() }
+        }
+    }
+
+
+    @Test
+    fun aPanelWindowsCouldNotExcludeFromCaptureIsLogged() {
+        assumeFalse("Needs a desktop session", GraphicsEnvironment.isHeadless())
+        ReadingLogCapture().use { log ->
+            val panel = DebugPanelWindow(sources, reader = Executor { it.run() }, excludeFromCapture = { false })
+            try {
+                onEdt { panel.toggle() }
+                log.await { it == "event=debug_panel captureExcluded=false" }
+            } finally {
+                onEdt { panel.close() }
+            }
         }
     }
 }

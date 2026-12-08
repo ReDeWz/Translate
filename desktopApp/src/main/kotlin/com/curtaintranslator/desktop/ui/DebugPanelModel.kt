@@ -180,7 +180,7 @@ internal object DebugPanelModel {
         null -> "sin datos"
         OcrHelperHealth.Idle -> "inactivo"
         OcrHelperHealth.Starting -> "arrancando"
-        is OcrHelperHealth.Ready -> "listo (${health.activeLanguage})"
+        is OcrHelperHealth.Ready -> "listo (${HealthStatusText.languageTag(health.activeLanguage) ?: "?"})"
         is OcrHelperHealth.Failed ->
             "FALLO ${health.code} desde ${CLOCK.withZone(zone).format(Instant.ofEpochMilli(health.sinceMs))}"
     }

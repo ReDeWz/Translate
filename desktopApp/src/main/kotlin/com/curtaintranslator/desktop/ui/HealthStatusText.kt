@@ -131,7 +131,7 @@ internal object HealthStatusText {
     }
 
     /** A BCP-47 style tag such as `en-US`, or null for anything else the helper might send. */
-    private fun languageTag(tag: String): String? = tag.takeIf {
+    fun languageTag(tag: String): String? = tag.takeIf {
         it.length in 1..ControlTuning.HEALTH_MAX_LANGUAGE_TAG && it.all { c -> c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c == '-' }
     }
 
